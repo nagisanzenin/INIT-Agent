@@ -1010,7 +1010,7 @@ The zone can trigger none of them, except a watch path under full access:
 - watch paths must lie outside `INIT_HOME` (C8). In workspace mode Z3 stops the zone writing anywhere outside
   `INIT_HOME` and its start folder. Under full access (the default) the full grant has no deny for watch paths, so
   the zone can create a watch path (a panic) or delete it within the 1 s poll (no panic), and recreate it so that
-  `resume` is refused (v0.6.0; corrected after the release, the deny is planned for v0.6.1);
+  `resume` is refused (v0.6.0; corrected after the release, the deny is planned for the next release);
 - the mirror's deploy key lives in `ROOT_HOME/keys`.
 
 #### 3.9.2 Actions, in order

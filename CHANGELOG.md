@@ -302,7 +302,7 @@ with ChatGPT not exercised with a real sign-in (the mock's OAuth mode only; Not 
   (v0.5.6: 8,344, 12,630, 13,851); `ptr.rs` (224) joins the store and the pointers.
 
 ### Corrections after the release (2026-11-11; build/status/REL-060.md §7.5)
-- Text only, the release unchanged; a v0.6.1 patch fixes the code findings. The notes: deepseek-v4-pro keeps its
+- Text only, the release unchanged; the next release fixes the code findings. The notes: deepseek-v4-pro keeps its
   live mark without a live run; L7 ran live on Messages only; pause on the release bundle idle 39 ms; the release
   bundle's first T2 run 1,297 s at load 45–59; 13 distinct matrix rows, not 14; the cargo counts are results over
   CI steps (at least 2,444 distinct); "$0.04" is one mock run at list price, and the two smaller figures (no public
@@ -311,7 +311,8 @@ with ChatGPT not exercised with a real sign-in (the mock's OAuth mode only; Not 
   for 81a897a1 (536afc5); the corpus's load. The guide: a time row for every release v0.5.0 to v0.6.0; get.sh's
   range; the source build's time; two full-access limits (the terminal device, by reading; panic watch paths).
   root.md: the zone can reach a watch path under full access. providers-v2.md: the catalog signature as built. The
-  notes list each with its reason, and the known limits until v0.6.1.
+  notes list each with its reason, and the known limits until the next release. Verified after the release:
+  `init-agent upgrade` from 0.5.6 on the maintainer's Mac, under its LaunchAgent, against the published assets (18 s).
 
 ## v0.5.6-preview (2026-11-01)
 
