@@ -8,9 +8,7 @@ curl -fsSL https://github.com/nagisanzenin/INIT-Agent/releases/latest/download/g
 
 Then open a new terminal and run `init-agent`. The first run asks you to pick a provider, paste your key and pick a model.
 
-macOS 14+ on Apple silicon; Linux x86_64 is experimental; Linux aarch64 has no 0.6 bundle. Upgrades, Linux setup and removal: [Install, upgrade, uninstall](docs/guide.md#install-upgrade-uninstall).
-
-To uninstall (everything goes to the Trash): `/bin/bash -p -c 's="$(/usr/bin/curl -q -fsSL https://github.com/nagisanzenin/INIT-Agent/releases/download/v0.6.0-preview/uninstall.sh)" && printf "%s\n" "$s" | /usr/bin/python3 -Ic "import hashlib,sys;sys.exit(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()!=sys.argv[1] and sys.argv[2])" c15f5331ea922d7c39418ba09c97585a309b804f6f921f2964f52743c7bcfaea "the download is not the uninstall.sh of INIT v0.6.0-preview: nothing ran" && /bin/bash -p -c "$s" uninstall.sh'` (installed with a custom `INIT_ROOT_HOME`: put `INIT_ROOT_HOME=<that directory>` in front). The line calls system tools by their full paths, keeps the download in memory, needs no working INIT, and runs the uninstaller only when its SHA-256 is the one in the line.
+macOS 14+ on Apple silicon; Linux x86_64 is experimental; Linux aarch64 has no 0.6 bundle. To upgrade, to uninstall (one line; everything goes to the Trash) or to set up Linux: [Install, upgrade, uninstall](docs/guide.md#install-upgrade-uninstall).
 
 ## How it works
 

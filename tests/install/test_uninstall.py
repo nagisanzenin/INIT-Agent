@@ -228,7 +228,7 @@ class ReadWhole(unittest.TestCase):
 class InMemory(unittest.TestCase):
     """v0.5.5 (review B of lane J): the printed uninstall line keeps the download in memory. v0.5.4's line wrote it to a
     mktemp file and ran `/bin/bash -p "$f"`, and a watcher replaced that file between curl and bash in 3 of 8 runs. The
-    case: the README's line, as the owner pastes it, with a stand-in for the network: a `curl` at a scratch path that
+    case: the guide's line, as the owner pastes it, with a stand-in for the network: a `curl` at a scratch path that
     prints this uninstall.sh (or, given -o FILE, writes it there, as v0.5.4's line asked). While it runs, a watcher
     lists TMPDIR and the folder it runs in; neither may ever hold a file. Then: a failed download, and a cut-off one
     (with curl's exit 18, and even with exit 0), run nothing; and --help prints its own text, never a file named after
@@ -237,8 +237,8 @@ class InMemory(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.mkdtemp(prefix="i5-u55m", dir="/private/tmp" if os.path.isdir("/private/tmp") else None)
         self.addCleanup(subprocess.run, ["/bin/rm", "-rf", "--", self.t], check=False)
-        with open(os.path.join(REPO, "README.md")) as f:
-            self.line = re.search(r"^To uninstall \(everything goes to the Trash\): `([^`]*)`", f.read(), re.M).group(1)
+        with open(os.path.join(REPO, "docs", "guide.md")) as f:  # README carried the line until 2026-11-11; it links here now
+            self.line = re.search(r"^```sh\n(/bin/bash -p -c [^\n]*uninstall\.sh[^\n]*)\n```$", f.read(), re.M).group(1)
         self.curl = os.path.join(self.t, "curl")
         with open(UNINSTALL, "rb") as f:
             self.script = f.read()

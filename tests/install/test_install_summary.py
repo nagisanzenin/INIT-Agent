@@ -4,8 +4,10 @@ user session A of the v0.5.4 candidate).
 One install printed three times that read as the same thing: install.sh's "installed in 24 s" (the init-root install
 step), its "INIT v0.5.4 is installed (0 min 30 s)" (install.sh's whole run), and get.sh's "installed in 36 s (after the
 download)" (all of get.sh, the download included). Each is now named for what it measures, and get.sh's last line is
-the total with its parts. The uninstall line was only in the installer's scrollback: README's first screen has it now
-(the same line get.sh prints), and install.sh's closing line points there. Stdlib only.
+the total with its parts. The uninstall line was only in the installer's scrollback: the guide's first screen has it
+(the same line get.sh prints, in a code block), README's first screen links there, and install.sh's closing line
+points there. README carried the line itself from v0.5.4 to v0.6.0; the owner had it taken out as a wall of text on
+the project's front page (2026-11-11), so README must now link to the guide and hold no copy. Stdlib only.
 """
 import hashlib
 import json
@@ -22,6 +24,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 GET = os.path.join(REPO, "scripts", "get.sh")
 INSTALL = os.path.join(REPO, "scripts", "install.sh")
 README = os.path.join(REPO, "README.md")
+GUIDE = os.path.join(REPO, "docs", "guide.md")
 
 
 def read(p):
@@ -34,8 +37,15 @@ UNI_SHA = re.search(r"^UNINSTALL_SHA256=([0-9a-f]{64})$", read(GET), re.M).group
 UNINSTALL_LINE = ('/bin/bash -p -c \'s="$(/usr/bin/curl -q -fsSL https://github.com/nagisanzenin/INIT-Agent/releases/download/%s/uninstall.sh)"'
                   ' && printf "%%s\\n" "$s" | /usr/bin/python3 -Ic "import hashlib,sys;sys.exit(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()'
                   '!=sys.argv[1] and sys.argv[2])" %s "the download is not the uninstall.sh of INIT %s: nothing ran" && /bin/bash -p -c'
-                  ' "$s" uninstall.sh\'' % (UNI_TAG, UNI_SHA, UNI_TAG))  # the README's line (v0.6.0)
+                  ' "$s" uninstall.sh\'' % (UNI_TAG, UNI_SHA, UNI_TAG))  # the guide's line (v0.6.0)
 GET_LINE = "\n".join(l for l in read(GET).splitlines() if re.match(r"UNINSTALL_(TAG|SHA256)=", l))  # get.sh's pins
+
+
+def guide_line():
+    """The uninstall line as the guide prints it: its first fenced block that names uninstall.sh."""
+    m = re.search(r"^```sh\n(/bin/bash -p -c [^\n]*uninstall\.sh[^\n]*)\n```$", read(GUIDE), re.M)
+    assert m, "the guide has no uninstall line in a code block"
+    return m.group(1)
 CARGO = os.path.join(REPO, "root", "Cargo.toml")
 
 class Summary(unittest.TestCase):
@@ -125,7 +135,7 @@ class Summary(unittest.TestCase):
     def test_the_uninstall_line_runs_under_bash_p(self):
         # v0.5.4 (review 6): macOS /bin/sh is bash 3.2 as sh, which honours SHELLOPTS=xtrace with a PS4 that runs commands;
         # one swapped "$f" between the download and its run. bash -p ignores SHELLOPTS (and BASH_ENV, exported functions)
-        line = re.search(r"^To uninstall \(everything goes to the Trash\): `([^`]*)`", read(README), re.M).group(1)
+        line = guide_line()
         self.assertTrue(line.startswith("/bin/bash -p -c 's=\"$(/usr/bin/curl -q -fsSL "), line)
         # one single-quoted word, so fish reads it the same: its single quotes decode only `\\` and `\'`, and the one `\`
         # (printf's "%s\n", the §4.3 review B1) is followed by neither
@@ -146,19 +156,29 @@ class Summary(unittest.TestCase):
             self.assertEqual(a, b)
             self.assertTrue(a.endswith(UNINSTALL_LINE), a)
 
-    def test_the_readme_uninstall_line_is_the_one_get_sh_prints(self):
-        line = re.search(r"^To uninstall \(everything goes to the Trash\): `([^`]*)`", read(README), re.M)
-        self.assertIsNotNone(line, "README has no uninstall line")
+    def test_the_guides_uninstall_line_is_the_one_get_sh_prints(self):
+        line = guide_line()
         src = "\n".join([functions(GET, "shq", "rh_env", "uninstall_line"), 'RH="$HOME/.init-root"', GET_LINE,
                          next(l for l in read(GET).splitlines() if l.startswith("UNINSTALL=")), 'printf "%s" "$UNINSTALL"'])
         pw = subprocess.run(["/usr/bin/python3", "-I", "-c", "import os,pwd;print(pwd.getpwuid(os.getuid()).pw_dir)"],
                             capture_output=True, text=True).stdout.strip()
         p = subprocess.run(["/bin/sh", "-c", src], env={"PATH": "/usr/bin:/bin", "HOME": pw}, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=30)  # reads nothing in that home: the default home's line
-        self.assertEqual(line.group(1), p.stdout)
-        # v0.5.4 (review 6): with a custom ROOT_HOME the line fails closed ("nothing to uninstall"); README says what to add
-        self.assertTrue(line.string[line.end():].startswith(" (installed with a custom `INIT_ROOT_HOME`: put "
-                                                             "`INIT_ROOT_HOME=<that directory>` in front)"), line.string[line.end():][:120])
+        self.assertEqual(line, p.stdout)
+        # v0.5.4 (review 6): with a custom ROOT_HOME the line fails closed ("nothing to uninstall"); the guide says what
+        # to add, on the same screen as the line
+        guide = read(GUIDE)
+        at = guide.index(line)
+        self.assertIn("put the same `INIT_ROOT_HOME=<that directory>` before `/bin/bash`", guide[at:at + 3000])
+
+    def test_readme_links_to_the_guides_line_and_holds_no_copy(self):
+        # 2026-11-11: the line (about 600 characters) left README; a copy there could also go stale against get.sh's pins
+        readme = read(README)
+        self.assertIn("uninstall", readme)
+        self.assertIn("(docs/guide.md#install-upgrade-uninstall)", readme)
+        self.assertNotIn("uninstall.sh", readme)
+        self.assertNotIn("/bin/bash -p -c", readme)
+        self.assertRegex(read(GUIDE), r"(?m)^## Install, upgrade, uninstall$")
 
 
 class Pins(unittest.TestCase):
@@ -179,7 +199,7 @@ class Pins(unittest.TestCase):
         guide = read(os.path.join(REPO, "docs", "guide.md"))
         self.assertEqual(guide.count("```sh\n%s\n```" % UNINSTALL_LINE), 2, "below the guide's first table, and its Uninstall section")
         self.assertEqual(guide.count(UNINSTALL_LINE), 2, "no other copy in the guide")
-        self.assertIn("`%s`" % UNINSTALL_LINE, read(README))
+        self.assertNotIn(UNINSTALL_LINE, read(README))  # README links to the guide's copy (the test above)
 
     def test_no_copy_of_the_line_sits_in_a_table_row(self):
         # REV-D-EDGE D1: the line holds a `|`, which ends a GFM table cell even inside a code span, so a copy in a table
