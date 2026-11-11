@@ -1,0 +1,62 @@
+{
+ "body_sha256": "e67aec2c8238705b79dc672ba580978582af1678f680329e481cf622a776e526",
+ "bundle": "init-v0.6.0-preview-linux-x86_64.tar.gz",
+ "bundle_bytes": 73567214,
+ "checks": {
+  "gate_g0_to_g3_pass": true,
+  "genesis_body_is_prebuilt": true,
+  "install_with_rust_plus_first_reply_le_390s": true,
+  "old_name_old_launcher_removed": true,
+  "promote_job_succeeded": true,
+  "promote_started_by_agent": true,
+  "reply_is_the_mocks": true,
+  "status_json_evolution_t2": true,
+  "toolchain_in_test_home": true
+ },
+ "mock_requests": 19,
+ "ok": true,
+ "promote": {
+  "error": null,
+  "job": "j-000001",
+  "sha": "fa709081e7b96bcf30e886a6e610b21d3bde90ca",
+  "stages": [
+   {
+    "pass": true,
+    "stage": "G0",
+    "wall_ms": 695808
+   },
+   {
+    "pass": true,
+    "stage": "G1",
+    "wall_ms": 997
+   },
+   {
+    "pass": true,
+    "stage": "G2",
+    "wall_ms": 19439
+   },
+   {
+    "pass": true,
+    "stage": "G3",
+    "wall_ms": 696914
+   },
+   {
+    "pass": true,
+    "stage": "handoff",
+    "wall_ms": 4361
+   }
+  ],
+  "state": "succeeded"
+ },
+ "reply": "hello from the mock",
+ "rust": "installed by get.sh into the test home",
+ "times_ms": {
+  "drive_wall": 555,
+  "get_sh_install": 25257,
+  "get_sh_to_first_reply": 28046,
+  "promote_wait": 1420295,
+  "start_to_ready": 2167
+ },
+ "toolchain": "/tmp/e/target/test-homes/ub2/home/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu",
+ "v": 1
+}

@@ -1004,10 +1004,13 @@ After a demotion below L3, the audited-good tuple keeps whatever kernel it has, 
 | watch path | an owner-chosen file appears, for example in a synced folder (`panic.watch_paths`) | the watcher's 1 s `lstat` | ≤ 1 s | optional |
 | mirror ref | the owner creates branch `panic` on the mirror remote, for example from a phone (`panic.mirror_ref = true`) | `git ls-remote <url> refs/heads/panic` every `panic.mirror_poll_s` (300 s), on the mirror thread. It fires once per commit id, so after `resume` a stale `panic` branch does not panic again until it changes. | ≤ 300 s | optional |
 
-The zone can trigger none of them:
+The zone can trigger none of them, except a watch path under full access:
 - `owner.sock` and the latch are inside `ROOT_HOME` (tail Z1, Z6);
 - signals to processes outside the instance's own sandbox are denied (Z7);
-- watch paths must lie outside `INIT_HOME` (C8), and Z3 stops the zone writing anywhere outside `INIT_HOME`;
+- watch paths must lie outside `INIT_HOME` (C8). In workspace mode Z3 stops the zone writing anywhere outside
+  `INIT_HOME` and its start folder. Under full access (the default) the full grant has no deny for watch paths, so
+  the zone can create a watch path (a panic) or delete it within the 1 s poll (no panic), and recreate it so that
+  `resume` is refused (v0.6.0; corrected after the release, the deny is planned for v0.6.1);
 - the mirror's deploy key lives in `ROOT_HOME/keys`.
 
 #### 3.9.2 Actions, in order

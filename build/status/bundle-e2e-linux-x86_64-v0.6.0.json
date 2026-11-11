@@ -1,0 +1,26 @@
+{
+ "body_sha256": "e67aec2c8238705b79dc672ba580978582af1678f680329e481cf622a776e526",
+ "bundle": "init-v0.6.0-preview-linux-x86_64.tar.gz",
+ "bundle_bytes": 73567214,
+ "checks": {
+  "genesis_body_is_prebuilt": true,
+  "install_with_rust_plus_first_reply_le_390s": true,
+  "old_name_old_launcher_removed": true,
+  "published_view_evolution_t2": true,
+  "reply_is_the_mocks": true,
+  "status_json_evolution_t2": true,
+  "toolchain_in_test_home": true
+ },
+ "mock_requests": 2,
+ "ok": true,
+ "reply": "hello from the mock",
+ "rust": "installed by get.sh into the test home",
+ "times_ms": {
+  "drive_wall": 320,
+  "get_sh_install": 26478,
+  "get_sh_to_first_reply": 28024,
+  "start_to_ready": 1160
+ },
+ "toolchain": "/tmp/e/target/test-homes/ube/home/.rustup/toolchains/1.97.1-x86_64-unknown-linux-gnu",
+ "v": 1
+}

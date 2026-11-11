@@ -301,6 +301,18 @@ with ChatGPT not exercised with a real sign-in (the mock's OAuth mode only; Not 
   23,031, 3,450). The TCB split (root.md §4.8, by file): wholly TCB 9,191, upper bound 13,866, the rest 19,286
   (v0.5.6: 8,344, 12,630, 13,851); `ptr.rs` (224) joins the store and the pointers.
 
+### Corrections after the release (2026-11-11; build/status/REL-060.md §7.5)
+- Text only, the release unchanged; a v0.6.1 patch fixes the code findings. The notes: deepseek-v4-pro keeps its
+  live mark without a live run; L7 ran live on Messages only; pause on the release bundle idle 39 ms; the release
+  bundle's first T2 run 1,297 s at load 45–59; 13 distinct matrix rows, not 14; the cargo counts are results over
+  CI steps (at least 2,444 distinct); "$0.04" is one mock run at list price, and the two smaller figures (no public
+  source) are dropped; the Linux x86_64 run's receipts added (`bundle-*-linux-x86_64-v0.6.0.json`); the dependency
+  build measured twice; the review rounds were the day before; one default rule in Verified, and the public commit
+  for 81a897a1 (536afc5); the corpus's load. The guide: a time row for every release v0.5.0 to v0.6.0; get.sh's
+  range; the source build's time; two full-access limits (the terminal device, by reading; panic watch paths).
+  root.md: the zone can reach a watch path under full access. providers-v2.md: the catalog signature as built. The
+  notes list each with its reason, and the known limits until v0.6.1.
+
 ## v0.5.6-preview (2026-11-01)
 
 A hotfix for v0.5.5's post-release review (REL-055 §7.5; the full record is build/status/REL-056.md). E2, L5 and M #1

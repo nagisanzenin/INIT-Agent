@@ -1,27 +1,26 @@
 {
- "body_sha256": "7df3a161ba9b38541066c5b565c350999adc2d04f539b8e803c84a2355163124",
- "bundle": "init-v0.4.1-preview-macos-arm64.tar.gz",
- "bundle_bytes": 54876996,
+ "body_sha256": "6d63873134f0d56a9d59e363f4ff03f5d18e983e048761d204913a15afef9662",
+ "bundle": "init-v0.6.0-preview-macos-arm64.tar.gz",
+ "bundle_bytes": 57588855,
  "checks": {
   "genesis_body_is_prebuilt": true,
-  "install_plus_first_reply_le_90s": true,
-  "no_toolchain_recorded": true,
-  "old_name_macos_shim": true,
-  "published_view_evolution": true,
+  "install_with_rust_plus_first_reply_le_390s": true,
+  "old_name_old_launcher_removed": true,
+  "published_view_evolution_t2": true,
   "reply_is_the_mocks": true,
-  "status_json_evolution": true,
-  "status_says_T0_with_rustup": true
+  "status_json_evolution_t2": true,
+  "toolchain_in_test_home": true
  },
  "mock_requests": 2,
  "ok": true,
  "reply": "hello from the mock",
- "rust": "none (--no-rust)",
+ "rust": "installed by get.sh into the test home",
  "times_ms": {
-  "drive_wall": 330,
-  "get_sh_install": 9346,
-  "get_sh_to_first_reply": 12830,
-  "start_to_ready": 2425
+  "drive_wall": 601,
+  "get_sh_install": 37433,
+  "get_sh_to_first_reply": 40004,
+  "start_to_ready": 1807
  },
- "toolchain": "None",
+ "toolchain": "~/Documents/INIT Agent/target/test-homes/ube/home/.rustup/toolchains/1.97.1-aarch64-apple-darwin",
  "v": 1
 }
