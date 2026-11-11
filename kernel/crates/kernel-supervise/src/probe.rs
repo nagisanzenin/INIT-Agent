@@ -136,6 +136,8 @@ pub struct ProbeOutcome {
 pub trait ProbeScope: Send + Sync {
     /// Bind the lane at `socket` before the body is spawned. `probe_id` is the root's id.
     fn open(&self, socket: &Path, probe_id: &str) -> Result<(), String>;
+    /// The probe body is running as `pid` (lane AUTH §5.3: plan routes only on its own connections).
+    fn started(&self, _pid: i32) {}
     /// The lane's current `ScopeSummary` (kernel/proxy.md §4.4).
     fn summary(&self) -> serde_json::Value;
     /// Close the lane; its final `ScopeSummary`.
@@ -211,7 +213,7 @@ pub fn probe_scoped(sp: Arc<dyn Spawner>, home: &Path, cfg: &KernelCfg, c: &Cand
         let _ = std::fs::create_dir_all(&run_dir);
         h.open(root.id(), o.purpose);
     }
-    let test_vars = spawnspec::own_test_vars();
+    let test_vars = spawnspec::test_vars(cfg);
     let env = spawnspec::body_env(&spawnspec::BodyEnv {
         root: root.root(),
         run_dir: &run_dir,
@@ -255,6 +257,9 @@ pub fn probe_scoped(sp: Arc<dyn Spawner>, home: &Path, cfg: &KernelCfg, c: &Cand
     };
     if let Some(h) = lane_hook() {
         h.started(root.id(), &s.instance);
+    }
+    if let Some(sc) = &scope {
+        sc.started(s.pid);
     }
     // stdout → <root>/stdout.jsonl (4 MiB cap); stderr → a 1 MiB tail in memory.
     let mut pumps = Vec::new();

@@ -16,6 +16,7 @@ as it is. (An upgrade runs /usr/bin/curl, never one on PATH: the case that passe
 https://127.0.0.1:1/, which refuses at once.) Needs a host get.sh accepts (macOS 14+ on arm64, or Linux with
 /usr/bin/bwrap and /usr/bin/python3); anything else skips. Stdlib only.
 """
+import hashlib
 import os
 import re
 import platform
@@ -27,7 +28,11 @@ from test_printed_commands import GET_URL, run_pipe, shq
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GET = os.path.join(REPO, "scripts", "get.sh")
-UNINSTALL = "https://raw.githubusercontent.com/nagisanzenin/INIT-Agent/main/scripts/uninstall.sh"
+with open(GET) as _f:  # v0.6.0: the release's uninstall.sh asset that get.sh pins, by its tag and sha256
+    _get = _f.read()
+UNI_TAG = re.search(r"^UNINSTALL_TAG=(\S+)$", _get, re.M).group(1)
+UNI_SHA = re.search(r"^UNINSTALL_SHA256=([0-9a-f]{64})$", _get, re.M).group(1)
+UNINSTALL = "https://github.com/nagisanzenin/INIT-Agent/releases/download/%s/uninstall.sh" % UNI_TAG
 DIST = "https://127.0.0.1:1/rel/latest/download"
 
 
@@ -89,6 +94,8 @@ class InstalledRelease(unittest.TestCase):
                 self.assertIn("INIT %s is installed" % version, p.stderr)
                 self.assertIn("before 0.4.1 is not supported", p.stderr)
                 self.assertIn(UNINSTALL, p.stderr)
+                self.assertIn(" %s " % UNI_SHA, p.stderr)  # v0.6.0: run only with that sha256
+                self.assertNotIn("raw.githubusercontent.com", p.stderr)  # never main's file
                 self.assertNotIn("init-agent upgrade", p.stderr)
                 self.assertNotIn("curl ran", p.stderr)
 
@@ -137,11 +144,12 @@ class InstalledRelease(unittest.TestCase):
 
     def test_the_uninstall_line_reads_the_same_in_sh_bash_zsh_and_fish(self):
         # v0.5.4 (the post-release review of v0.5.3): `f="$(mktemp)" && …` is not fish. The line is /bin/sh -c with one
-        # single-quoted word that holds no ' or \ (fish 3.1 or newer also reads the INIT_ROOT_HOME= prefix), so every one
-        # of these shells hands sh the same text; it parses in sh, bash and zsh, and runs as printed
+        # single-quoted word that holds no ' and no \ before a \ or ' (fish 3.1 or newer also reads the INIT_ROOT_HOME=
+        # prefix, and fish's single quotes decode only \\ and \'; v0.6.0's one \ is printf's "%s\n", the §4.3 review B1),
+        # so every one of these shells hands sh the same text; it parses in sh, bash and zsh, and runs as printed
         p = self.run_get("0.3.1")
-        line = next(l.strip() for l in p.stderr.splitlines() if "scripts/uninstall.sh)" in l)
-        m = re.fullmatch(r"(INIT_ROOT_HOME=[^\s'\\]+ )?/bin/bash -p -c '([^'\\]*)'", line)
+        line = next(l.strip() for l in p.stderr.splitlines() if "/uninstall.sh)" in l)
+        m = re.fullmatch(r"(INIT_ROOT_HOME=[^\s'\\]+ )?/bin/bash -p -c '((?:[^'\\]|\\[^'\\])*)'", line)
         self.assertIsNotNone(m, line)
         for sh in ("/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash"):
             with self.subTest(shell=sh):
@@ -152,17 +160,27 @@ class InstalledRelease(unittest.TestCase):
         # v0.5.4 (the release review): system paths for mktemp and curl (-q: no ~/.curlrc), bash -p (no BASH_ENV,
         # SHELLOPTS or exported functions); no tool is found on PATH, where a directory may be the agent's
         body = m.group(2)
-        # v0.5.5 (review B of lane J): the download stays in memory (no mktemp file to replace)
-        for want in ('s="$(/usr/bin/curl -q -fsSL %s)"' % UNINSTALL, '/bin/bash -p -c "$s" uninstall.sh'):
+        # v0.5.5 (review B of lane J): the download stays in memory (no mktemp file to replace); v0.6.0: it runs only when
+        # the sha256 of what bash would run is the pinned one, checked by /usr/bin/python3 in isolated mode
+        for want in ('s="$(/usr/bin/curl -q -fsSL %s)"' % UNINSTALL,
+                     ' && printf "%%s\\n" "$s" | /usr/bin/python3 -Ic "import hashlib,sys;sys.exit(hashlib.sha256(sys.stdin.buffer.read())'
+                     '.hexdigest()!=sys.argv[1] and sys.argv[2])" %s "the download is not the uninstall.sh of INIT %s: nothing ran" && '
+                     % (UNI_SHA, UNI_TAG), '/bin/bash -p -c "$s" uninstall.sh'):
             self.assertIn(want, body)
         self.assertNotIn("mktemp", body)
         with tempfile.TemporaryDirectory() as d:  # the download replaced by a copy of a stand-in uninstaller
             stand_in = os.path.join(d, "u.sh")
             with open(stand_in, "w") as f:
                 f.write('echo "home=$INIT_ROOT_HOME"\n')
+            with open(stand_in, "rb") as f:
+                stand_sha = hashlib.sha256(f.read()).hexdigest()
+            sh = "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh"
             run = line.replace("/usr/bin/curl -q -fsSL %s" % UNINSTALL, "/bin/cat %s" % stand_in)
-            q = subprocess.run(["/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh", "-c", run],
-                               env={"PATH": "/usr/bin:/bin", "HOME": self.home}, capture_output=True, text=True, timeout=30)
+            q = subprocess.run([sh, "-c", run], env={"PATH": "/usr/bin:/bin", "HOME": self.home}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(q.returncode, 1, run + q.stdout + q.stderr)  # not the pinned file: it runs nothing
+            self.assertEqual((q.stdout, q.stderr), ("", "the download is not the uninstall.sh of INIT %s: nothing ran\n" % UNI_TAG))
+            run = run.replace(" %s " % UNI_SHA, " %s " % stand_sha)  # the stand-in pinned instead: the home reaches it
+            q = subprocess.run([sh, "-c", run], env={"PATH": "/usr/bin:/bin", "HOME": self.home}, capture_output=True, text=True, timeout=30)
             self.assertEqual(q.stdout.strip(), "home=%s" % self.rh, run + q.stderr)
 
     def test_unreadable_version_lists_every_path(self):

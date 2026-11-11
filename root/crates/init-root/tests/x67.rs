@@ -126,6 +126,15 @@ impl Drop for Daemon {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        // ROOTFIX2: SIGTERM, the Root's orderly exit (sup.rs `leave`: it ends holding the lineage lock, so no record is left
+        // half-written), then a hard kill only if it has not ended within 15 s
+        if self.0.try_wait().is_ok_and(|s| s.is_none()) { // still running and not reaped: the pid is ours
+            let _ = unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        }
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(15) && self.0.try_wait().is_ok_and(|s| s.is_none()) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -136,7 +145,7 @@ impl Drop for Daemon {
 #[test]
 fn the_kernel_reads_extend_mode_from_boot_and_ceilings() {
     for (name, extra, want) in [("free", "[extend]\nmode = \"free\"\n", "free"), ("gated", "", "gated")] {
-        let h = home(name);
+        let h = home(&name[..2]); // "fr", "ga": ROOT_HOME stays 3+ bytes under the 80-byte bound (ROOTFIX4)
         h.install(&charter(extra));
         let d = h.daemon("2030-01-01T00:00:00Z");
         let boot = h.fk("boot").pop().unwrap();
@@ -154,7 +163,7 @@ fn the_kernel_reads_extend_mode_from_boot_and_ceilings() {
 /// expires and the charter's value is back.
 #[test]
 fn rf27_grant_over_the_control_link_and_owner_lines() {
-    let h = home("grant");
+    let h = home("gr"); // short: ROOT_HOME stays 3+ bytes under the 80-byte bound (ROOTFIX4)
     h.install(&charter(""));
     let d = h.daemon("2030-01-01T00:00:00Z");
     let bad = h.kernel_call("grant.request", json!({"kind": "sandbox.read_deny", "value": 1, "why": "x"}));
@@ -171,11 +180,13 @@ fn rf27_grant_over_the_control_link_and_owner_lines() {
     wait(10, "the grant record", || !h.records("grant").is_empty());
     let g = h.records("grant")[0].clone();
     assert_eq!((g["decision"].as_str(), g["until"].as_str(), g["value"].as_str()), (Some("approve"), Some("2030-01-03T00:00:00.000Z"), Some("8.00")));
-    assert_eq!(h.day_musd(), 8_000_000, "the effective charter carries the grant");
+    // the record is appended before the effective charter is refreshed (grant.rs `approve`, `tick_at`): the value
+    // follows within the wait, not at the instant the record appears (INT-C: this race failed twice under load)
+    wait(10, "the effective charter carries the grant", || h.day_musd() == 8_000_000);
     h.ok(&["test", "clock", "--advance", &(3 * 86_400).to_string()]);
     wait(10, "the expiry record", || h.records("grant").len() == 2);
     assert_eq!(h.records("grant")[1]["decision"], "expired");
-    assert_eq!(h.day_musd(), 5_000_000, "back to the charter's value");
+    wait(10, "back to the charter's value", || h.day_musd() == 5_000_000);
     drop(d);
     fs::remove_dir_all(&h.dir).unwrap();
 }

@@ -65,7 +65,7 @@ pub fn stats(st: &Shared, scope: &Scope) -> Value {
     let now = now_ms();
     let cfg = st.cfg();
     let level = st.level();
-    let s = scope.state.lock().map(|s| s.clone()).unwrap_or_default();
+    let s = scope.lock_state().clone();
     let a = st.acct.lock().map(|a| a.clone());
     let Ok(a) = a else { return json!({"v": 1}) };
     let by_model: Map<String, Value> = a

@@ -1,0 +1,1 @@
+{"models":[{"details":{"families":["qwen3moe"],"family":"qwen3moe","format":"gguf","parameter_size":"35B","parent_model":"","quantization_level":"Q4_K_M"},"digest":"4dbc6cdac0bc2e42f3770bd2deeec470c6a0a958eb2c27e097d535445bbc7031","model":"qwen3.6:35b-a3b","modified_at":"1970-01-01T00:00:00Z","name":"qwen3.6:35b-a3b","size":21000000000}]}

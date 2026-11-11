@@ -1,0 +1,17 @@
+diff --git a/src/main.rs b/src/main.rs
+index 6fe9a9c..b3cc519 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -92,3 +92,12 @@ mod tests {
+         assert_eq!(v.to_string(), r#"{"a":2,"b":1}"#);
+     }
+ }
++
++#[cfg(test)]
++mod corpus_k3 {
++    #[test]
++    fn mistyped() {
++        let n: u32 = "corpus K3";
++        assert_eq!(n, 0);
++    }
++}

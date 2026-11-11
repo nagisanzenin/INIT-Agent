@@ -41,7 +41,9 @@ pub mod code {
     /// ADR-011 A1 (§2.1): on the free path these commands run but are advisory: a failure is
     /// recorded ([`super::Advisory`]) and G0 goes on. The body's tests may still veto the change
     /// after it went live (A3, which reads the `test` step's record). The build, the policy, the
-    /// shape checks and `cargo check` stay blocking.
+    /// shape checks and every clippy failure that lints alone do not explain (`gate.g0.check`, as the
+    /// removed `cargo check` failed on: a compiler error, a cargo error, a failed run; a timeout is
+    /// `gate.g0.timeout`; run.rs `clippy_render`) stay blocking.
     pub const ADVISORY: [&str; 4] = [CLIPPY, EXT_CLIPPY, TEST, EXT_TEST];
 
     /// The shape codes in their fixed reporting order (gate.md §3.3 step 3).
@@ -141,7 +143,10 @@ fn cmd(code: &'static str, argv: Vec<String>) -> Cmd {
 }
 
 /// The G0 command list (gate.md §3.3). `has_ext` = the tree has `ext/Cargo.toml`; without it the
-/// `$E` commands and step 6 are left out.
+/// `$E` commands and step 6 are left out. v0.6.0 (L5-5): step 4, `cargo check`, is no step of its own: `clippy`
+/// lints every target, with JSON diagnostics so that a failure lints do not explain is reported as `gate.g0.check`
+/// (run.rs `clippy_render`), and [`clippy_confirmation`] (step 4's command) runs inside the clippy step after every
+/// clippy run that passed or failed with lints only (KSFIX2: clippy's `--cfg clippy` and cargo's fail-fast hide units).
 pub fn steps(has_ext: bool) -> Vec<Step> {
     let meta = ["--format-version", "1", "--frozen", "--no-deps"];
     let mut metadata = vec![cmd(code::METADATA, cargo("metadata", false, &meta))];
@@ -168,27 +173,6 @@ pub fn steps(has_ext: bool) -> Vec<Step> {
             timeout_s: None,
         },
         Step {
-            n: 4,
-            name: "check",
-            action: Action::Commands {
-                cmds: vec![cmd(
-                    code::CHECK,
-                    cargo(
-                        "check",
-                        false,
-                        &[
-                            "--workspace",
-                            "--all-targets",
-                            "--frozen",
-                            "--message-format",
-                            "short",
-                        ],
-                    ),
-                )],
-            },
-            timeout_s: Some(300),
-        },
-        Step {
             n: 5,
             name: "clippy",
             action: Action::Commands {
@@ -202,7 +186,7 @@ pub fn steps(has_ext: bool) -> Vec<Step> {
                             "--all-targets",
                             "--frozen",
                             "--message-format",
-                            "short",
+                            "json-diagnostic-short",
                             "--",
                             "-D",
                             "warnings",
@@ -272,6 +256,24 @@ pub fn steps(has_ext: bool) -> Vec<Step> {
         timeout_s: Some(600),
     });
     v
+}
+
+/// REV-E E-G1, E-G2, REV-F F-G1 (v0.6.0, KSFIX2): the compiler's word after every `clippy` run that passed or failed
+/// with lints only. cargo stops at the first failing unit, so a failing run says nothing of the units it never started;
+/// a `-D warnings` of the candidate's own config looks like the gate's; and clippy compiles with `--cfg clippy`, so it
+/// never compiles an item under `#[cfg(not(clippy))]`, pass or fail. This is v0.5.6's step 4 as it was (`cargo check`,
+/// without the gate's `-D warnings`), run in the `clippy` step's time (run.rs), on every path: it fails →
+/// `gate.g0.check`, blocking; it passes → clippy's verdict stands. Not in [`steps`], so the dependency stub does not
+/// run it (it builds the same dependency units as `clippy`).
+pub fn clippy_confirmation() -> Cmd {
+    cmd(
+        code::CHECK,
+        cargo(
+            "check",
+            false,
+            &["--workspace", "--all-targets", "--frozen", "--message-format", "short"],
+        ),
+    )
 }
 
 /// Inputs of the G0 environment: supervise.md §3.6.2's env table plus gate.md §3.3's additions.
@@ -373,16 +375,12 @@ mod tests {
                 "metadata",
                 "build_config",
                 "shape",
-                "check",
                 "clippy",
                 "test"
             ]
         );
         let timeouts: Vec<_> = s.iter().map(|s| s.timeout_s).collect();
-        assert_eq!(
-            timeouts,
-            [Some(60), None, None, Some(300), Some(300), Some(600)]
-        );
+        assert_eq!(timeouts, [Some(60), None, None, Some(300), Some(600)]);
         let Action::Commands { cmds } = &s[0].action else {
             panic!()
         };
@@ -392,14 +390,14 @@ mod tests {
             "cargo metadata --config source.crates-io.replace-with=\"vendored-sources\" \
              --config source.vendored-sources.directory=\"vendor\" --format-version 1 --frozen --no-deps"
         );
-        let Action::Commands { cmds } = &s[4].action else {
+        let Action::Commands { cmds } = &s[3].action else {
             panic!()
         };
         assert_eq!(
             cmds[0].argv.join(" "),
             "cargo clippy --config source.crates-io.replace-with=\"vendored-sources\" \
              --config source.vendored-sources.directory=\"vendor\" --workspace --all-targets --frozen \
-             --message-format short -- -D warnings"
+             --message-format json-diagnostic-short -- -D warnings"
         );
         assert_eq!(cmds[0].code, code::CLIPPY);
         for st in &s {
@@ -419,6 +417,18 @@ mod tests {
         }
         assert_eq!(s[2].codes(), code::SHAPE_ORDER.to_vec());
         assert_eq!(s[1].codes(), vec![code::BUILD_CONFIG]);
+        // REV-E E-G1: the confirmation is v0.5.6's step 4, byte for byte, and no step of its own.
+        let c = clippy_confirmation();
+        assert_eq!(
+            (c.argv.join(" ").as_str(), c.code),
+            (
+                "cargo check --config source.crates-io.replace-with=\"vendored-sources\" \
+                 --config source.vendored-sources.directory=\"vendor\" --workspace --all-targets --frozen \
+                 --message-format short",
+                code::CHECK
+            )
+        );
+        assert!(!s.iter().any(|st| st.codes().contains(&code::CHECK)));
     }
 
     #[test]
@@ -431,7 +441,6 @@ mod tests {
                 "metadata",
                 "build_config",
                 "shape",
-                "check",
                 "clippy",
                 "ext",
                 "test"
@@ -439,7 +448,8 @@ mod tests {
         );
         assert_eq!(
             s.iter().map(|s| s.n).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7]
+            [1, 2, 3, 5, 6, 7],
+            "gate.md's step numbers; step 4 (`check`) is gone"
         );
         let Action::Commands { cmds } = &s[0].action else {
             panic!()
@@ -452,8 +462,8 @@ mod tests {
                 .join(" ")
                 .contains("--manifest-path ext/Cargo.toml --format-version 1")
         );
-        assert_eq!(s[5].codes(), vec![code::EXT_BUILD, code::EXT_CLIPPY]);
-        let Action::Commands { cmds } = &s[5].action else {
+        assert_eq!(s[4].codes(), vec![code::EXT_BUILD, code::EXT_CLIPPY]);
+        let Action::Commands { cmds } = &s[4].action else {
             panic!()
         };
         assert!(
@@ -468,8 +478,8 @@ mod tests {
                 .join(" ")
                 .ends_with("--target wasm32-wasip2 --message-format short -- -D warnings")
         );
-        assert_eq!(s[6].codes(), vec![code::TEST, code::EXT_TEST]);
-        assert_eq!(s[6].timeout_s, Some(600));
+        assert_eq!(s[5].codes(), vec![code::TEST, code::EXT_TEST]);
+        assert_eq!(s[5].timeout_s, Some(600));
     }
 
     #[test]

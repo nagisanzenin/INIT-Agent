@@ -96,6 +96,38 @@ fn sv35_rollback_system_restores_bin_and_lineage_from_the_tuple() {
     remove_home(&home);
 }
 
+/// v0.6.0 (user session v0.5.6-new, finding 2): the kept change Y was LKG, then /panic and /resume rolled the system back
+/// to tuple X (boot `panic_resume`). lkg.json was rewritten to X (§3.7.3 step 5), but the machine kept the LKG it read
+/// before the rewrite, so `/status` said "sha X · lkg Y", and a later crash of a provisional body would have rolled back to
+/// Y's label on X's binary. The machine's LKG is now the one written: the status line says lkg X.
+#[test]
+fn a_panic_resume_boot_takes_the_tuple_body_as_its_lkg() {
+    let _wd = init_testkit::watchdog::arm("a_panic_resume_boot_takes_the_tuple_body_as_its_lkg", WD);
+    let (home, x, y) = promoted_home("r-plkg");
+    // Y was kept (LKG) before the panic
+    let p = home.join("state/kernel/lkg.json");
+    let kept = init_proto::files::LkgFile { v: init_proto::icj::V1, sha: y.clone(), binary: "bin/init-body.lkg".into(),
+        binary_sha256: sha256_file(&home.join("bin/init-body.lkg")), tree: format!("lineage/trees/{}", &y[..12]),
+        reason: init_proto::files::LkgReason::G4Pass, lineage_seq: Some(14), seq: 2, prev_sha: Some(x.clone()), gate_job: Some("j-000002".into()),
+        committed_at: "2026-11-01T16:19:44.600Z".into(), model: None, ext_set: None };
+    kernel_supervise::fsx::write_json(&p, &kept).unwrap();
+    let pristine = home.join("cache/pristine-body");
+    std::fs::copy(testbody(), &pristine).unwrap();
+    let tuple_bin = sha256_file(&pristine);
+    let fr = FakeRoot::new(&home, Opts { reason: ZoneBootReason::PanicResume, tuple_sha: x.clone(), tuple_binary: tuple_bin.clone(), store: BTreeMap::from([(tuple_bin, pristine)]), ..Opts::default() });
+    let (h, code) = fr.start_in_process();
+    body_ready(&fr);
+    assert_eq!(read_json(&p)["sha"], x.as_str(), "lkg.json names the tuple's body");
+    assert_eq!(h.snapshot().unwrap().lkg_sha, x, "and so does the machine");
+    fr.owner_line("/status");
+    let x12: String = x.chars().take(12).collect();
+    let line = fr.wait_for("the /status line", T, |s| s.events.iter().filter(|e| e.ev == "owner.out").filter_map(|e| e.data["frame"]["text"].as_str())
+        .find(|t| t.starts_with("slot ")).map(str::to_string));
+    assert!(line.contains(&format!("sha {x12} · lkg {x12} ·")), "{line}");
+    stop(&fr, code);
+    remove_home(&home);
+}
+
 #[test]
 fn f15_corrupt_lkg_is_fetched_from_the_store_on_a_cold_start() {
     let _wd = init_testkit::watchdog::arm("f15_corrupt_lkg_is_fetched_from_the_store_on_a_cold_start", Duration::from_secs(30));

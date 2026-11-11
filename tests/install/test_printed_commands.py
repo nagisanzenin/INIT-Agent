@@ -29,6 +29,7 @@ Nothing is installed and no real ROOT_HOME is touched: the functions and the blo
 against a stand-in bin/init-root. A printed `/usr/bin/curl … | … /bin/sh …` runs with a script in place of the download
 (run_pipe). Stdlib only.
 """
+import hashlib
 import os
 import pwd
 import re
@@ -69,6 +70,7 @@ NAMES_INIT_AGENT = [
     ("install.sh", "(in a new terminal, init-agent alone:"),                     # what plain init-agent needs: a new terminal
     ("uninstall.sh", 'PATH_BEGIN="# >>> INIT: the init-agent command on PATH'),
     ("uninstall.sh", 'PATH_END="# <<< INIT: the init-agent command on PATH'),
+    ("init-agent", 'PATH_BEGIN="# >>> INIT: the init-agent command on PATH'),     # v0.6.0: the doctor's scan
     ("install.sh", 'WHY="0.4.1 has no init-agent upgrade"'),            # why the safe line: no such subcommand
     ("install.sh", "0.5.0's own init-agent upgrade runs"),
     ("install.sh", "(from 0.4.1 or 0.5.0, init-agent upgrade does not apply:"),
@@ -331,11 +333,13 @@ class PrintedCommands(unittest.TestCase):
             stand_in = os.path.join(t, "net.sh")  # v0.5.5: what the download brings (the line runs it from memory)
             with open(stand_in, "w") as f:
                 f.write('echo "home=${INIT_ROOT_HOME-unset}|args=$*"\n')
+            with open(stand_in, "rb") as f:
+                pinned = hashlib.sha256(f.read()).hexdigest()  # v0.6.0: the line runs it only with this sha256
             pw = os.path.join(t, "pw")
             for rh, want in ((os.path.join(t, "o r"), "home=%s|args=" % os.path.join(t, "o r")),
                              (os.path.join(pw, ".init-root"), "home=unset|args=")):
                 env = {"PATH": "/usr/bin:/bin", "LANG": "C", "RH": rh, "IH": os.path.join(t, "ih"), "PW_HOME": pw,
-                       "REPO": repo, "VERSION": "9.9.9", "T_START": "0"}
+                       "REPO": repo, "VERSION": "9.9.9", "T_START": "0", "UNI_TAG": "v9.9.9-test", "UNI_SHA": pinned}
                 p = subprocess.run(["/bin/bash", "-c", helpers + "\n" + m.group(0)], env=env, capture_output=True,
                                    text=True, timeout=30)
                 self.assertEqual(p.returncode, 0, p.stderr)
@@ -343,7 +347,7 @@ class PrintedCommands(unittest.TestCase):
                 cmd = line[len("Uninstall:"):].strip()
                 self.assertEqual(cmd.startswith("INIT_ROOT_HOME="), rh != os.path.join(pw, ".init-root"), line)
                 self.assertNotIn(repo, cmd, "this release's own copy, which a full-access agent can change")
-                url = "https://raw.githubusercontent.com/nagisanzenin/INIT-Agent/main/scripts/uninstall.sh"
+                url = "https://github.com/nagisanzenin/INIT-Agent/releases/download/v9.9.9-test/uninstall.sh"
                 self.assertIn("/usr/bin/curl -q -fsSL %s)" % url, cmd)
                 run = cmd.replace("/usr/bin/curl -q -fsSL %s" % url, "/bin/cat %s" % shq(stand_in))
                 self.assertEqual(self.run_printed(run, pw), want, cmd)
@@ -587,6 +591,9 @@ class LauncherPrints(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("init-agent upgrade [--version V | --bundle FILE.tar.gz --sha256 HEX]", p.stdout)
+        # v0.6.0: the usage whole, from its first line to the end of its last sentence
+        self.assertTrue(p.stdout.startswith("#   init-agent upgrade ["), p.stdout)
+        self.assertTrue(p.stdout.endswith("because the agent can reach none of those paths.\n"), p.stdout)
 
     def test_the_tui_gets_the_launchers_path(self):
         # the TUI prints `init-agent` in its quit line; the launcher tells it where it is

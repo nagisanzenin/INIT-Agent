@@ -279,3 +279,46 @@ impl ExtHostApi for FakeHost {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
     }
 }
+
+/// True while `pid` exists, a zombie included (`kill -s 0` reaches one): false means gone and reaped.
+/// `/bin/kill`, then `/usr/bin/kill`, then `/bin/sh`'s builtin, as `tools::bash::group_alive`.
+pub fn pid_alive(pid: u32) -> bool {
+    let target = pid.to_string();
+    let quiet = |c: &mut std::process::Command| {
+        c.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    };
+    for bin in ["/bin/kill", "/usr/bin/kill"] {
+        if let Ok(st) = quiet(std::process::Command::new(bin).args(["-s", "0", "--", &target])) {
+            return st.success();
+        }
+    }
+    quiet(std::process::Command::new("/bin/sh").args(["-c", &format!("kill -s 0 {target}")]))
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// True when `INIT_SEED_PERF_BOUNDS=1`: the seed's latency and cost bounds are then asserted (latencies on the fastest
+/// of 3 tries), as a measurement a quiet machine can enforce. G0 runs the suite with a cleared environment, so a user's
+/// self-change is never refused on a latency (REV-D S-1, S-2); without the switch each test asserts the path and
+/// prints the figure.
+pub fn perf_bounds() -> bool {
+    std::env::var_os("INIT_SEED_PERF_BOUNDS").is_some_and(|v| v == "1")
+}
+
+/// A latency bound held on the fastest of 3 tries (lane L, v0.6.0). The seed's suite is G0's `test` step, and one
+/// slow try on a busy machine failed sound self-changes (build/status/lanes-060/L.md §10.10). `try_once` runs and
+/// checks the whole scenario and returns the span it timed; the test passes when the fastest try is under `bound`,
+/// and stops at the first that is. A slow path slows every try; a load spike rarely does.
+pub fn best_of_3(bound: Duration, mut try_once: impl FnMut() -> Duration) {
+    let mut best = Duration::MAX;
+    for _ in 0..3 {
+        best = best.min(try_once());
+        if best < bound {
+            return;
+        }
+    }
+    panic!("fastest of 3 tries: {best:?} (bound {bound:?})");
+}

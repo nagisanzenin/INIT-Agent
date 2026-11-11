@@ -259,6 +259,15 @@ impl Drop for Daemon {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        // ROOTFIX2: SIGTERM, the Root's orderly exit (sup.rs `leave`: it ends holding the lineage lock, so no record is left
+        // half-written), then a hard kill only if it has not ended within 15 s
+        if self.0.try_wait().is_ok_and(|s| s.is_none()) { // still running and not reaped: the pid is ours
+            let _ = unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        }
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(15) && self.0.try_wait().is_ok_and(|s| s.is_none()) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -439,6 +448,41 @@ fn a_panic_after_a_committed_upgrade_resumes_on_the_upgraded_kernel() {
     h.verify();
 }
 
+/// v0.6.0 (lane E2): the owner's gated `/rollback` that the last Root recorded (`lkg{owner_rollback}`) and did not restart
+/// on is the next Root start's restart (tests/e2.rs). An upgrade in that gap would replace the tuple that runs, the undone
+/// change, and its replace step would end the wait, so the owner's intent would be lost again. It is refused and changes
+/// nothing; once a Root start has run the owner's restart, the upgrade goes ahead.
+#[test]
+fn an_upgrade_waits_for_the_restart_of_the_owners_rollback() {
+    let h = home("ow");
+    h.install();
+    { let _d = h.daemon(); } // the seedless genesis tuple: current, lkg and audited
+    let (genesis, _) = h.ptrs();
+    {
+        let _d = h.daemon();
+        // the owner's record, as `tuple::undo_kept` appends it, with no restart after it (the Root ends before one)
+        h.append(json!([{"kind": "lkg", "data": {"reason": "owner_rollback", "tuple": genesis, "undo": "t0123456789ab"}}]));
+    }
+    let rollbacks = h.records().iter().filter(|r| r["kind"] == "rollback").count();
+    let r1 = h.release("rel1", "9.1.0-test", "release one", None);
+    let before = h.live();
+    let o = h.upgrade(&r1, &["--bin-dir", h.dir.join(".local/bin").to_str().unwrap()]);
+    assert_eq!(code(&o), Some(3), "refused: {}", err(&o));
+    assert!(err(&o).contains("your /rollback waits for the agent to restart on its target; start the Root first"), "{}", err(&o));
+    // review §4.3 N2: the way out under the v0.5.6 Root, which dropped the restart at its start (tuple.rs `owner_rollback_pending`)
+    assert!(err(&o).contains("a Root before v0.6.0 does not: then type /rollback lkg in init-agent"), "{}", err(&o));
+    assert_eq!(h.live(), before, "a refusal changes nothing");
+    assert!(!h.rh.join("state/upgrade.json").exists());
+    {
+        let _d = h.daemon(); // its first start is the owner's restart
+        let rb = h.last("rollback");
+        assert_eq!((rb["data"]["to"].as_str(), rb["data"]["target"].as_str()), (Some(genesis.as_str()), Some("parent")), "{rb}");
+        assert_eq!(h.records().iter().filter(|r| r["kind"] == "rollback").count(), rollbacks + 1);
+    }
+    let o = h.upgrade(&r1, &["--bin-dir", h.dir.join(".local/bin").to_str().unwrap()]);
+    assert_eq!(code(&o), Some(0), "{}", err(&o));
+}
+
 /// R-UNDO (v0.5.2, the post-release review of v0.5.1): a Root started while an upgrade is pending (a login after a
 /// terminal closed during the probe) never runs the zone on the upgrade's tuple with the old kernel's anchors. In
 /// `replaced` the start rolls the upgrade back and exits (the service then starts the old Root); in `committing` it
@@ -479,6 +523,9 @@ fn a_start_mid_upgrade_never_runs_the_zone_on_mixed_anchors() {
     assert_eq!(code(&o), Some(0), "{}", err(&o));
     let out: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap();
     assert!(out.get("next").is_none() && out["upgrade"].is_string(), "{out}");
+    // v0.6.0 (user session v0.5.6-returning, finding 3): the body's binary hash is named `binary`, its source sha `sha`
+    // beside it (a seedless test home has neither)
+    assert_eq!(out["body"], json!({"binary": null, "sha": null}), "{out}");
     assert_eq!(h.journal()["phase"], "replaced");
     let (n0, (upgraded, _)) = (fk_lines(), h.ptrs());
     assert_ne!(upgraded, genesis);
@@ -1072,4 +1119,66 @@ fn the_genesis_last_resort_after_an_upgrade_runs_the_release_kernel() {
     wait(10, "owner.sock", || UnixStream::connect(h.rh.join("run/owner.sock")).is_ok());
     wait(30, "Halted{no_tuple}", || h.ok("status", json!({}))["halted"] == "no_tuple");
     assert_ne!(sha(&h.ih.join("kernel/bin/init-kernel")), kernel0, "the install's kernel was never installed again");
+}
+
+/// ROOTFIX2 (release protocol §4.5, class 2): a Root that dies hard (SIGKILL, power loss, OOM) in the middle of an append
+/// leaves an incomplete last record: here the NUL bytes a SIGKILL leaves on APFS, then half a record. With the Root down,
+/// (b) `audit verify` and `--full` check every complete record and report the incomplete append, exit 0; (c) `status`
+/// reads the same state as before the crash (the level from every complete record); (a) the next start runs, and sets
+/// those bytes aside in `lineage/torn-<time>.bin`, which the audit then names; (d) `upgrade`'s preflight passes and the
+/// upgrade's own Root sets them aside too. No record is lost or rewritten: the chain before is a prefix of the chain after.
+#[test]
+fn a_torn_last_record_never_blocks_the_audit_status_start_or_upgrade() {
+    let h = home("tk");
+    h.install();
+    {
+        let _d = h.daemon(); // the genesis tuple
+        h.append(json!([{"kind": "ladder", "data": {"cause": "unlock", "direction": "up", "from": 0, "to": 2, "trigger": {"kind": "test_fixture", "seq": 0}}}]));
+    }
+    let file = h.rh.join("lineage/lineage.jsonl");
+    let status = || serde_json::from_slice::<Value>(&h.run(Path::new(BIN), &["status", "--json"]).stdout).unwrap();
+    let (s0, recs0) = (status(), h.records());
+    assert_eq!((s0["slot"].as_str(), s0["level"].as_i64()), (Some("down"), Some(2)), "{s0}");
+    let aside = || fs::read_dir(h.rh.join("lineage")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("torn-") && n.ends_with(".bin")).collect::<Vec<_>>();
+    let tear = |tail: &[u8]| {
+        let mut b = fs::read(&file).unwrap();
+        assert!(b.ends_with(b"\n"));
+        b.extend_from_slice(tail);
+        fs::write(&file, b).unwrap();
+    };
+    let prefix = || {
+        let now = h.records();
+        assert!(now.len() >= recs0.len() && now[..recs0.len()] == recs0[..], "every record before the crash is kept as it was");
+    };
+    tear(&[0u8; 400]);
+    // (b) the audit, both ways
+    for args in [&["audit", "verify"][..], &["audit", "verify", "--full"]] {
+        let o = h.run(Path::new(BIN), args);
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(code(&o), Some(0), "{args:?}: {}", err(&o));
+        assert!(out.contains(&format!("lineage ok: {} records", recs0.len())) && out.contains("the last append is incomplete: 400 bytes"), "{out}");
+    }
+    // (c) status with the Root down: the same state
+    assert_eq!(status(), s0);
+    // (a) the next start runs and sets the bytes aside
+    {
+        let _d = h.daemon();
+        assert_eq!(aside().len(), 1);
+        assert_eq!(fs::read(h.rh.join("lineage").join(&aside()[0])).unwrap(), vec![0u8; 400], "exactly the incomplete bytes");
+        prefix();
+    }
+    let o = h.run(Path::new(BIN), &["audit", "verify", "--full"]);
+    assert!(code(&o) == Some(0) && String::from_utf8_lossy(&o.stdout).contains("set aside at a Root start: lineage/torn-"), "{}", err(&o));
+    // (d) half a record, then the upgrade: its preflight passes, its own Root sets the bytes aside
+    let last = fs::read_to_string(&file).unwrap().lines().last().unwrap().to_string();
+    tear(&last.as_bytes()[..last.len() / 2]);
+    let r1 = h.release("rel1", "9.1.0-test", "release one", None);
+    let o = h.upgrade(&r1, &["--bin-dir", h.dir.join(".local/bin").to_str().unwrap()]);
+    assert_eq!(code(&o), Some(0), "{}", err(&o));
+    assert_eq!(h.journal()["phase"], "replaced");
+    assert_eq!(aside().len(), 2, "{:?}", aside());
+    assert!(fs::read_to_string(&file).unwrap().ends_with('\n'));
+    prefix();
+    h.verify();
 }

@@ -31,6 +31,10 @@ fn rows_of(t: &Transcript, abs: usize, width: usize, verbose: bool, now: Instant
         }
         return rows;
     }
+    // v0.6.0 (U2): /details' pointer to the earlier activities says what to do here, not to press Ctrl-O
+    if matches!(&b.kind, Kind::Info(t) if t == crate::app::DETAILS_EARLIER) {
+        return vec![Line::from_span(format!("· {}", crate::app::DETAILS_EARLIER_HERE), Style::dim()).truncate(width.saturating_sub(2))];
+    }
     if let Kind::TurnEnd(text) = &b.kind {
         let mut l = Line::from_span("· ", Style::dim());
         l.extend(super::sanitize::inline(text, Style::dim()));
@@ -39,7 +43,7 @@ fn rows_of(t: &Transcript, abs: usize, width: usize, verbose: bool, now: Instant
     let o = RowOpts { verbose, expanded: b.expanded, spin: 0, first: true };
     let mut rows = block_rows(&b.kind, width.saturating_sub(2), now, &o);
     if b.expanded && b.at_ms > 0 && !matches!(b.kind, Kind::Activity(_)) {
-        rows.push(Line::from_span(format!("    at {}", crate::time::utc_hms(b.at_ms)), Style::dim()));
+        rows.push(Line::from_span(format!("    at {}", crate::time::clock(b.at_ms)), Style::dim()));
     }
     rows
 }

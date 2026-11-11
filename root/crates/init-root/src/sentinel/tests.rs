@@ -945,3 +945,24 @@ fn kernel_idle_closes_the_owner_turn() {
     e.line(&cx(T0 + 3200), "o3", "also count words");
     assert_eq!(e.turn.as_ref().unwrap().steered, 1);
 }
+
+/// PV-08 (the plan policy's owner-turn window): only an owner line opens it; a request alone opens a background turn,
+/// which does not count; the window closes when the turn does (quiet, or the 15-minute cap).
+#[test]
+fn owner_turn_window_for_the_plan() {
+    let mut e = Engine::new(Some("tP"));
+    assert!(!e.owner_turn());
+    e.req_start(&cx(T0), "x1", 100);
+    assert_eq!(e.turn.as_ref().unwrap().kind, "background");
+    assert!(!e.owner_turn(), "a background turn is not the owner's");
+    e.req_end(&cx(T0 + 500), "x1", 1, false);
+    e.line(&cx(T0 + 1000), "o1", "hi");
+    assert!(e.owner_turn());
+    e.tick(&cx(T0 + 1000 + engine::QUIET_MS));
+    assert!(!e.owner_turn(), "closed after the quiet time");
+    e.line(&cx(T0 + 100_000), "o2", "again");
+    e.req_start(&cx(T0 + 100_100), "x2", 10);
+    assert!(e.owner_turn());
+    e.tick(&cx(T0 + 100_000 + engine::TURN_CAP_MS));
+    assert!(!e.owner_turn(), "closed at the cap, a request still in flight");
+}

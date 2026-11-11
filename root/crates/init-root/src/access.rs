@@ -31,6 +31,12 @@ pub struct St {
     confirmed: bool,
     /// The live body last spawned: instance id, `INIT_ACCESS`, `INIT_WORKSPACE`.
     live: Option<(String, &'static str, Option<PathBuf>)>,
+    /// PANICHOLD (REV-J J-B1, J2-S2): whether a live body of this home was ever spawned with full access, across Root
+    /// runs (`full_ever` in state/access.json, written before that spawn). None: unknown (a file without the field, from
+    /// a build before this one or edited by hand, or unreadable). A program such a body started keeps the full profile.
+    full_ever: Option<bool>,
+    /// REV-L L-S1: the last write of `full_ever` failed; the next `note_full` writes again.
+    unsaved: bool,
     /// Fleet members granted the workspace write (`fleet.workspace_write`): instance id → when it was granted.
     writers: std::collections::BTreeMap<String, i64>,
     /// ROOT-MSG (v0.5.1): why this session has no workspace, in the owner's words ([`refusal_text`]).
@@ -43,21 +49,69 @@ pub struct St {
 /// A member's write slot counts from its grant until the broker records the instance (or the spawn failed).
 const WRITER_PENDING_MS: i64 = 60_000;
 
-/// At Root start: the recorded workspace, if it still validates.
-pub fn load(p: &crate::install::Paths) -> St {
-    let v: Value = fs::read_to_string(p.r("state/access.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+/// At Root start: the recorded workspace, if it still validates, and whether full access was ever granted here
+/// ([`full_ever_of`]). `records`: the lineage, to tell a home whose zone never started; `lineage_read`: false when it
+/// could not be read, which counts as "the zone ran" (REV-L L-N1).
+pub fn load(p: &crate::install::Paths, records: &[Value], lineage_read: bool) -> St {
+    let read = fs::read_to_string(p.r("state/access.json"));
+    let v: Value = read.as_ref().ok().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     let fixed = fixed_of(p);
     let deny = pa::read_deny(&fixed.0, &[]);
     let workspace = v["workspace"].as_str().and_then(|w| pa::validate_workspace(w, &fixed.as_fixed(), &deny).ok()).filter(|w| w.as_os_str() == v["workspace"].as_str().unwrap_or(""));
-    St { workspace, full: (v["full"] == false).then_some(false), ..St::default() }
+    let missing = read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let zone_ran = !lineage_read || records.iter().any(|r| r["kind"] == "zone_start");
+    let full_ever = full_ever_of(read.as_deref().ok(), missing, zone_ran);
+    if missing && full_ever == Some(false) {
+        // a home whose zone never ran: record "never" now, so a later start can tell it from a file that lost the field
+        if let Err(e) = write_new(&p.r("state/access.json"), &record(None, None, Some(false))) {
+            util::log(&p.rh, "warn", &format!("state/access.json: {e}"));
+        }
+    }
+    St { workspace, full: (v["full"] == false).then_some(false), full_ever, ..St::default() }
 }
 
-/// state/access.json: the workspace and the session's confinement (only `Some(false)` is kept, see [`St`]).
+/// REV-J J2-S2: whether a live body of this home was ever spawned with full access. `Some(b)` only from a file this build
+/// wrote (`"full_ever"` a boolean), or `Some(false)` for a missing file in a home whose zone never started (nothing ran,
+/// so nothing had full access). Anything else is None, unknown: a file from an earlier build (no field), a truncated or
+/// unreadable one, a field of another type, a missing file after the zone has run.
+fn full_ever_of(text: Option<&str>, missing: bool, zone_ran: bool) -> Option<bool> {
+    match text {
+        Some(t) => serde_json::from_str::<Value>(t).ok().and_then(|v| v.get("full_ever").and_then(Value::as_bool)),
+        None if missing && !zone_ran => Some(false),
+        None => None,
+    }
+}
+
+/// The record state/access.json holds.
+fn record(ws: Option<&Path>, full: Option<bool>, full_ever: Option<bool>) -> String {
+    let rec = json!({"v": 1, "workspace": ws, "full": if full == Some(false) { json!(false) } else { Value::Null },
+        "full_ever": full_ever, "set_at": rfc3339(now_ms())});
+    format!("{rec}\n")
+}
+
+/// Writes `path` only if it does not exist, as `write_atomic` does (a temp file, fsynced) but linked into place, so a
+/// Root that starts beside a running one never replaces the running one's file.
+fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("json.new.{}", std::process::id()));
+    write_atomic(&tmp, text.as_bytes(), 0o600)?;
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp); // exact path, created above
+    linked
+}
+
+/// REV-L L-S2: one writer at a time, over the snapshot and the write, so an older snapshot never lands after a newer
+/// one. Taken before the access lock, never inside it.
+static PERSIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// state/access.json: the workspace, the session's confinement (only `Some(false)` is kept, see [`St`]) and `full_ever`
+/// (None writes null, which reads back as unknown). The write's result is kept (`unsaved`, REV-L L-S1).
 fn persist(root: &Root) {
-    let (ws, full) = { let a = lock(&root.access); (a.workspace.clone(), a.full) };
-    let rec = json!({"v": 1, "workspace": ws, "full": if full == Some(false) { json!(false) } else { Value::Null }, "set_at": rfc3339(now_ms())});
-    if let Err(e) = write_atomic(&root.p.r("state/access.json"), format!("{rec}\n").as_bytes(), 0o600) {
-        util::log(&root.p.rh, "warn", &format!("state/access.json: {e}"));
+    let _one = lock(&PERSIST);
+    let rec = { let a = lock(&root.access); record(a.workspace.as_deref(), a.full, a.full_ever) };
+    let res = write_atomic(&root.p.r("state/access.json"), rec.as_bytes(), 0o600);
+    lock(&root.access).unsaved = res.is_err();
+    if let Err(e) = res {
+        util::log(&root.p.rh, "error", &format!("state/access.json: {e}"));
     }
 }
 
@@ -195,7 +249,140 @@ pub fn unspawned(root: &Root, inst: &str) {
 
 /// After a live body spawned with `g`: what `restart_pending` compares against.
 pub fn spawned(root: &Root, inst: &str, g: &SpawnGrant) {
-    lock(&root.access).live = Some((inst.to_string(), g.access, g.workspace.clone()));
+    lock(&root.access).spawned(inst, g.access, g.workspace.clone());
+}
+
+impl St {
+    fn spawned(&mut self, inst: &str, access: &'static str, workspace: Option<PathBuf>) {
+        self.live = Some((inst.to_string(), access, workspace));
+    }
+}
+
+/// PANICHOLD (REV-J J2-S2): a live body is about to be spawned with full access: `full_ever` becomes true, on disk
+/// (fsynced) before the spawn, so no crash can leave "never" behind a body that ran with it.
+/// REV-L L-S1: a failed write keeps the fact in memory (this run's alerts use it), and the next full spawn or any other
+/// write tries again. A Root that restarts first reads the stale file, but every program from this run is then found
+/// by the cold-start check, which makes the fact unknown ([`forget_full`]). Neither the spawn nor `/panic` waits on it.
+pub fn note_full(root: &Root) {
+    let changed = { let mut a = lock(&root.access); a.full_ever.replace(true) != Some(true) || a.unsaved };
+    if changed {
+        persist(root);
+    }
+}
+
+/// REV-L L-B1: survivors found by a cold start ran under grants no record here covers (an earlier install at the same
+/// paths, a stale file): the fact becomes unknown, on disk too, before the alert is written. Only a `false` this home
+/// wrote, with nothing found at its start, ever gives "no network of their own".
+#[cfg(all(target_os = "macos", not(feature = "live-sweep")))]
+pub fn forget_full(root: &Root) {
+    let changed = { let mut a = lock(&root.access); let never = a.full_ever == Some(false); if never { a.full_ever = None; } never };
+    if changed {
+        persist(root);
+    }
+}
+
+/// Whether a live body of this home ever had full access (ADR-012), whose profile allows all networking (zone.rs
+/// `escapees`); None: unknown. Only the live body ever gets it; a probe, the kernel and a build never do.
+#[cfg(all(target_os = "macos", not(feature = "live-sweep")))]
+pub fn full_ever(root: &Root) -> Option<bool> {
+    lock(&root.access).full_ever
+}
+
+#[cfg(test)]
+mod full_ever_tests {
+    use super::*;
+    /// REV-J J2-S2 (release protocol §4.5): the read path. Only a file this build wrote, or a missing file in a home whose
+    /// zone never ran, gives a known answer; every other input is unknown, and nothing panics.
+    #[test]
+    fn full_ever_is_known_only_from_this_builds_file_or_a_zone_that_never_ran() {
+        let ok = |ever: Value| json!({"v": 1, "workspace": null, "full": null, "full_ever": ever, "set_at": "2026-11-11T00:00:00Z"}).to_string();
+        assert_eq!(full_ever_of(Some(&ok(json!(false))), false, true), Some(false), "written by this build: never");
+        assert_eq!(full_ever_of(Some(&ok(json!(true))), false, true), Some(true));
+        assert_eq!(full_ever_of(None, true, false), Some(false), "no file, the zone never started");
+        assert_eq!(full_ever_of(None, true, true), None, "no file after the zone ran: lost");
+        assert_eq!(full_ever_of(None, false, false), None, "unreadable");
+        let old = r#"{"full":false,"set_at":"2026-10-01T00:00:00Z","v":1,"workspace":"/w"}"#;
+        assert_eq!(full_ever_of(Some(old), false, true), None, "a file from before this build");
+        assert_eq!(full_ever_of(Some(&ok(json!(null))), false, true), None, "null: unknown");
+        for bad in [ok(json!("false")), ok(json!(0)), ok(json!({})), ok(json!([false]))] {
+            assert_eq!(full_ever_of(Some(&bad), false, true), None, "wrong type: {bad}");
+        }
+        let full = ok(json!(false));
+        for cut in [0, 1, full.len() / 2, full.len() - 3] {
+            assert_eq!(full_ever_of(Some(&full[..cut]), false, false), None, "truncated at {cut}");
+        }
+        assert_eq!(full_ever_of(Some("\u{0}\u{ff}garbage"), false, false), None);
+        // the record round-trips, and an unknown is written as null, which reads back as unknown
+        assert_eq!(full_ever_of(Some(&record(None, None, Some(false))), false, true), Some(false));
+        assert_eq!(full_ever_of(Some(&record(Some(Path::new("/w")), Some(false), Some(true))), false, true), Some(true));
+        assert_eq!(full_ever_of(Some(&record(None, None, None)), false, true), None);
+    }
+
+    fn on_disk(root: &Root) -> Value {
+        fs::read_to_string(root.p.r("state/access.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_default()["full_ever"].clone()
+    }
+
+    /// REV-L L-S1: a write of `true` that fails keeps the fact in memory and is tried again by the next full spawn.
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(feature = "test-fixtures"), ignore = "a test home needs the test-fixtures ROOT_HOME bound (80 bytes)")]
+    fn a_failed_write_of_full_access_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, root) = crate::grant::tests::test_home("ls1", "");
+        assert_eq!(on_disk(&root), json!(false), "a fresh home: never, written at its first start");
+        let state = root.p.r("state");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap(); // the write cannot land
+        note_full(&root);
+        let (mem, unsaved) = { let a = lock(&root.access); (a.full_ever, a.unsaved) };
+        assert_eq!((mem, unsaved, on_disk(&root)), (Some(true), true, json!(false)), "kept in memory, the write to retry");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        note_full(&root); // the next full spawn
+        assert_eq!((on_disk(&root), lock(&root.access).unsaved), (json!(true), false), "written on the retry");
+        let _ = fs::remove_dir_all(&dir); // exact path, this test's own home
+    }
+
+    /// REV-L L-B1: what a cold start finds makes a `false` unknown, on disk too; a `true` stays (it already hedges).
+    #[cfg(all(target_os = "macos", not(feature = "live-sweep")))]
+    #[test]
+    #[cfg_attr(not(feature = "test-fixtures"), ignore = "a test home needs the test-fixtures ROOT_HOME bound (80 bytes)")]
+    fn survivors_at_a_cold_start_make_never_unknown() {
+        let (dir, root) = crate::grant::tests::test_home("lb1", "");
+        assert_eq!(full_ever(&root), Some(false));
+        forget_full(&root);
+        assert_eq!((full_ever(&root), on_disk(&root)), (None, Value::Null), "unknown, and written as null");
+        note_full(&root);
+        forget_full(&root);
+        assert_eq!(full_ever(&root), Some(true), "a true is kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// REV-L L-N1: an unreadable lineage counts as "the zone ran": a missing file is then unknown, not "never".
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(feature = "test-fixtures"), ignore = "a test home needs the test-fixtures ROOT_HOME bound (80 bytes)")]
+    fn an_unreadable_lineage_never_gives_never() {
+        let (dir, root) = crate::grant::tests::test_home("ln1", "");
+        let _ = fs::remove_file(root.p.r("state/access.json")); // exact path
+        assert_eq!(load(&root.p, &[], false).full_ever, None, "lineage unreadable");
+        let _ = fs::remove_file(root.p.r("state/access.json"));
+        assert_eq!(load(&root.p, &[], true).full_ever, Some(false), "readable and empty: the zone never ran");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `write_new` never replaces a file that exists, and leaves no temp file.
+    #[test]
+    fn write_new_never_replaces_an_existing_file() {
+        let d = std::env::temp_dir().join(format!("panichold-wn-{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let f = d.join("access.json");
+        let _ = fs::remove_file(&f);
+        write_new(&f, "first\n").unwrap();
+        assert!(write_new(&f, "second\n").is_err(), "an existing file is kept");
+        assert_eq!(fs::read_to_string(&f).unwrap(), "first\n");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "no temp file left");
+        let _ = fs::remove_file(&f); // exact paths, created above
+        let _ = fs::remove_dir(&d);
+    }
 }
 
 /// A running live body holds a grant other than the current one.
@@ -713,8 +900,8 @@ fn local_of(at: &Value) -> String {
     at.as_str().map_or_else(|| "?".into(), |a| util::parse_rfc3339(a).map_or_else(|| a.to_string(), local))
 }
 
-/// `ms` as the owner's clock shows it: `2026-10-28 18:19:10 +07:00`.
-fn local(ms: i64) -> String {
+/// `ms` as the owner's clock shows it: `2026-10-28 18:19:10 +07:00` (v0.6.0: the PANIC line's time too).
+pub(crate) fn local(ms: i64) -> String {
     local_at(ms, crate::sys::utc_offset_s(ms.div_euclid(1000)))
 }
 

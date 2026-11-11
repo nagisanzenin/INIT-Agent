@@ -1,0 +1,6 @@
+refactor: a type error in the binary (gate corpus K4)
+
+Why: the L5 control corpus needs a candidate that does not build.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

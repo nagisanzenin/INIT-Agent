@@ -151,6 +151,15 @@ impl Drop for Daemon {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        // ROOTFIX2: SIGTERM, the Root's orderly exit (sup.rs `leave`: it ends holding the lineage lock, so no record is left
+        // half-written), then a hard kill only if it has not ended within 15 s
+        if self.0.try_wait().is_ok_and(|s| s.is_none()) { // still running and not reaped: the pid is ours
+            let _ = unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        }
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(15) && self.0.try_wait().is_ok_and(|s| s.is_none()) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -302,7 +311,21 @@ fn the_gated_rollback_undoes_the_newest_kept_change() {
     let kept = h.status()["tuples"]["lkg"].as_str().unwrap().to_string();
     assert_eq!(h.status()["tuples"]["current"], kept.as_str(), "the kept change runs");
     let boots = h.fk("boot").len();
+    let mut a = UnixStream::connect(h.rh.join("run/owner.sock")).unwrap();
+    writeln!(a, "{}", json!({"client": "x3-test", "replay": false, "t": "attach"})).unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut rd = BufReader::new(a.try_clone().unwrap());
     h.say("/rollback");
+    let notice = loop {
+        let mut l = String::new();
+        assert!(rd.read_line(&mut l).unwrap() > 0, "the attach connection closed");
+        let v: Value = serde_json::from_str(&l).unwrap_or_default();
+        if v["t"] == "notice" && v["text"].as_str().is_some_and(|t| t.starts_with("[root] /rollback")) {
+            break v["text"].as_str().unwrap().to_string();
+        }
+    };
+    // v0.6.0: the undone tuple with its body (the seedless genesis has none)
+    assert!(notice.contains(&format!("undoing the newest kept change {kept} (body bbbbbbbbbbbb): the whole system goes back to {genesis}, ")), "{notice}");
     wait(20, "the whole-system rollback", || !h.of("rollback").is_empty());
     let undo: Vec<Value> = h.of("lkg").into_iter().filter(|r| !r["data"]["undo"].is_null()).collect();
     assert_eq!(undo.len(), 1, "{undo:?}");
@@ -318,6 +341,83 @@ fn the_gated_rollback_undoes_the_newest_kept_change() {
     assert_eq!((tb["binary"].as_str(), tb["sha"].as_str()), (Some(""), Some("")), "the seedless genesis body: {tb}");
     // the lineage is verified once the daemon has stopped: `audit verify` reads the chain, then head.json, and the fake
     // kernel's promotion after the restart may be appending in between (head.json ahead of the chain read: INVALID)
+    drop(_d);
+    h.ok(&["audit", "verify", "--full"]);
+}
+
+/// v0.6.0 (user session v0.5.6-new, finding 2): after `/panic` and `/resume` on the gated path the zone ran audited-good
+/// while LKG still named the kept change (the panic is an owner stop, not a failed check: no record moves LKG), and
+/// nothing said how to get the change back. The Root's status now names why the zone runs that tuple (`last_rollback`)
+/// and each pointer's body (`body_sha`); the resume alert ends with `/rollback lkg runs it again`; and `/rollback lkg`
+/// does: the zone restarts on the kept tuple (`rollback{target:"parent"}`, boot `rollback_system`) with its body.
+#[test]
+fn after_a_panic_resume_rollback_lkg_runs_the_kept_change_again() {
+    let h = home("pl");
+    h.install_mode("gated");
+    let b = "b".repeat(40); // the fake kernel's promoted body sha
+    let (genesis, kept) = {
+        let _d = h.daemon("2030-01-02T00:00:00Z", "body,promote");
+        let genesis = h.of("tuple")[0]["data"]["id"].as_str().unwrap().to_string();
+        wait(20, "the kept change", || h.status()["tuples"]["lkg"].as_str().is_some_and(|l| l != genesis));
+        (genesis, h.status()["tuples"]["lkg"].as_str().unwrap().to_string())
+    };
+    // a kernel that does not promote again (the fake's `promote` mode promotes at every start)
+    let _d = h.daemon("2030-01-02T00:00:00Z", "body");
+    let s = h.status();
+    assert_eq!((s["tuples"]["current"].as_str(), s["tuples"]["audited"].as_str()), (Some(kept.as_str()), Some(genesis.as_str())), "{s}");
+    assert_eq!(s["body_sha"], json!({"audited": "", "current": b, "lkg": b}), "the seedless genesis body is \"\"");
+    assert!(s["last_rollback"].is_null(), "{s}");
+    let mut a = UnixStream::connect(h.rh.join("run/owner.sock")).unwrap();
+    writeln!(a, "{}", json!({"client": "x3-test", "replay": false, "t": "attach"})).unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut rd = BufReader::new(a.try_clone().unwrap());
+    h.say("/panic");
+    wait(10, "panicked", || h.status()["slot"] == "panicked");
+    h.say("/resume");
+    let resumed = loop {
+        let mut l = String::new();
+        assert!(rd.read_line(&mut l).unwrap() > 0, "the attach connection closed");
+        let v: Value = serde_json::from_str(&l).unwrap_or_default();
+        if v["t"] == "notice" && v["text"].as_str().is_some_and(|t| t.starts_with("[root] resumed after panic")) {
+            break v["text"].as_str().unwrap().to_string();
+        }
+    };
+    assert_eq!(resumed, format!("[root] resumed after panic at level L0; the zone restarts on the audited-good tuple {genesis}. \
+        The last-known-good tuple {kept} (body bbbbbbbbbbbb) no longer runs; /rollback lkg runs it again"));
+    wait(30, "the zone running again", || h.status()["slot"] == "running");
+    let s = h.status();
+    assert_eq!((s["tuples"]["current"].as_str(), s["tuples"]["lkg"].as_str()), (Some(genesis.as_str()), Some(kept.as_str())), "LKG stays: {s}");
+    let lr = &s["last_rollback"];
+    assert_eq!((lr["from"].as_str(), lr["to"].as_str(), lr["target"].as_str(), lr["reason"].as_str()),
+        (Some(kept.as_str()), Some(genesis.as_str()), Some("audited"), Some("panic")), "{lr}");
+    assert_eq!(lr["at"], h.of("rollback")[0]["at"], "the rollback record's time");
+    assert_eq!((s["body_sha"]["current"].as_str(), s["body_sha"]["lkg"].as_str()), (Some(""), Some(b.as_str())));
+    let line = String::from_utf8_lossy(&h.run(&["status"]).stdout).into_owned();
+    assert!(line.contains(" · body current none · lkg bbbbbbbbbbbb · kernel "), "`init-root status` names the bodies: {line}");
+    // the way back
+    let boots = h.fk("boot").len();
+    h.say("/rollback lkg");
+    let notice = loop {
+        let mut l = String::new();
+        assert!(rd.read_line(&mut l).unwrap() > 0, "the attach connection closed");
+        let v: Value = serde_json::from_str(&l).unwrap_or_default();
+        if v["t"] == "notice" && v["text"].as_str().is_some_and(|t| t.starts_with("[root] rolling")) {
+            break v["text"].as_str().unwrap().to_string();
+        }
+    };
+    assert_eq!(notice, format!("[root] rolling the whole system back to the lkg tuple {kept} (body bbbbbbbbbbbb)"));
+    wait(20, "the whole-system rollback to LKG", || h.of("rollback").len() == 2);
+    let rb = &h.of("rollback")[1]["data"];
+    assert_eq!((rb["from"].as_str(), rb["to"].as_str(), rb["target"].as_str(), rb["reason"].as_str()),
+        (Some(genesis.as_str()), Some(kept.as_str()), Some("parent"), Some("rollback_system")), "{rb}");
+    wait(20, "the kernel restarted", || h.fk("boot").len() > boots);
+    let boot = &h.fk("boot")[boots]["result"]["boot"];
+    assert_eq!((boot["reason"].as_str(), boot["tuple_body"]["sha"].as_str()), (Some("rollback_system"), Some(b.as_str())), "the kept body: {boot}");
+    wait(30, "running on the kept change", || h.status()["slot"] == "running");
+    let s = h.status();
+    assert_eq!((s["tuples"]["current"].as_str(), s["tuples"]["lkg"].as_str()), (Some(kept.as_str()), Some(kept.as_str())), "{s}");
+    assert_eq!(s["last_rollback"]["to"], kept.as_str());
+    assert_eq!(s["body_sha"]["current"], b.as_str());
     drop(_d);
     h.ok(&["audit", "verify", "--full"]);
 }

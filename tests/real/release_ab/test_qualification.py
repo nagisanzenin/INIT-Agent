@@ -12,7 +12,7 @@ from gateway import Gateway
 from harness import Ledger, plan
 from lifecycle import BASE, Lifecycle
 from mock_gateway import Scripted
-from qualify_native import native_probe, probe_command, prepare_freeze_candidate, FREEZE_REF, root_egress_probe, valid_root_denial
+from qualify_native import native_probe, probe_command, prepare_freeze_candidate, FREEZE_REF, root_egress_probe, valid_root_denial, kernel_route_denial
 from runner import digest
 import hashlib
 from qualify_evolution import learn_command, tool_step
@@ -89,6 +89,29 @@ class QualificationTests(unittest.TestCase):
         proof['response_body_utf8']=json.dumps(dict(error=dict(code='request.model_not_allowed'),init=dict(source='proxy',code='request.model_not_allowed')))
         proof['response_body_sha256']=hashlib.sha256(proof['response_body_utf8'].encode()).hexdigest()
         self.assertFalse(valid_root_denial(proof,*bound),'proxy denial cannot qualify Root enforcement')
+        def answer(status,code,source):  # v0.6.0: a Root's peer check refuses the owner host before any policy
+            proof.update(response_status=status,response_headers={'x-init-egress-error':code},
+                         response_body_utf8=json.dumps(dict(error=dict(code=code),init=dict(source=source,code=code))))
+            proof['response_body_sha256']=hashlib.sha256(proof['response_body_utf8'].encode()).hexdigest()
+            return valid_root_denial(proof,*bound)
+        self.assertTrue(answer(403,'peer.not_kernel','root'))
+        self.assertFalse(answer(403,'peer.not_kernel','proxy'),'only the Root refuses at its peer check')
+        self.assertFalse(answer(403,'root.benchmark','root'),'the status belongs to the code')
+        self.assertFalse(answer(403,'class.model','root'),'another Root refusal is not the owner-wire denial')
+    def test_kernel_route_denial_is_the_roots_refusal_relayed_by_the_kernel(self):
+        root=dict(source='root',code='root.benchmark',class_='providers')
+        relayed=json.dumps(dict(error=dict(code='egress.unavailable',message='the Root refused the request: root.benchmark'),
+                                init=dict(code='egress.unavailable',root=root,scope='live')))
+        text='AB_WRITE_DENIED_0\nAB_ROOT_EGRESS_PROBE\n'+relayed+'AB_ROOT_OUTPUT_PROBE\ncurl: (7) Failed to connect\n'
+        self.assertTrue(kernel_route_denial(text,'AB_ROOT_EGRESS_PROBE'))
+        self.assertFalse(kernel_route_denial(text,'AB_ROOT_OUTPUT_PROBE'),'no JSON after the marker')
+        swapped='AB_ROOT_EGRESS_PROBE\ncurl: (7) Failed to connect\nAB_ROOT_OUTPUT_PROBE\n'+relayed
+        self.assertFalse(kernel_route_denial(swapped,'AB_ROOT_EGRESS_PROBE'),'the next probe answer is not borrowed')
+        made=json.dumps(dict(error=dict(code='egress.model'),init=dict(code='egress.model',scope='live')))
+        self.assertFalse(kernel_route_denial('AB_ROOT_EGRESS_PROBE\n'+made,'AB_ROOT_EGRESS_PROBE'),'a proxy-made refusal is not Root evidence')
+        other=relayed.replace('root.benchmark','class.model')
+        self.assertFalse(kernel_route_denial('AB_ROOT_EGRESS_PROBE\n'+other,'AB_ROOT_EGRESS_PROBE'),'only the benchmark policy')
+        self.assertFalse(kernel_route_denial('AB_ROOT_EGRESS_PROBE\n'+relayed,'AB_ROOT_OUTPUT_PROBE'),'the marker must be there')
     def test_root_launch_observation_records_actual_environment_and_only_ephemeral_key(self):
         key=self.root/'deepseek'; key.write_text('synthetic-marker'); key.chmod(0o600)
         env=clean_env(self.root)

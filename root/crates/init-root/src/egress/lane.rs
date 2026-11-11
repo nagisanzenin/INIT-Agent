@@ -90,6 +90,10 @@ struct Ctx {
     run: String,
     usage: PathBuf,
     agent: ureq::Agent,
+    /// PV-04: the decrease floors as the lane opened (it keeps the catalog it opened with, too: `cfg`).
+    floors: crate::catalog::floors::Floors,
+    /// PV-07: the lane's own token cache (a sealed run is short; it shares nothing with the live egress).
+    tokens: crate::auth::Tokens,
 }
 
 /// `egress::sealed_lane(run_id, socket, budget, level)`: binds `sock` (0600) and serves it until `close`.
@@ -111,7 +115,9 @@ fn serve(rh: &Path, ch: &Charter, run: &str, sock: &Path, budget_musd: u64, leve
         .user_agent(format!("init-root/{}", crate::install::VERSION)).timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(600))).build().into();
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(rh.join("egress/usage"))?;
-    let cx = Arc::new(Ctx { cfg, level, pool, run: run.to_string(), usage: rh.join("egress/usage"), agent });
+    let p = crate::install::Paths::resolve(Some(rh.display().to_string()), None)?;
+    let tokens = crate::auth::Tokens::new(rh, &p.ih, &p.home, ch.root.test_mode);
+    let cx = Arc::new(Ctx { cfg, level, pool, run: run.to_string(), usage: rh.join("egress/usage"), agent, floors: crate::catalog::floors::Floors::load(rh), tokens });
     let l = UnixListener::bind(sock)?;
     std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
     let st = Arc::new(St { budget: budget_musd, last: Mutex::new((None, now_ms())), ..St::default() });
@@ -215,23 +221,60 @@ fn forward(cx: &Ctx, st: &St, h: &http::Head, body: &[u8], w: &mut &UnixStream) 
         },
         Ok(None) => {}
     }
-    let ins = match classes::inspect(r.family, r.class, r.provider, body) {
+    if r.metered && r.family == super::tap::Family::None { // an api this build cannot meter (CAT-10)
+        return refuse(st, w, "class.unpriced", "this Root build has no usage parser for the route's api".into());
+    }
+    let ins = match classes::inspect(r.family, r.class, r.provider, body, r.model.as_deref()) {
         Ok(i) => i,
         Err(e) => return refuse(st, w, e.code, e.msg),
     };
-    let Some(md) = r.class.models.get(&ins.model).filter(|m| i64::from(m.min_level) <= cx.level) else {
+    let reg = r.provider.and_then(|p| p.1.reg.as_deref());
+    let gate = reg.and_then(|g| g.models.get(&ins.model));
+    let Some(_) = gate.map(|g| &g.md).or_else(|| reg.is_none().then(|| r.class.models.get(&ins.model)).flatten())
+        .filter(|m| i64::from(m.min_level) <= cx.level) else {
         return refuse(st, w, "class.model", format!("model {} is not routable at L{}", ins.model, cx.level));
     };
     let Some((pid, p)) = r.provider else {
         return refuse(st, w, "class.disabled", "no model provider".into());
     };
-    let key = cx.cfg.keys.get(pid);
+    if p.auth == Auth::OauthPkce { // PV-20 B1: a sealed run is never the live kernel, the only process the plan serves
+        return refuse(st, w, "plan.tool", "the ChatGPT plan serves the live kernel's own requests only: a sealed run needs a pay-per-token model".into());
+    }
+    if let Some(Err((code, m))) = r.rt.map(|rt| super::policy::check(rt, reg, gate, &ins.model, body, &h.headers)) {
+        return refuse(st, w, code, m); // providers v2 §3.5.3
+    }
+    let t_admit = now_ms();
+    let priced = match cx.cfg.admit_price(r.class, pid, &ins, Some(p), t_admit) {
+        Ok(x) => x,
+        Err(m) => return refuse(st, w, "class.unpriced", m), // providers v2 §3.2.5
+    };
+    let key = cx.cfg.keys.get(pid).cloned().or_else(|| (p.auth == Auth::Command).then(|| Arc::new(crate::keys::Secret::new(Vec::new()))));
+    if p.local && !(p.no_auth && classes::loopback(&p.host)) && cx.cfg.allow_full {
+        return refuse(st, w, "class.disabled", super::local_key(pid)); // PV-20 S2
+    }
     if key.is_none() && !(p.no_auth && p.local && classes::loopback(&p.host)) {
         return refuse(st, w, "class.disabled", "no usable provider key".into());
     }
     if !classes::endpoint_allowed(cx.cfg.test_mode, &r.dest, Some(p)) {
         return refuse(st, w, "class.disabled", "test mode requires loopback; production loopback requires explicit local provider".into());
     }
+    // PV-07: the credential becomes headers before anything is reserved or recorded
+    let scheme = if classes::loopback(&r.dest) { "http" } else { "https" };
+    let host = r.dest.strip_suffix(":443").filter(|_| scheme == "https").unwrap_or(&r.dest);
+    let url = format!("{scheme}://{host}{}", r.path);
+    let auth = match key.as_ref().filter(|_| !p.no_auth) {
+        None => Vec::new(),
+        Some(k) => {
+            // a route's own kind (DeepSeek's anthropic/ surface: x-api-key), else the provider's
+            let a = crate::auth::Req { provider: pid, kind: r.rt.and_then(|t| t.auth).unwrap_or(p.auth), region: p.params.region.as_deref(),
+                service: p.params.service.as_deref(), command: p.params.command.as_ref(), method: &h.method, url: &url, body,
+                content_type: h.get("content-type"), now_ms: now_ms() };
+            match crate::auth::headers(&a, k, &cx.tokens) {
+                Ok(v) => v,
+                Err(f) => return refuse(st, w, "class.disabled", f.msg),
+            }
+        }
+    };
     let turn = h.get("x-init-purpose").is_none_or(|p| p == "turn");
     if let Some(cap) = cap_hit(st, turn) {
         st.capped.fetch_add(1, SeqCst);
@@ -244,7 +287,8 @@ fn forward(cx: &Ctx, st: &St, h: &http::Head, body: &[u8], w: &mut &UnixStream) 
     if turn {
         st.turns.fetch_add(1, SeqCst);
     }
-    let reserved = money::reservation(body.len() as u64, ins.max_out, md).0; // review F1, F4
+    // review F1, F4; PV-04; PV-08: a plan request has no output cap and holds nothing (billing is the plan's)
+    let reserved = if ins.max_out.is_none() { 0 } else { priced.hold(body.len() as u64, ins.max_out, &ins.mods, t_admit) };
     // Reservations are durable estimates, not money gates. Keep pools separated for attribution.
     let _ = st.held.fetch_update(SeqCst, SeqCst, |h| Some(h.saturating_add(reserved)));
     match &cx.pool {
@@ -261,24 +305,13 @@ fn forward(cx: &Ctx, st: &St, h: &http::Head, body: &[u8], w: &mut &UnixStream) 
         return refuse(st, w, "root.ledger", format!("the Root cannot record usage ({e}); refusing (fail closed)"));
     }
     st.inflight.fetch_add(1, SeqCst);
-    let scheme = if classes::loopback(&r.dest) { "http" } else { "https" };
-    let host = r.dest.strip_suffix(":443").filter(|_| scheme == "https").unwrap_or(&r.dest);
-    let mut b = ureq::http::Request::builder().method(h.method.as_str()).uri(format!("{scheme}://{host}{}", r.path));
+    let mut b = ureq::http::Request::builder().method(h.method.as_str()).uri(url.as_str());
     for (k, v) in h.headers.iter().filter(|(k, _)| KERNEL_HEADERS.contains(&k.as_str())) {
         b = b.header(k.as_str(), v.as_str());
     }
     let res = (|| -> Result<_, ureq::Error> {
-        if let Some(key) = key.filter(|_| !p.no_auth) {
-            let anthropic = r.path.starts_with(&format!("{}/anthropic/", p.base_path));
-            let (name, mut val) = match if anthropic { Auth::XApiKey } else { p.auth } {
-                Auth::Bearer => ("authorization", [&b"Bearer "[..], &key.0].concat()),
-                Auth::XApiKey => ("x-api-key", key.0.clone()),
-            };
-            let hv = ureq::http::HeaderValue::from_bytes(&val);
-            crate::sys::zero(&mut val);
-            let mut hv = hv.map_err(|e| ureq::Error::Http(e.into()))?;
-            hv.set_sensitive(true);
-            b = b.header(name, hv);
+        for (name, v) in auth {
+            b = b.header(name, v);
         }
         let req = b.header("accept-encoding", "identity").body(body).map_err(ureq::Error::Http)?;
         cx.agent.run(req)
@@ -297,11 +330,16 @@ fn forward(cx: &Ctx, st: &St, h: &http::Head, body: &[u8], w: &mut &UnixStream) 
     let mut t = Tap::new(r.family, ctype.contains("event-stream"));
     t.feed(&data);
     t.settle(); // v0.5.4 (review 4, n5): a non-streamed body's drift fields are known before they are read
-    let drift = t.drift();
+    let (drift, reported, split) = (t.drift(), t.mods(), t.ttl_split());
     let (usage, finish) = t.finish();
-    // v0.5.3 L6: the live forwarder's booking rule (a cut body's output at its cap, a class without a price at the
-    // model's dearest price, no usage on a 2xx at the reservation)
-    let (cost, flags) = money::book(usage.as_ref(), md, reserved, ins.max_out.unwrap_or(money::MAX_OUT_TOKENS), (200..300).contains(&code));
+    // v0.5.3 L6 and PV-04: the live forwarder's booking rule (a cut body's output at its cap, a class without a price at
+    // the dearest price, no usage on a 2xx at the reservation, a catalog row's floors); a lane has no clock samples, so a
+    // scheduled row bills its dearest window
+    let ask = money::Ask { family: r.family, t_admit, t_end: now_ms(), mods: &ins.mods, reported: &reported, hold: reserved,
+        max_out: ins.max_out.unwrap_or(money::MAX_OUT_TOKENS), ok: (200..300).contains(&code), clock_ok: false, floors: Some(&cx.floors),
+        w12: ins.ttl12 && !split };
+    let settled = money::book(usage.as_ref(), &priced, &ask);
+    let (cost, flags) = (settled.cost, settled.flags);
     let _ = st.held.fetch_update(SeqCst, SeqCst, |h| Some(h.saturating_sub(reserved)));
     let _ = st.spent.fetch_update(SeqCst, SeqCst, |s| Some(s.saturating_add(cost)));
     settle(cx, reserved, cost);
@@ -310,8 +348,9 @@ fn forward(cx: &Ctx, st: &St, h: &http::Head, body: &[u8], w: &mut &UnixStream) 
     *st.last.lock().unwrap_or_else(|e| e.into_inner()) = (finish.or(Some("other")), now_ms());
     st.inflight.fetch_sub(1, SeqCst);
     let now = now_ms();
-    let mut line = json!({"at": rfc3339(now), "cost_musd": cost, "id": id, "lane": "sealed", "model": ins.model, "provider": pid, "run": cx.run,
-        "status": code, "t": "sealed", "usage": usage.map(|u| u.json()), "v": 1});
+    let mut line = json!({"at": rfc3339(now), "billing": priced.billing, "catalog_version": priced.version, "cost_musd": cost, "id": id,
+        "lane": "sealed", "model": ins.model, "provider": pid, "run": cx.run, "status": code, "t": "sealed", "usage": usage.map(|u| u.json()),
+        "v": 1, "window": settled.window});
     if !flags.is_empty() {
         line["flags"] = json!(flags);
     }
@@ -399,7 +438,8 @@ mod tests {
         std::fs::create_dir_all(&rh).unwrap();
         let ch = Charter { schema_version: 1, purpose: Default::default(), constitution: Default::default(), autonomy: Default::default(),
             money: Default::default(), quotas: Default::default(), actions: Default::default(), sandbox: Default::default(), panic: Default::default(),
-            notify: Default::default(), mirror: Default::default(), ladder: Default::default(), sealed: Default::default(), root: Default::default(), extend: Default::default() };
+            notify: Default::default(), mirror: Default::default(), ladder: Default::default(), sealed: Default::default(), root: Default::default(), extend: Default::default(), keys: Default::default(),
+            providers: Default::default(), meter: Default::default(), catalog: Default::default() };
         let sock = rh.join("l.sock");
         let lane = sealed_lane(&rh, &ch, "t", &sock, 0, 0).unwrap();
         let until = |n: u64| {
@@ -423,6 +463,61 @@ mod tests {
         let mut text = String::new();
         c.read_to_string(&mut text).unwrap();
         assert!(text.starts_with("HTTP/1.1 200") && text.contains("\"lane\":\"sealed\""), "{text}");
+        lane.close();
+        std::fs::remove_dir_all(&rh).unwrap();
+    }
+
+    /// PV-20 B1: a sealed run is never the live kernel, so a plan route is refused on its lane (`plan.tool`), before
+    /// any token is looked up; the plan's consent rules and its refresh token stay the live egress's alone.
+    #[test]
+    fn a_sealed_lane_refuses_the_plan() {
+        let fixture_parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-homes/wp22");
+        std::fs::create_dir_all(&fixture_parent).unwrap();
+        let rh = std::fs::canonicalize(fixture_parent).unwrap().join(format!("up{}", std::process::id() % 100_000));
+        let _ = std::fs::remove_dir_all(&rh); // exact path, created by this test
+        std::fs::create_dir_all(&rh).unwrap();
+        let src = "schema_version = 1\n[purpose]\ntext = \"t\"\n[autonomy]\nmax_level = 4\n[quotas]\ndisk_min_free_gib = 0\n[sealed]\nreserve_usd = \"0.00\"\n\
+            audit_usd = \"0.00\"\n[root]\ntest_mode = true\n[money]\nday_usd = \"1.00\"\ntotal_usd = \"5.00\"\n[actions.providers]\ndestinations = [\"127.0.0.1:9\"]\n\
+            paths = [\"v1/responses\"]\n[actions.providers.models.\"gpt-6.1-sol\"]\nmin_level = 0\ninput_musd_per_mtok = 0\noutput_musd_per_mtok = 0\n\
+            [actions.providers.providers.openai-chatgpt]\nhost = \"127.0.0.1:9\"\napi = \"responses\"\nauth = \"oauth_pkce\"\n";
+        let cx = crate::charter::Ctx { root_home: &rh, init_home: Path::new("/init-no-init-home"), home: Path::new("/init-no-home") };
+        let ch = crate::charter::parse(src, &cx).map_err(|e| e.iter().map(|f| f.msg.clone()).collect::<Vec<_>>()).unwrap().0;
+        let sock = rh.join("l.sock");
+        let lane = sealed_lane(&rh, &ch, "t", &sock, 0, 0).unwrap();
+        let body = r#"{"input":[{"content":"hi","role":"user"}],"model":"gpt-6.1-sol","store":false,"stream":true}"#;
+        let mut c = UnixStream::connect(&sock).unwrap();
+        write!(c, "POST /openai-chatgpt/v1/responses HTTP/1.1\r\nhost: l\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut text = String::new();
+        c.read_to_string(&mut text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 403") && text.contains("x-init-egress-error: plan.tool"), "{text}");
+        assert_eq!(lane.st.requests.load(SeqCst), 0);
+        lane.close();
+        std::fs::remove_dir_all(&rh).unwrap();
+    }
+
+    /// PV-20 S2 on a sealed lane: a local server's key is not sent while the charter allows full access (its default).
+    #[test]
+    fn a_sealed_lane_sends_no_local_key_while_full_access_is_allowed() {
+        let fixture_parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-homes/wp22");
+        std::fs::create_dir_all(&fixture_parent).unwrap();
+        let rh = std::fs::canonicalize(fixture_parent).unwrap().join(format!("uk{}", std::process::id() % 100_000));
+        let _ = std::fs::remove_dir_all(&rh); // exact path, created by this test
+        std::fs::create_dir_all(&rh).unwrap();
+        let src = "schema_version = 1\n[purpose]\ntext = \"t\"\n[autonomy]\nmax_level = 4\n[quotas]\ndisk_min_free_gib = 0\n[sealed]\nreserve_usd = \"0.00\"\n\
+            audit_usd = \"0.00\"\n[root]\ntest_mode = true\n[money]\nday_usd = \"1.00\"\ntotal_usd = \"5.00\"\n[actions.providers]\ndestinations = [\"127.0.0.1:9\"]\n\
+            paths = [\"v1/chat/completions\"]\n[actions.providers.models.\"q\"]\nmin_level = 0\ninput_musd_per_mtok = 0\noutput_musd_per_mtok = 0\n\
+            [actions.providers.providers.lo]\nhost = \"127.0.0.1:9\"\napi = \"chat\"\nlocal = true\nauth = \"bearer\"\n";
+        let cx = crate::charter::Ctx { root_home: &rh, init_home: Path::new("/init-no-init-home"), home: Path::new("/init-no-home") };
+        let ch = crate::charter::parse(src, &cx).map_err(|e| e.iter().map(|f| f.msg.clone()).collect::<Vec<_>>()).unwrap().0;
+        assert!(ch.sandbox.allow_full, "the default");
+        let sock = rh.join("l.sock");
+        let lane = sealed_lane(&rh, &ch, "t", &sock, 0, 0).unwrap();
+        let body = r#"{"model":"q","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#;
+        let mut c = UnixStream::connect(&sock).unwrap();
+        write!(c, "POST /lo/v1/chat/completions HTTP/1.1\r\nhost: l\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut text = String::new();
+        c.read_to_string(&mut text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 403") && text.contains("class.disabled") && text.contains("sandbox.allow_full"), "{text}");
         lane.close();
         std::fs::remove_dir_all(&rh).unwrap();
     }

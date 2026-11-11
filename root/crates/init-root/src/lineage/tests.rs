@@ -131,6 +131,39 @@ fn rr16_ten_thousand_records_verify_and_every_tampering_is_located() {
     r4_verify(&p);
 }
 
+/// ROOTFIX2 (release protocol §4.5, class 2): a Root that dies hard mid-append (SIGKILL, power loss, OOM) leaves bytes
+/// after the last newline: NUL bytes where the file had been extended (what a SIGKILL of the test daemons leaves on
+/// APFS), or part of the line, possibly cutting a UTF-8 character. Until the next start, the audit (full and tail) checks
+/// the complete records and passes, reporting the incomplete append, and `records()` reads every complete record (the
+/// readers with the Root down: `status`, `ledger --verify`, `upgrade`). The next open copies exactly those bytes aside
+/// and keeps every record. A record the Root had acknowledged (head.json names it) that is cut short is still invalid.
+#[test]
+fn an_incomplete_last_append_is_reported_not_invalid_and_set_aside_at_the_next_open() {
+    let p = home("tornk");
+    let mut l = genesis(&p);
+    l.append("root", "charter", json!({"n": 1})).unwrap();
+    let (_, line, _) = l.seal(util::now_ms(), "root", "stop", json!({"by": "owner", "note": "é and more"})).unwrap();
+    drop(l);
+    let (file, before, recs) = (p.r("lineage/lineage.jsonl"), fs::read(p.r("lineage/lineage.jsonl")).unwrap(), records(&p.rh).unwrap());
+    assert_eq!(recs.len(), 2);
+    let cut = line.find('é').unwrap() + 1; // inside the two bytes of `é`: the tail is not UTF-8
+    for (what, tail) in [("NUL bytes", vec![0u8; 400]), ("half a record, cut inside a character", line.as_bytes()[..cut].to_vec())] {
+        fs::write(&file, [before.as_slice(), tail.as_slice()].concat()).unwrap();
+        assert_eq!((audit_verify(&p, true, false), audit_verify(&p, false, false)), (0, 0), "{what}: the complete records verify");
+        assert_eq!(records(&p.rh).unwrap(), recs, "{what}: every complete record is read");
+    }
+    let l = Lineage::open(&p.rh, Some(p.i("root/lineage.jsonl"))).unwrap();
+    assert_eq!((fs::read(&file).unwrap(), l.head.as_ref().map(|h| h.seq)), (before.clone(), Some(1)), "every record kept");
+    let aside: Vec<_> = fs::read_dir(p.r("lineage")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("torn-")).collect();
+    assert_eq!(aside.len(), 1);
+    assert_eq!(fs::read(aside[0].path()).unwrap(), &line.as_bytes()[..cut], "exactly the incomplete bytes are set aside");
+    drop(l);
+    assert_eq!(audit_verify(&p, true, false), 0);
+    // an acknowledged record cut short is not an incomplete append: head.json names it (rule 7)
+    fs::write(&file, &before[..before.len() - 10]).unwrap();
+    assert_eq!(audit_verify(&p, true, false), 1, "the head record, cut: rule 7");
+}
+
 #[test]
 #[cfg(feature = "fault-injection")] // INIT_FAULT points
 fn torn_tail_is_copied_and_truncated_and_head_json_is_repaired() {
@@ -143,7 +176,7 @@ fn torn_tail_is_copied_and_truncated_and_head_json_is_repaired() {
     assert!(l.append("root", "charter", json!({"n": 2})).is_err());
     drop(l);
     assert!(text(&p).len() > before.len() && !text(&p).ends_with('\n'));
-    assert_eq!(audit_verify(&p, true, false), 1, "a torn tail is reported until the Root repairs it");
+    assert_eq!(audit_verify(&p, true, false), 0, "ROOTFIX2: an incomplete last append is reported, not invalid, until the Root sets it aside");
     let l = Lineage::open(&p.rh, Some(p.i("root/lineage.jsonl"))).unwrap();
     assert_eq!(text(&p), before);
     let torn: Vec<_> = fs::read_dir(p.r("lineage")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("torn-")).collect();

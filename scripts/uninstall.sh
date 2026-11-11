@@ -28,6 +28,11 @@
 # first command runs, so a change to a file it runs from (an append, or a rewrite of the rest) runs nothing, and a
 # truncated download defines nothing and runs nothing. From v0.5.5 the line get.sh prints keeps the download in memory
 # (`bash -p -c "$s" uninstall.sh`, so $0 is that word and no file): --help prints its text, never "$0".
+# v0.6.0: that line downloads this file as a release asset, not from `main`, and runs it only when the sha256 of what
+# bash would run is the one the release signed (get.sh uninstall_line). It hashes `printf "%s\n" "$s"`, so this file
+# ends with exactly one newline, holds no NUL byte and starts with `#!` (tests/install/test_uninstall.py checks all
+# three). Not `echo "$s"` (the §4.3 review, B1): with POSIXLY_CORRECT set, macOS's /bin/bash -p decodes `\\`, `\0nnn`
+# and `\c` in echo, so the hash refused this file and could pass a forged one.
 # (The body is not indented, to keep it as it was.)
 main() {
 # v0.5.5: the system tools only, set before any command. This runs as the owner, outside the sandbox, and with full
@@ -178,6 +183,11 @@ for d in [sh(bindir)] + (['$HOME/' + sh(bindir[len(h) + 1:])] if h and bindir.st
     lines |= {'export PATH="%s:$PATH"' % d, 'export PATH="$PATH:%s"' % d}
 lines |= {"contains -- %s $PATH; or set -gx PATH %s $PATH" % (fq(bindir), fq(bindir)), "contains -- %s $PATH; or set -gx PATH $PATH %s" % (fq(bindir), fq(bindir))}
 blocks = [("%s\n%s\n%s\n" % (begin, l, end)).encode("utf-8", "surrogateescape") for l in lines]
+def line_start(data, b):  # where b first starts a line in data, or -1
+    i = data.find(b)
+    while i > 0 and data[i - 1:i] != b"\n":
+        i = data.find(b, i + 1)
+    return i
 for f in dict.fromkeys([fish] + rest):
     try:
         with open(f, "rb") as fh:
@@ -187,16 +197,20 @@ for f in dict.fromkeys([fish] + rest):
     except Exception as e:
         print("LEFT\t%s\tcannot read it: %s" % (f, e.__class__.__name__))
         continue
-    for b in blocks:
-        i = data.find(b)
-        if i >= 0 and (i == 0 or data[i - 1:i] == b"\n"):
+    # v0.6.0: every one of this install's blocks, each at the start of a line: a file can hold v0.5.4's and a later one,
+    # and until v0.6.0 the second stayed behind
+    left, cut = data, 0
+    while True:
+        at = [(i, b) for b in blocks for i in [line_start(left, b)] if i >= 0]
+        if not at:
             break
-    else:
+        i, b = min(at)
+        left, cut = left[:i] + left[i + len(b):], cut + 1
+    if not cut:
         continue
     if mode == "list":
         print("HAS\t%s" % f)
         continue
-    left = data[:i] + data[i + len(b):]
     try:
         if f == fish and not left.strip():
             os.unlink(f)

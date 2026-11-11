@@ -29,7 +29,10 @@ pub fn usage_rows(info: &Info) -> (String, Vec<(String, String)>) {
     let complete = egress.is_some_and(|e| e["money"]["token_totals_complete"] == true);
     let token = |key: &str| egress.and_then(|e| e["money"][key].as_u64()).map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
     let tokens = if complete {
-        format!("live tokens: input {}, output {}", token("total_input_tokens"), token("total_output_tokens"))
+        // GATEWAIT (user session v0.6.0-new, finding 6: "live tokens: input 205983" beside "this TUI … input 138000", the
+        // difference the self-change checks' requests, unlabelled): the Root's totals count every request it sent
+        // REV-I I-N10: the Root also counts `member`, `other` and unlabelled requests: "all requests", the checks' among them
+        format!("all requests, the self-change checks' included: input {}, output {}", token("total_input_tokens"), token("total_output_tokens"))
     } else {
         format!("live token totals unknown; reported subtotal: input {}, output {}", token("reported_input_tokens"), token("reported_output_tokens"))
     };
@@ -151,6 +154,67 @@ fn root_state(info: &Info, now: Instant, now_ms: i64) -> (Line, bool) {
     }
 }
 
+/// v0.6.0 (user sessions v0.5.6: "Four different IDs for the version"; after `/panic` and `/resume`, `/status` still named
+/// the dropped change as lkg and nothing said how to get it back): the Root's view, one line under the kernel's `/status`
+/// line. A version is the Root's whole-system tuple (`t…`, the id `/panic` names); its body is the commit the status bar
+/// and the gate panel show. When a rollback left the Root's last-known-good version (a panic resume, a demotion, an owner
+/// `/rollback settled`), the line says which, when and why, and that `/rollback lkg` runs it again (root/root.md §3.7.2:
+/// the panic is an owner stop, not a failed check, so LKG stays on the kept change). None without a Root status.
+/// v0.6.0 (U9b): then the effort line the Root ignores, if any (`status.effort`): what runs and the fix.
+pub fn version_line(status: Option<&Value>) -> Option<String> {
+    let s = status?;
+    match (version(s), effort_note(&s["effort"])) {
+        (Some(v), Some(e)) => Some(format!("{v} {e}")),
+        (v, e) => v.or(e),
+    }
+}
+
+/// `status.effort` (a hand-edited `[model] effort` the selected model does not take), in plain words.
+fn effort_note(e: &Value) -> Option<String> {
+    let t = |k: &str| sanitize::plain(e[k].as_str().unwrap_or(""), 0);
+    let c = e["configured"].as_str()?;
+    let runs = match e["runs"].as_str() {
+        Some(r) => format!("at its default effort, {}", sanitize::plain(r, 0)),
+        None => "with no effort set, at its own default".into(),
+    };
+    Some(format!("The line effort = {:?} in {} is ignored: the model runs {runs}. To fix it, run: {}", sanitize::plain(c, 0), t("file"), t("fix")))
+}
+
+fn version(s: &Value) -> Option<String> {
+    let id = |v: &Value| v.as_str().filter(|x| !x.is_empty()).map(|x| sanitize::plain(x, 0));
+    let body = |k: &str| match id(&s["body_sha"][k]) {
+        Some(b) => format!(" (body {})", b.chars().take(12).collect::<String>()),
+        None => String::new(),
+    };
+    let cur = id(&s["tuples"]["current"])?;
+    let Some(lkg) = id(&s["tuples"]["lkg"]) else { return Some(format!("The agent runs version {cur}{}.", body("current"))) };
+    if cur == lkg {
+        // v0.6.0 (user session us-new2: "good" for two different versions on one screen): plain names, the Root's term once
+        return Some(format!("The agent runs version {cur}{}, the newest kept version (the Root's last-known-good).", body("current")));
+    }
+    let r = &s["last_rollback"];
+    if id(&r["to"]).as_deref() != Some(cur.as_str()) {
+        return Some(format!("The agent runs version {cur}{}, not the newest kept version {lkg}{}, the Root's last-known-good.", body("current"), body("lkg")));
+    }
+    let what = match r["target"].as_str() {
+        Some("audited") => ", the version INIT last checked in full,",
+        Some("settled") => ", the last settled version,",
+        Some("genesis") => ", the version INIT was installed with,",
+        _ => "",
+    };
+    let why = match r["reason"].as_str() {
+        Some("panic") => "/resume after /panic".to_string(),
+        Some("demotion") => "a demotion".to_string(),
+        Some("rollback_system") => "your /rollback".to_string(),
+        Some(x) => format!("a rollback ({})", sanitize::plain(x, 0)),
+        None => "a rollback".to_string(),
+    };
+    let at = r["at"].as_str().and_then(crate::time::parse_rfc3339).map(|t| format!(" at {}", crate::time::clock(t))).unwrap_or_default();
+    // the rollback left LKG, so LKG is newer than what runs: a change the owner kept
+    Some(format!("The agent runs version {cur}{}{what} since {why}{at}. Your last kept change {lkg}{}, the Root's last-known-good, \
+        does not run; /rollback lkg brings it back.", body("current"), body("lkg")))
+}
+
 /// The workspace for the status bar: `~` for the home, and at most 32 columns (`…/` + the last
 /// components that fit).
 pub fn short_path(p: &str, home: Option<&str>) -> String {
@@ -188,7 +252,8 @@ pub fn bar(info: &Info, width: usize, now: Instant, now_ms: i64, _spin: usize, n
     let flash = info.level_flash_until.is_some_and(|t| t > now);
     // busy (drop 3): how long this run has been going
     if let Some(since) = info.busy_since {
-        left.push(Field { drop: 3, line: Line::from_span(format!("busy {}", crate::time::span(now.duration_since(since).as_secs())), Style::PLAIN) });
+        // v0.6.0 (U2; user session v0.5.6-new: "busy 1 min" beside the liveness row's "run 1 min 33 s"): its formatter
+        left.push(Field { drop: 3, line: Line::from_span(format!("busy {}", crate::time::elapsed(now.duration_since(since))), Style::PLAIN) });
     }
     // model (drop 6)
     let model = match state.and_then(|s| s["model"].as_str()) {
@@ -228,7 +293,7 @@ pub fn bar(info: &Info, width: usize, now: Instant, now_ms: i64, _spin: usize, n
         left.push(Field { drop: 2, line: Line::from_span(format!("{total} live total est"), Style::PLAIN) });
         let tokens = egress.filter(|e| e["money"]["token_totals_complete"] == true)
             .and_then(|e| e["money"]["total_input_tokens"].as_u64()?.checked_add(e["money"]["total_output_tokens"].as_u64()?))
-            .map(|n| format!("{n} live tokens")).unwrap_or_else(|| "live tokens ?".into());
+            .map(|n| format!("{n} tokens (all requests)")).unwrap_or_else(|| "all tokens ?".into());
         left.push(Field { drop: 8, line: Line::from_span(tokens, Style::dim()) });
         // TUI-FIX (v0.5.1): the self-changes' spend, once one was seen (never a `$?` or a kernel
         // figure; `/usage` says what it is): the Root's figure for today when it splits spend (v0.5.3 L6)
@@ -277,7 +342,10 @@ pub fn bar(info: &Info, width: usize, now: Instant, now_ms: i64, _spin: usize, n
             Some("safe") => l.push(" safe", Style::fg(Role::Warn)),
             _ => {
                 let t = status.map(|s| &s["tuples"]);
-                if t.is_some_and(|t| t["current"].is_string() && t["current"] == t["lkg"]) {
+                // v0.6.0 (user session v0.5.6-new: "body 0f2dc45c1088 lkg" while LKG was 748f7caf): the tag only beside
+                // the LKG tuple's own body, when the Root names it (`body_sha.lkg`, v0.6.0)
+                let lkg_body = status.and_then(|s| s["body_sha"]["lkg"].as_str()).filter(|b| !b.is_empty());
+                if t.is_some_and(|t| t["current"].is_string() && t["current"] == t["lkg"]) && lkg_body.is_none_or(|b| b.starts_with(sha)) {
                     l.push(" lkg", Style::mute());
                 }
             }
@@ -396,10 +464,37 @@ mod usage_tests {
         let info = observed();
         let bar = bar(&info, 240, Instant::now(), 0, 0, false).text();
         assert!(bar.contains("$12.50 live total est"), "{bar}");
-        assert!(bar.contains("1250 live tokens"), "{bar}");
+        assert!(bar.contains("1250 tokens (all requests)"), "{bar}");
         assert!(!bar.contains("checks") && !bar.contains("$?"), "no self-change seen: no checks field, no unexplained ?: {bar}");
         assert!(bar.contains("/usage · /stop"), "{bar}");
         assert!(!bar.contains("ceiling") && !bar.contains("/$"), "{bar}");
+    }
+
+    /// v0.6.0 (user session us-new2: "audited-good", "recorded as good" and "last-known-good" on one screen): the version
+    /// line names the versions plainly, and the Root's term once, in parentheses.
+    #[test]
+    fn the_version_line_names_each_version_plainly() {
+        let st = |cur: &str, lkg: &str, rb: Value| json!({"tuples": {"current": cur, "lkg": lkg, "audited": "t391898991a63"},
+            "body_sha": {"current": "3bd0c11dcb7d00", "lkg": "53d260b2ff6600"}, "last_rollback": rb});
+        let after_resume = st("t391898991a63", "t0e2ade8741cb", json!({"to": "t391898991a63", "target": "audited", "reason": "panic"}));
+        assert_eq!(version_line(Some(&after_resume)).as_deref(), Some("The agent runs version t391898991a63 (body 3bd0c11dcb7d), the version INIT \
+            last checked in full, since /resume after /panic. Your last kept change t0e2ade8741cb (body 53d260b2ff66), the Root's \
+            last-known-good, does not run; /rollback lkg brings it back."));
+        let same = st("t0e2ade8741cb", "t0e2ade8741cb", Value::Null);
+        assert_eq!(version_line(Some(&same)).as_deref(), Some("The agent runs version t0e2ade8741cb (body 3bd0c11dcb7d), the newest kept \
+            version (the Root's last-known-good)."));
+        for v in [after_resume, same] {
+            assert!(version_line(Some(&v)).unwrap().matches("good").count() <= 1, "one \"good\" at most");
+        }
+    }
+
+    /// GATEWAIT (user session v0.6.0-new, finding 6): /usage's Root totals say they count every request, the self-change
+    /// checks' too, so they are not read as the chat's beside "this TUI".
+    #[test]
+    fn the_root_token_totals_say_they_include_the_checks() {
+        let (_, rows) = usage_rows(&observed());
+        let tokens = rows.iter().find(|r| r.0 == "tokens").map(|r| r.1.as_str());
+        assert_eq!(tokens, Some("all requests, the self-change checks' included: input 1000, output 250"));
     }
 
     /// v0.5.3 (the release review): under an enforced policy the bar showed the kernel's `state.task_musd` as
@@ -573,7 +668,7 @@ mod usage_tests {
         let s = usage_summary(&info);
         assert!(s.contains("live token totals unknown; reported subtotal: input 17, output 8"), "{s}");
         let bar = bar(&info, 240, Instant::now(), 0, 0, false).text();
-        assert!(bar.contains("$? live total est") && bar.contains("live tokens ?"), "{bar}");
+        assert!(bar.contains("$? live total est") && bar.contains("all tokens ?"), "{bar}");
         assert!(!bar.contains("$0.00"), "{bar}");
     }
 }

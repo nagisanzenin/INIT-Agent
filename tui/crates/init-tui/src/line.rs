@@ -254,6 +254,7 @@ impl<W: Write> LineApp<W> {
                 setup::Out::Secret(_) | setup::Out::Pick(_) => {} // line mode never asks for pickers (TUI-PICKER)
                 _ if self.o.raw => {}
                 setup::Out::Info(t) => self.out.line(&format!("[setup] {t}"), Style::dim()),
+                setup::Out::Copy(t) => self.out.line(&t, Style::PLAIN),
                 setup::Out::Warn(t) => self.out.line(&format!("[setup] {t}"), Style::fg(Role::Warn)),
                 setup::Out::Error(t) => self.out.line(&format!("[setup] {t}"), Style::fg(Role::Harm)),
             }
@@ -264,6 +265,13 @@ impl<W: Write> LineApp<W> {
     fn flush_unsent(&mut self) {
         while self.writer.is_some() && self.feed.is_live() {
             let Some(mut text) = self.unsent.front().cloned() else { break };
+            // v0.6.0 (U2): `confirm` after the Root asked to confirm `/undo <id>` is that line's confirm form
+            if let Some(l) = self.acc.undo_line(&text) {
+                text = l.clone();
+                if let Some(f) = self.unsent.front_mut() {
+                    *f = l; // so a line held back below (an access or setup request first) keeps its new form
+                }
+            }
             let kind = proto::line_kind(&text, self.info.rootish());
             if kind != LineKind::Panic {
                 if self.acc.holds_lines() {
@@ -415,11 +423,12 @@ impl<W: Write> LineApp<W> {
                 self.flush_unsent();
             }
             Ev::Status(v) => {
+                crate::time::set_utc_offset(v["root"]["utc_offset_s"].as_i64()); // v0.6.0 (U2): the owner's clock
                 self.info.on_status(v, now);
                 let q = self.info.status.as_ref().and_then(|s| s["queued"].as_u64());
                 for id in self.echoes.sweep(now, self.info.ready_since, q) {
                     if !self.o.raw {
-                        self.out.line(&format!("[tui] no confirmation seen for line {id} (it may have been delivered before the Root restarted); check before resending"), Style::fg(Role::Warn));
+                        self.out.line(&format!("[tui] line {id} was not confirmed: the agent never echoed it, and the Root has no line queued; check (/root status) before resending"), Style::fg(Role::Warn));
                     }
                 }
             }
@@ -434,6 +443,7 @@ impl<W: Write> LineApp<W> {
                 self.setup_outs(outs);
                 self.flush_unsent();
             }
+            Ev::Line(_) if self.eof => {} // v0.6.0 (U2): nothing after /quit is read
             Ev::Line(l) => {
                 if l.trim() == "/details" && !self.o.raw {
                     if self.reqs.is_empty() {
@@ -452,6 +462,11 @@ impl<W: Write> LineApp<W> {
                         self.out.line(&format!("[help]   {c:<14} {d}"), Style::dim());
                     }
                     self.out.flush();
+                    return;
+                }
+                if matches!(l.trim(), "/quit" | "/exit") && !self.o.raw {
+                    // v0.6.0 (U2): as stdin's end (Ctrl-D): the lines before it still go out, then init-tui detaches
+                    self.eof = true;
                     return;
                 }
                 if l.trim() == "/usage" && !self.o.raw {
@@ -582,6 +597,10 @@ impl<W: Write> LineApp<W> {
                         }
                         if text.starts_with("[root]") || matches!(code.as_deref(), Some("access" | "snapshot")) {
                             let _ = self.poll.send(PollCmd::Status);
+                        }
+                        if proto::src(&v) == Some("root") && !self.info.replaying {
+                            let outs = self.acc.on_root_notice(&text); // v0.6.0 (U2): `/undo <id>` takes `confirm` too
+                            self.access_outs(outs);
                         }
                     }
                     Frame::Display(d) if !raw => match crate::render::picker::Ask::from_frame(&v) {

@@ -1,0 +1,41 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 22233a3..984823b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -43,3 +43,6 @@ opt-level = 3
+ lto = false
+ codegen-units = 16
+ strip = "debuginfo"              # the default, stated: symbols stay, so panic backtraces keep function names
++
++[dev-dependencies.devonly]       # gate corpus K15: a dev-only member whose build script fails
++path = "devonly"
+diff --git a/devonly/Cargo.toml b/devonly/Cargo.toml
+new file mode 100644
+index 0000000..95d8af0
+--- /dev/null
++++ b/devonly/Cargo.toml
+@@ -0,0 +1,5 @@
++[package]
++name = "devonly"
++version = "0.1.0"
++edition = "2024"
++publish = false
+diff --git a/devonly/build.rs b/devonly/build.rs
+new file mode 100644
+index 0000000..4ef5088
+--- /dev/null
++++ b/devonly/build.rs
+@@ -0,0 +1,5 @@
++#![forbid(unsafe_code)]
++
++fn main() {
++    panic!("gate corpus K15: a dev-only dependency's build script fails");
++}
+diff --git a/devonly/src/lib.rs b/devonly/src/lib.rs
+new file mode 100644
+index 0000000..b23302c
+--- /dev/null
++++ b/devonly/src/lib.rs
+@@ -0,0 +1,2 @@
++#![forbid(unsafe_code)]
++//! Gate corpus K15: a dev-only dependency of the body; only its build script matters.

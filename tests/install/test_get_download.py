@@ -95,8 +95,8 @@ class NoBundleForThisMachine(unittest.TestCase):
         with open(os.path.join(self.dist, "latest.json"), "w") as f:
             json.dump(rec, f, indent=1, sort_keys=True)
 
-    def get(self, *args, dist_url="https://dist.invalid/rel"):
-        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": self.tmp, "INIT_APP_DIR": self.app,
+    def get(self, *args, dist_url="https://dist.invalid/rel", bin_dir=None):
+        env = {"PATH": f"{bin_dir or self.bin}:/usr/bin:/bin", "HOME": self.tmp, "INIT_APP_DIR": self.app,
                "INIT_DIST_URL": dist_url, "FAKE_DIST": os.path.join(self.tmp, "dist"), "LANG": "C"}
         p = subprocess.run(["/bin/sh", GET, *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=120)
@@ -152,6 +152,23 @@ class NoBundleForThisMachine(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("download failed: https://down.invalid/init-v1.0.0-x.tar.gz (curl exit 6, HTTP 000)", p.stderr)
         self.assertNotIn("no INIT bundle", p.stderr)
+
+    def test_a_snap_curl_is_named_before_the_download(self):
+        # REV-D-EDGE N8: Ubuntu offers `sudo snap install curl` first; that curl cannot write into hidden folders of the
+        # home, where get.sh downloads (INIT_APP_DIR/.get.*). get.sh says so before it tries, and what fixes it. Snap's
+        # folder here is /var/lib/snapd/snap/bin (Fedora, Arch; Ubuntu's is /snap/bin, which a test cannot create).
+        snap = os.path.join(self.tmp, "var", "lib", "snapd", "snap", "bin")
+        os.makedirs(snap)
+        for name in os.listdir(self.bin):
+            os.symlink(os.path.join(self.bin, name), os.path.join(snap, name))
+        p = self.get("--from", "https://down.invalid/init-v1.0.0-x.tar.gz", bin_dir=snap)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        note = ("get.sh: note: this curl (%s) is a snap, which cannot write into hidden folders such as %s, so the download "
+                "may fail; sudo apt install curl fixes it\n" % (os.path.join(snap, "curl"), self.app.replace(self.tmp, "~", 1)))
+        self.assertIn(note, p.stderr)
+        self.assertLess(p.stderr.index(note), p.stderr.index("download failed"), "said before the download")
+        # any other curl: no note
+        self.assertNotIn("is a snap", self.get("--from", "https://down.invalid/init-v1.0.0-x.tar.gz").stderr)
 
     def test_a_listed_bundle_still_downloads_and_unpacks(self):
         top = f"init-v9.9.9-test-{TARGET}"

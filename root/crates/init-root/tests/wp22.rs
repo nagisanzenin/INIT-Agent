@@ -59,7 +59,8 @@ fn providers(ports: &[(&str, u16)], money: (&str, &str)) -> String {
 impl Home {
     fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
-        c.env_clear().env("HOME", &self.dir).env("INIT_ROOT_HOME", &self.rh).env("INIT_HOME", &self.ih).env("PATH", "/usr/bin:/bin");
+        c.env_clear().env("HOME", &self.dir).env("INIT_ROOT_HOME", &self.rh).env("INIT_HOME", &self.ih).env("PATH", "/usr/bin:/bin")
+            .env("INIT_TEST_EGRESS_PEER", "parent"); // PEER: the egress serves this test's process beside the kernel
         c
     }
     fn run(&self, args: &[&str]) -> Output {
@@ -681,4 +682,209 @@ fn level_gates_models_from_the_ledger() {
     assert_eq!(h.ceilings()["level"], 0);
     assert_eq!(h.chat("deepseek-v4-pro", 10, &[]).code(), "class.level");
     assert_eq!(h.chat("deepseek-flash", 10, &[]).status, 200);
+}
+
+/// PV-07 (AU-06 end to end, AU-03's flow on a running Root): a provider with `auth = "aws_sigv4"` gets a SigV4 signature
+/// over the bytes the Root sends (the body's own hash, the date, the credential's key id), one with `auth = "google"`
+/// a bearer token from a loopback token endpoint (fetched once, in `egress/auth.jsonl` without the token); the zone's
+/// own `authorization` is dropped for both. Credentials go in through `keys.set{kind, fields}`, as the TUI sends them.
+#[test]
+fn auth_kinds_sigv4_and_google_end_to_end() {
+    let (up, tok) = (Upstream::start(), Upstream::start());
+    let h = home("authk");
+    let p = providers(&[("deepseek", up.port), ("gcp", up.port)], ("1.00", "5.00"));
+    let p = p.replace(&format!("[actions.providers.providers.deepseek]\nhost = \"127.0.0.1:{}\"\n", up.port),
+        &format!("[actions.providers.providers.deepseek]\nhost = \"127.0.0.1:{}\"\nauth = \"aws_sigv4\"\nregion = \"us-east-1\"\nservice = \"bedrock\"\n", up.port));
+    let p = p.replace(&format!("[actions.providers.providers.gcp]\nhost = \"127.0.0.1:{}\"\n", up.port),
+        &format!("[actions.providers.providers.gcp]\nhost = \"127.0.0.1:{}\"\nauth = \"google\"\n", up.port));
+    h.install(&p);
+    let _d = h.daemon(&[]);
+    let set = |args: Value| {
+        let mut s = UnixStream::connect(h.rh.join("run/owner.sock")).unwrap();
+        writeln!(s, "{}", json!({"args": args, "cmd": "keys.set", "id": "t", "v": 1})).unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let r = set(json!({"provider": "deepseek", "kind": "aws", "fields": {"access_key_id": "AKIDTEST", "secret_access_key": "test-aws-secret"}}));
+    assert_eq!((r["ok"].as_bool(), r["result"]["verified"].as_str()), (Some(true), Some("skipped")), "{r}");
+    // the header in two parts: the public export refuses a file that holds it whole (REV-D-EDGE D2)
+    let pem = format!("{}\n{}\n-----END PRIVATE KEY-----\n", concat!("-----BEGIN", " PRIVATE KEY-----"), include_str!("../src/auth/testdata/rs256-test-key.p8.b64").trim());
+    let sa = json!({"client_email": "sa@t.invalid", "private_key": pem, "token_uri": format!("http://127.0.0.1:{}/token", tok.port)});
+    let r = set(json!({"provider": "gcp", "kind": "google_sa", "fields": {"json": sa.to_string()}}));
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..2 {
+        tok.push(http_reply(200, "application/json", r#"{"access_token":"test-tok-g","expires_in":3600}"#, ""));
+    }
+    let body = chat("deepseek-flash", 1000);
+    let r = h.req("POST", "/deepseek/chat/completions", &[("content-type", "application/json"), ("authorization", "Bearer zone-forged")], &body);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.raw));
+    let s = &up.seen()[0];
+    let hv = |s: &Seen, k: &str| s.headers.iter().filter(|(n, _)| n == k).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+    let a = hv(s, "authorization");
+    assert_eq!(a.len(), 1);
+    assert!(a[0].starts_with("AWS4-HMAC-SHA256 Credential=AKIDTEST/") && a[0].contains("/us-east-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature="), "{a:?}");
+    use sha2::Digest;
+    let sha: String = sha2::Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hv(s, "x-amz-content-sha256"), vec![sha]);
+    assert_eq!(hv(s, "x-amz-date").len(), 1);
+    assert!(s.headers.iter().all(|(_, v)| !v.contains("test-aws-secret")));
+    for _ in 0..2 {
+        let r = h.req("POST", "/gcp/chat/completions", &[("content-type", "application/json"), ("authorization", "Bearer zone-forged")], &body);
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.raw));
+    }
+    let g = &up.seen()[1..];
+    assert!(g.iter().all(|s| hv(s, "authorization") == vec!["Bearer test-tok-g".to_string()]), "{g:?}");
+    let t = tok.seen();
+    assert_eq!((t.len(), t[0].path.as_str()), (1, "/token"), "one token request for two calls");
+    assert!(String::from_utf8_lossy(&t[0].body).starts_with("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=eyJ"));
+    let log = fs::read_to_string(h.rh.join("egress/auth.jsonl")).unwrap();
+    assert!(log.contains("\"provider\":\"gcp\"") && log.contains("\"status\":200") && !log.contains("test-tok-g"), "{log}");
+}
+
+/// AWS Signature Version 4 verified as the service verifies it (the IAM guide's steps), from what the upstream
+/// *received*: the method and path, the received value of each header the `authorization` lists, and the SHA-256 of
+/// the received body (not the request's own `x-amz-content-sha256` claim, which must equal it). Written here over
+/// sha2's SHA-256 with its own HMAC, apart from the Root's signer. Returns (region, service, signed headers).
+fn sigv4_verify(s: &Seen, key_id: &str, secret: &str) -> Result<(String, String, String), String> {
+    use sha2::{Digest, Sha256};
+    let hmac = |k: &[u8], d: &[u8]| -> Vec<u8> {
+        let mut key = [0u8; 64];
+        if k.len() > 64 {
+            key[..32].copy_from_slice(&Sha256::digest(k));
+        } else {
+            key[..k.len()].copy_from_slice(k);
+        }
+        let pad = |x: u8| key.iter().map(|b| b ^ x).collect::<Vec<u8>>();
+        let inner = Sha256::new().chain_update(pad(0x36)).chain_update(d).finalize();
+        Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize().to_vec()
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let one = |n: &str| -> Result<String, String> {
+        let v: Vec<&String> = s.headers.iter().filter(|(k, _)| k == n).map(|(_, v)| v).collect();
+        if v.len() == 1 { Ok(v[0].clone()) } else { Err(format!("{} {n} headers", v.len())) }
+    };
+    let auth = one("authorization")?;
+    let rest = auth.strip_prefix("AWS4-HMAC-SHA256 Credential=").ok_or("not SigV4")?;
+    let (cred, rest) = rest.split_once(", SignedHeaders=").ok_or("no SignedHeaders")?;
+    let (signed, sig) = rest.split_once(", Signature=").ok_or("no Signature")?;
+    let scope: Vec<&str> = cred.split('/').collect();
+    if scope.len() != 5 || scope[0] != key_id || scope[4] != "aws4_request" {
+        return Err(format!("credential {cred}"));
+    }
+    let names: Vec<&str> = signed.split(';').collect();
+    for need in ["host", "x-amz-content-sha256", "x-amz-date"] {
+        if !names.contains(&need) {
+            return Err(format!("{need} is not signed"));
+        }
+    }
+    if let Some((k, _)) = s.headers.iter().find(|(k, _)| k.starts_with("x-amz-") && !names.contains(&k.as_str())) {
+        return Err(format!("{k} is sent unsigned"));
+    }
+    let payload = hex(&Sha256::digest(&s.body));
+    if one("x-amz-content-sha256")? != payload {
+        return Err("x-amz-content-sha256 is not the received body's hash".into());
+    }
+    let mut lines = String::new();
+    for n in &names {
+        lines.push_str(&format!("{n}:{}\n", one(n)?.split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
+    if !s.path.bytes().all(|c| c.is_ascii_alphanumeric() || b"/-._~".contains(&c)) {
+        return Err(format!("{}: this verifier signs plain paths only", s.path));
+    }
+    let creq = format!("{}\n{}\n\n{lines}\n{signed}\n{payload}", s.method, s.path);
+    let date = one("x-amz-date")?;
+    let sts = format!("AWS4-HMAC-SHA256\n{date}\n{}\n{}", scope[1..].join("/"), hex(&Sha256::digest(creq.as_bytes())));
+    let mut k = hmac(format!("AWS4{secret}").as_bytes(), scope[1].as_bytes());
+    for part in &scope[2..] {
+        k = hmac(&k, part.as_bytes());
+    }
+    if hex(&hmac(&k, sts.as_bytes())) != sig {
+        return Err(format!("the signature does not match the request received:\n{creq}"));
+    }
+    Ok((scope[2].to_string(), scope[3].to_string(), signed.to_string()))
+}
+
+/// PV-15a end to end (providers v2 §8 CDX-51…52, AU SigV4 for `bedrock-mantle`; build/status/lanes-060/BEDROCK.md):
+/// the built-in catalog's Bedrock providers on a running Root. An `active.toml` is the built-in catalog with only its
+/// version and the two hosts changed (to this test's loopback upstream, as test mode requires); the charter names a
+/// region and prices one model of each provider; the AWS credentials go in through `keys.set{kind: "aws"}`, as the
+/// TUI sends them. The upstream verifies each request's signature itself (`sigv4_verify`), over the body it received,
+/// and answers with the recorded Bedrock streams (init-testkit fixtures/bedrock/); the `end` records bill them at the
+/// charter's prices. The zone's own credential headers never reach the upstream.
+#[test]
+fn bedrock_routes_sign_the_bytes_sent_and_bill_end_to_end() {
+    let up = Upstream::start();
+    let h = home("bedrock");
+    let regs = "[providers.bedrock-mantle]\nparams = { region = \"us-east-1\" }\nmodels = { \"anthropic.claude-opus-5-5\" = 0 }\n\
+        [providers.bedrock-mantle.price.\"anthropic.claude-opus-5-5\"]\ninput = \"3.00\"\noutput = \"15.00\"\n\
+        [providers.bedrock]\nparams = { region = \"us-west-2\" }\nmodels = { \"global.openai.gpt-6.1-sol\" = 0 }\n\
+        [providers.bedrock.price.\"global.openai.gpt-6.1-sol\"]\ninput = \"2.00\"\ncached_input = \"0.20\"\noutput = \"10.00\"\n";
+    h.install(&format!("{}{regs}", providers(&[("deepseek", up.port)], ("1.00", "5.00"))));
+    let built_in = include_str!("../../../catalog/models.toml");
+    let version = built_in.lines().find(|l| l.starts_with("version = \"")).unwrap();
+    let cat = built_in.replacen(version, "version = \"2099.01.01.0\"", 1)
+        .replacen("host = \"bedrock-mantle.{region}.api.aws:443\"", &format!("host = \"localhost:{}\"", up.port), 1)
+        .replacen("host = \"bedrock-runtime.{region}.amazonaws.com:443\"", &format!("host = \"localhost:{}\"", up.port), 1);
+    assert_eq!(cat.matches(&format!("localhost:{}", up.port)).count(), 2);
+    fs::create_dir_all(h.rh.join("catalog")).unwrap();
+    fs::write(h.rh.join("catalog/active.toml"), cat).unwrap();
+    fs::set_permissions(h.rh.join("catalog/active.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+    let _d = h.daemon(&[]);
+    let set = |args: Value| {
+        let mut s = UnixStream::connect(h.rh.join("run/owner.sock")).unwrap();
+        writeln!(s, "{}", json!({"args": args, "cmd": "keys.set", "id": "t", "v": 1})).unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let creds = [("bedrock-mantle", "AKIDTESTMANTLE", "test-mantle-secret", None), ("bedrock", "AKIDTESTRUNTIME", "test-runtime-secret", Some("test-session-1"))];
+    for (id, key_id, secret, token) in creds {
+        let mut fields = json!({"access_key_id": key_id, "secret_access_key": secret});
+        if let Some(t) = token {
+            fields["session_token"] = json!(t);
+        }
+        let r = set(json!({"provider": id, "kind": "aws", "fields": fields}));
+        assert_eq!((r["ok"].as_bool(), r["result"]["verified"].as_str()), (Some(true), Some("skipped")), "no free route to verify on: {r}");
+    }
+    let streams = [include_str!("../../../../kernel/crates/init-testkit/fixtures/bedrock/mantle-messages-tool.sse"),
+        include_str!("../../../../kernel/crates/init-testkit/fixtures/bedrock/runtime-responses-tool.sse")];
+    let bodies = [r#"{"max_tokens":1024,"messages":[{"content":"Hello, Claude","role":"user"}],"model":"anthropic.claude-opus-5-5","stream":true}"#,
+        r#"{"input":"Tell me a story","max_output_tokens":1024,"model":"global.openai.gpt-6.1-sol","store":false,"stream":true}"#];
+    let forged = [("content-type", "application/json"), ("anthropic-version", "2023-06-01"), ("authorization", "Bearer zone-forged"),
+        ("x-amz-security-token", "zone-forged"), ("x-amz-date", "19700101T000000Z"), ("x-api-key", "zone-forged")];
+    for (i, (target, upath)) in [("/bedrock-mantle/anthropic/v1/messages", "/anthropic/v1/messages"), ("/bedrock/openai/v1/responses", "/openai/v1/responses")].into_iter().enumerate() {
+        up.push(http_reply(200, "text/event-stream", streams[i], ""));
+        let r = h.req("POST", target, &forged, bodies[i].as_bytes());
+        assert_eq!((r.status, r.complete), (200, true), "{target}: {}", String::from_utf8_lossy(&r.raw));
+        assert_eq!(r.body, streams[i].as_bytes(), "relayed byte for byte");
+        let s = &up.seen()[i];
+        assert_eq!((s.method.as_str(), s.path.as_str(), s.body.as_slice()), ("POST", upath, bodies[i].as_bytes()), "{target}");
+        let (_, key_id, secret, token) = creds[i];
+        let got = sigv4_verify(s, key_id, secret).unwrap_or_else(|e| panic!("{target}: {e}"));
+        let signed = format!("content-type;host;x-amz-content-sha256;x-amz-date{}", if token.is_some() { ";x-amz-security-token" } else { "" });
+        // each provider's service is its id: `bedrock-mantle`, and `bedrock` for bedrock-runtime
+        assert_eq!(got, (if i == 0 { "us-east-1" } else { "us-west-2" }.to_string(), creds[i].0.to_string(), signed),
+            "{target}: the charter's region, the catalog's service, content-type signed");
+        let hv = |k: &str| s.headers.iter().filter(|(n, _)| n == k).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        assert_eq!(hv("x-amz-security-token"), token.into_iter().collect::<Vec<_>>(), "the Root's token only");
+        assert!(hv("x-api-key").is_empty() && hv("x-amz-date") != ["19700101T000000Z"] && hv("anthropic-version") == ["2023-06-01"]);
+        assert!(s.headers.iter().all(|(_, v)| !v.contains(secret) && !v.contains("zone-forged")), "{:?}", s.headers);
+        // the negative control: the verifier refuses the same request with one body byte changed
+        let mut t = s.clone();
+        t.body[10] ^= 1;
+        assert!(sigv4_verify(&t, key_id, secret).is_err(), "the verifier checks the body");
+    }
+    // billed at the charter's prices: 472 × 3 + 89 × 15 = 2,751 µUSD; (2,048 − 1,920) × 2 + 1,920 × 0.20 + 256 × 10 = 3,200
+    let ends = h.ends();
+    let got: Vec<(Option<u64>, Value, Option<&str>)> = ends.iter().map(|e| (e["cost_musd"].as_u64(), e["usage"].clone(), e["finish"].as_str())).collect();
+    assert_eq!(got, [(Some(2_751), json!({"cache_read": 0, "input": 472, "output": 89}), Some("tool_use")),
+        (Some(3_200), json!({"cache_read": 1_920, "input": 2_048, "output": 256}), Some("tool_use"))], "{ends:?}");
+    assert!(ends.iter().all(|e| e["billing"] == "tokens" && e["catalog_version"] == "2099.01.01.0"), "{ends:?}");
+    assert_eq!(h.ceilings()["money"]["day_spent_musd"].as_u64(), Some(2_751 + 3_200));
+    let mut all = Vec::new();
+    files(&h.dir, &h.rh.join("keys"), &mut all);
+    for (p, b) in &all {
+        assert!(!contains(b, "test-mantle-secret") && !contains(b, "test-runtime-secret"), "a secret leaked into {}", p.display());
+    }
 }

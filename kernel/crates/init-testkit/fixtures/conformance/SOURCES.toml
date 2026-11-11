@@ -1,0 +1,128 @@
+# The conformance transcripts (PV-18), generated with them by tests/mockllm_v2.rs from the dialect table
+# (src/mockllm/dialect.rs). "doc-derived": the wire shape follows `source` (and lane D's
+# build/status/lanes-060/D-facts.md); ids, text and numbers are the mock's own (synthetic).
+
+["chat-deepseek.jsonl"]
+source = "https://api-docs.deepseek.com/guides/thinking_mode"
+status = "doc-derived"
+unverified = []
+
+["chat-openai.jsonl"]
+source = "https://platform.openai.com/docs/api-reference/chat-streaming"
+status = "doc-derived"
+unverified = []
+
+["chat-deepseek-host.jsonl"]
+source = "https://api-docs.deepseek.com/guides/thinking_mode"
+status = "doc-derived"
+unverified = ["DeepInfra's field (Fireworks's is reasoning_content, D-facts W-B-32)", "error body shape"]
+
+["chat-deepseek-together.jsonl"]
+source = "https://docs.together.ai/docs/reasoning-models"
+status = "doc-derived"
+unverified = ["error body shape"]
+
+["chat-kimi.jsonl"]
+source = "https://platform.moonshot.ai/docs/api/chat"
+status = "doc-derived"
+unverified = ["error body shape"]
+
+["chat-qwen.jsonl"]
+source = "https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope"
+status = "doc-derived"
+unverified = ["error body shape"]
+
+["chat-glm.jsonl"]
+source = "https://docs.z.ai/api-reference/llm/chat-completion"
+status = "doc-derived"
+unverified = ["error code for a context overflow"]
+
+["chat-minimax.jsonl"]
+source = "https://platform.minimax.io/docs/api-reference/text-openai-api"
+status = "doc-derived"
+unverified = ["error body shape"]
+
+["chat-xai.jsonl"]
+source = "https://docs.x.ai/docs/api-reference#chat-completions"
+status = "doc-derived"
+unverified = ["error body shape", "reasoning_content deltas on Chat Completions (display only)"]
+
+["chat-mistral.jsonl"]
+source = "https://docs.mistral.ai/api/#tag/chat/operation/chat_completion_v1_chat_completions_post"
+status = "doc-derived"
+unverified = ["the 9-alphanumeric id rule (third-party sources; the official example id fits it)", "usage on the last chunk, and no stream_options", "overflow message text", "error body shape"]
+
+["chat-gpt-oss.jsonl"]
+source = "https://cookbook.openai.com/articles/gpt-oss/handle-raw-cot"
+status = "doc-derived"
+unverified = ["error body shape per host"]
+
+["chat-openrouter.jsonl"]
+source = "https://openrouter.ai/docs/api-reference/streaming"
+status = "doc-derived"
+unverified = ["usage chunk has empty choices", "cost formula (the mock prices at a fixed synthetic rate)"]
+
+["chat-generic.jsonl"]
+source = "https://platform.openai.com/docs/api-reference/chat-streaming"
+status = "doc-derived"
+unverified = []
+
+["chat-ollama.jsonl"]
+source = "https://github.com/ollama/ollama/blob/main/docs/openai.md"
+status = "doc-derived"
+unverified = []
+
+["chat-llama-server.jsonl"]
+source = "https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md"
+status = "doc-derived"
+unverified = ["usage needs include_usage", "timings on the usage chunk"]
+
+["chat-vllm.jsonl"]
+source = "https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html"
+status = "doc-derived"
+unverified = ["older vLLM servers send reasoning_content"]
+
+["chat-sglang.jsonl"]
+source = "https://docs.sglang.ai/basic_usage/openai_api_completions.html"
+status = "doc-derived"
+unverified = []
+
+["chat-lmstudio.jsonl"]
+source = "https://lmstudio.ai/docs/app/api/endpoints/openai"
+status = "doc-derived"
+unverified = ["non-native tool formats may land in content"]
+
+["chat-jan.jsonl"]
+source = "https://jan.ai/docs/api-server"
+status = "doc-derived"
+unverified = ["think tags left in content"]
+
+["chat-localai.jsonl"]
+source = "https://localai.io/features/text-generation/"
+status = "doc-derived"
+unverified = ["think tags left in content"]
+
+["chat-mlx-lm.jsonl"]
+source = "https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/SERVER.md"
+status = "doc-derived"
+unverified = ["think tags left in content", "tool calling (no documented API)"]
+
+["messages.jsonl"]
+source = "https://platform.claude.com/docs/en/build-with-claude/preserved-thinking"
+status = "doc-derived"
+unverified = ["the mock's signature format and 400 texts after their documented prefixes"]
+
+["responses.jsonl"]
+source = "https://platform.openai.com/docs/api-reference/responses-streaming"
+status = "doc-derived"
+unverified = []
+
+["gemini.jsonl"]
+source = "https://ai.google.dev/api/generate-content"
+status = "doc-derived"
+unverified = ["usageMetadata on every chunk (earlier chunks carry the prompt count only)"]
+
+["interactions.jsonl"]
+source = "https://ai.google.dev/api/interactions-api"
+status = "doc-derived"
+unverified = []

@@ -26,6 +26,7 @@ import tempfile
 import time
 import unittest
 
+from test_install_summary import UNINSTALL_LINE
 from test_printed_commands import functions, shq
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -120,8 +121,9 @@ class UpgradeGuards(unittest.TestCase):
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn("INIT 0.3.1 is installed", p.stderr)
             self.assertIn("before 0.4.1 is not supported", p.stderr)
-            # v0.5.5 (review B of lane J): the download line, as get.sh prints it, not this checkout's own copy
-            self.assertIn("\n  INIT_ROOT_HOME=%s /bin/bash -p -c 's=\"$(/usr/bin/curl -q -fsSL " % shq(self.rh), p.stderr)
+            # v0.5.5 (review B of lane J): the download line, as get.sh prints it, not this checkout's own copy; v0.6.0: the
+            # uninstaller this checkout's get.sh pins (a source install has no bundle of its own)
+            self.assertIn("\n  INIT_ROOT_HOME=%s %s\n" % (shq(self.rh), UNINSTALL_LINE), p.stderr)
             self.assertNotIn(os.path.join(SCRIPTS, "uninstall.sh"), p.stderr)
             self.assertNotIn("init-agent upgrade", p.stderr)
 

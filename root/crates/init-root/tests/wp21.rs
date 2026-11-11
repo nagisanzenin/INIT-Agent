@@ -92,8 +92,11 @@ impl Home {
     }
     /// Install with the fake kernel as the release's `init-kernel`; `level` > 0 seeds a test ledger first.
     fn install(&self, extra: &str, level: u8) {
+        self.install_charter(&charter(extra), level);
+    }
+    fn install_charter(&self, text: &str, level: u8) {
         fs::create_dir_all(&self.rh).unwrap();
-        fs::write(self.rh.join("charter.toml"), charter(extra)).unwrap();
+        fs::write(self.rh.join("charter.toml"), text).unwrap();
         if level > 0 {
             let spec = self.dir.join("spec.json");
             fs::write(&spec, format!(r#"{{"start_at":"2026-10-01T00:00:00Z","start_level":{level},"records":[]}}"#)).unwrap();
@@ -133,14 +136,18 @@ impl Home {
         v
     }
     fn daemon(&self, modes: &str, env: &[(&str, &str)]) -> Daemon {
+        self.spawn_root(&["start"], Stdio::null(), modes, env, |_| ())
+    }
+    fn spawn_root(&self, args: &[&str], stderr: Stdio, modes: &str, env: &[(&str, &str)], pre: impl FnOnce(&mut Command)) -> Daemon {
         let info: Value = serde_json::from_str(&fs::read_to_string(self.rh.join("install.json")).unwrap()).unwrap();
         let mut c = self.cmd();
-        c.arg("start").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).env("INIT_TEST_FK", modes)
+        c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr).env("INIT_TEST_FK", modes)
             .env("INIT_TEST_TOOLCHAIN", info["toolchain"].as_str().unwrap()).env("INIT_TEST_DEVDIR", info["devdir"].as_str().unwrap())
             .env("INIT_TEST_HOME_REAL", &self.dir);
         for (k, v) in env {
             c.env(k, v);
         }
+        pre(&mut c);
         let d = Daemon(c.spawn().unwrap(), self.rh.clone());
         wait(10, "owner.sock", || std::os::unix::net::UnixStream::connect(self.rh.join("run/owner.sock")).is_ok());
         d
@@ -175,6 +182,15 @@ impl Drop for Daemon {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        // ROOTFIX2: SIGTERM, the Root's orderly exit (sup.rs `leave`: it ends holding the lineage lock, so no record is left
+        // half-written), then a hard kill only if it has not ended within 15 s
+        if self.0.try_wait().is_ok_and(|s| s.is_none()) { // still running and not reaped: the pid is ours
+            let _ = unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        }
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(15) && self.0.try_wait().is_ok_and(|s| s.is_none()) {
+            std::thread::sleep(Duration::from_millis(50));
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -418,8 +434,11 @@ fn crash_loop_safe_mode_halt_retry_and_self_clear() {
     assert_eq!((demoted["result"]["boot"]["mode"].as_str(), demoted["result"]["boot"]["cause"]["trigger"].as_str()), (Some("safe"), Some("crash_loop")));
     let halt = h.last("halt");
     assert_eq!((halt["data"]["on"].as_bool(), halt["data"]["retry_at"].as_str()), (Some(true), Some("2026-10-20T06:00:00.000Z")));
-    // WP21 D10: state/root.json carries the counters (folded from the records) and the crash block
-    let rj: Value = serde_json::from_str(&fs::read_to_string(h.rh.join("state/root.json")).unwrap()).unwrap();
+    // WP21 D10: state/root.json carries the counters (folded from the records) and the crash block. ROOTFIX5: read it once
+    // the halt's own save has landed: `Run::set` makes the slot visible to `status` before it writes the file (a test race)
+    let saved = || -> Value { fs::read_to_string(h.rh.join("state/root.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() };
+    wait(5, "state/root.json saved after the halt", || saved()["slot"] == "halted");
+    let rj = saved();
     assert_eq!((rj["counters"]["crashes_total"].as_u64(), rj["counters"]["rollbacks"].as_u64()), (Some(7), Some(h.records().iter().filter(|r| r["kind"] == "rollback").count() as u64)), "{rj}");
     assert!(rj["crash"]["window"].as_array().is_some_and(|w| w.len() == 3) && rj["crash"]["backoff_until"].is_null(), "{rj}");
     // WP21 D9: the halt is folded from the records, so a Root restart (no `stop`: the daemon dies) keeps it
@@ -468,6 +487,83 @@ fn config_halt_retry_and_parallel_body_refusal() {
     assert_eq!((hit["data"]["demotes"].as_bool(), hit["data"]["rule"].as_str(), hit["data"]["source"].as_str()), (Some(true), Some("b"), Some("broker")));
     // R7 (WP25): the demoting hit demotes (0→0 at L0) and rolls back to audited-good
     wait(10, "demotion", || h.last("ladder")["data"]["trigger"]["seq"] == hit["seq"]);
+}
+
+/// v0.6.0 (U9b, the coordinator's decision: an upgrade never stops an install that ran the day before): a hand-edited
+/// `[model] effort` the selected model does not take never stops the Root. The kernel starts and runs the model's
+/// default (`hello`'s `model.effort`; null for a model with no values: no effort, as with no line), the owner's file is
+/// not rewritten, one `config_error` alert names the file, the line and the fix, `status.effort` says what runs, and a
+/// restart on the same file does not alert again. `model use … --effort` still refuses another such value before the
+/// file changes, and a value the model takes runs as written: no `model` block in the boot block, no alert, no field.
+#[test]
+fn an_effort_the_model_does_not_take_runs_at_the_models_default() {
+    let h = home("ef");
+    h.install("", 0);
+    let kc = h.ih.join("kernel/config.toml");
+    let file = kc.display().to_string();
+    let minimal = "[model]\nprovider = \"deepseek\"\nid = \"deepseek-flash\"\neffort = \"minimal\"\n";
+    fs::write(&kc, minimal).unwrap();
+    let alerts = || fs::read_to_string(h.rh.join("alerts.jsonl")).unwrap_or_default().lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|a| a["code"] == "config_error").collect::<Vec<_>>();
+    let restart = |n: usize| {
+        h.ok(&["stop"]);
+        h.slot_is(10, "stopped");
+        h.ok(&["start"]);
+        h.fk_wait(15, "boot", n);
+        h.running().0
+    };
+    let _d = h.daemon("", &[]);
+    let (st, _) = h.running();
+    let boot = h.fk_wait(10, "boot", 1);
+    assert_eq!(boot[0]["result"]["model"], json!({"effort": "high"}), "the kernel runs deepseek-flash's default");
+    assert_eq!(fs::read_to_string(&kc).unwrap(), minimal, "the owner's line stays");
+    let fix = "model use deepseek/deepseek-flash --effort high";
+    let e = &st["effort"];
+    assert_eq!((&e["configured"], &e["runs"], &e["file"]), (&json!("minimal"), &json!("high"), &json!(file)), "{st}");
+    assert!(e["fix"].as_str().is_some_and(|f| f.contains("init-root") && f.ends_with(&format!(" {fix}"))), "{e}");
+    let a = alerts();
+    assert_eq!(a.len(), 1, "{a:?}");
+    let m = a[0]["message"].as_str().unwrap();
+    assert!(m.starts_with(&format!("[root] {file}: the line effort = \"minimal\" is ignored: effort \"minimal\" is not one \
+        deepseek/deepseek-flash takes; it takes low, medium, high, xhigh, max (default high). The kernel runs deepseek/deepseek-flash at its default effort, \
+        high. To fix the line, run `")) && m.ends_with(&format!("{fix}` (or edit it)")), "{m}");
+    let o = h.run(&["status"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains(&format!("effort: the line effort = \"minimal\" in {file} is ignored; the kernel runs high · to fix it: ")) && out.contains(fix), "{out}");
+    // `models` names what runs, not the ignored value
+    let o = h.run(&["models"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("deepseek/deepseek-flash") && out.contains("effort low, medium, high, xhigh, max (default high)") && !out.contains("set to minimal"), "{out}");
+    // a restart on the same file: the same default, no second alert
+    let st = restart(2);
+    assert_eq!((h.fk("boot")[1]["result"]["model"].clone(), st["effort"]["runs"].clone()), (json!({"effort": "high"}), json!("high")));
+    assert_eq!(alerts().len(), 1, "not repeated while the file is unchanged");
+    // refused at `model use`, before the file changes
+    let o = h.run(&["model", "use", "deepseek/deepseek-flash", "--effort", "ultra"]);
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stdout));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("it takes low, medium, high, xhigh, max (default high)"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(fs::read_to_string(&kc).unwrap(), minimal);
+    assert_eq!(h.run(&["model", "use", "deepseek/deepseek-flash", "--effort"]).status.code(), Some(64), "no value");
+    // a custom model takes no effort: it runs with none, as with no line
+    fs::write(&kc, "[model]\nprovider = \"custom\"\nid = \"custom-model\"\neffort = \"high\"\n").unwrap();
+    let st = restart(3);
+    assert_eq!(h.fk("boot")[2]["result"]["model"], json!({"effort": null}));
+    assert_eq!((&st["effort"]["configured"], &st["effort"]["runs"]), (&json!("high"), &Value::Null), "{st}");
+    let a = alerts();
+    assert_eq!(a.len(), 2, "the file changed: {a:?}");
+    let m = a[1]["message"].as_str().unwrap();
+    assert!(m.contains("the line effort = \"high\" is ignored: INIT knows no effort values for custom/custom-model. The kernel runs \
+        custom/custom-model with no effort set, at the model's own default.") && m.ends_with("model use custom/custom-model` (or remove it)"), "{m}");
+    // a value the model takes, through the running Root: written, the kernel restarts on it, nothing overrides it
+    fs::write(&kc, minimal).unwrap();
+    let o = h.run(&["model", "use", "deepseek/deepseek-flash", "--effort", "max"]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("model deepseek/deepseek-flash (effort max): selected"), "{}", String::from_utf8_lossy(&o.stdout));
+    assert!(fs::read_to_string(&kc).unwrap().contains("[model]\nprovider = \"deepseek\"\nid = \"deepseek-flash\"\neffort = \"max\"\n"));
+    h.fk_wait(15, "boot", 4);
+    let st = h.running().0;
+    assert!(h.fk("boot")[3]["result"].get("model").is_none() && st.get("effort").is_none(), "{st}");
+    assert_eq!(alerts().len(), 2, "no alert for a value the model takes");
 }
 
 /// §3.6.3: no `hb` for `hb_stale_s` is a crash; the kernel is killed and restarted with backoff.
@@ -560,4 +656,106 @@ fn req(h: &Home, cmd: &str, args: Value) -> Value {
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line).unwrap();
     serde_json::from_str(&line).unwrap()
+}
+
+/// A home whose Root runs as one started in a terminal: no service file (the install wrote one into the test home), and
+/// `stop_grace_s = 60`, so a stop that ends sooner was not waited out.
+fn fg_home(name: &str) -> Home {
+    let h = home(name);
+    h.install_charter(&charter("").replace("stop_grace_s = 5", "stop_grace_s = 60"), 0);
+    fs::remove_file(h.dir.join(if cfg!(target_os = "macos") { "Library/LaunchAgents/dev.init.root.plist" } else { ".config/systemd/user/init-root.service" })).unwrap();
+    h
+}
+
+/// One `start --foreground` Root, started with SIGHUP's disposition set to `hup` (`SIG_IGN` is what `nohup` leaves), sent
+/// `sigs` by its pid (our own child), and waited for. Before each later signal it must still be up: an `ignore_stop`
+/// kernel got the stop and keeps running, or the SIGHUP was ignored and changed nothing. Checks the one stopped line and
+/// `audit verify --full`; returns the exit code, the last two records and the newest `zone_start`'s tuple.
+fn fg_stop(h: &Home, modes: &str, sigs: &[i32], hup: libc::sighandler_t) -> (Option<i32>, Vec<(Value, Value)>, Value) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: runs between fork and exec; signal(2) is async-signal-safe and the closure allocates nothing.
+    let mut d = h.spawn_root(&["start", "--foreground"], Stdio::piped(), modes, &[], |c| unsafe {
+        c.pre_exec(move || {
+            libc::signal(libc::SIGHUP, hup);
+            Ok(())
+        });
+    });
+    let (tx, rx) = mpsc::channel();
+    let err = d.0.stderr.take().unwrap();
+    std::thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).for_each(|l| drop(tx.send(l))));
+    h.running();
+    let (stops, n) = (h.fk("stop").len(), h.records().len());
+    for (i, &sig) in sigs.iter().enumerate() {
+        if i > 0 && hup == libc::SIG_IGN { // the ignored SIGHUP: no stop asked, no record, the Root still answers
+            std::thread::sleep(Duration::from_secs(2));
+            assert!(d.0.try_wait().unwrap().is_none(), "the Root ignored the SIGHUP");
+            assert_eq!((h.status()["slot"].clone(), h.fk("stop").len(), h.records().len()), (json!("running"), stops, n));
+        } else if i > 0 { // the first one reached the kernel, which (ignore_stop) keeps running
+            h.fk_wait(5, "stop", stops + 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(d.0.try_wait().unwrap().is_none(), "the Root waits for the kernel");
+        }
+        assert_eq!(unsafe { libc::kill(d.0.id() as i32, sig) }, 0); // our own child, by its pid
+    }
+    let mut st = None;
+    wait(15, "the Root exits", || {
+        st = d.0.try_wait().unwrap();
+        st.is_some()
+    });
+    let lines: Vec<String> = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(5)).ok()).collect();
+    let said: Vec<&String> = lines.iter().filter(|l| l.contains("the Root and the agent stopped")).collect();
+    assert_eq!(said.len(), 1, "one line says the Root stopped: {lines:?}");
+    assert!(said[0].starts_with("init-root: the Root and the agent stopped. Start the Root again: run this in a terminal of its \
+        own and leave it open: ") && said[0].ends_with("start --foreground."), "{}", said[0]);
+    let (r, verify) = (h.records(), h.run(&["audit", "verify", "--full"]));
+    assert_eq!(verify.status.code(), Some(0), "audit verify: {}", String::from_utf8_lossy(&verify.stdout));
+    let start = r.iter().rev().find(|x| x["kind"] == "zone_start").unwrap()["data"]["tuple"].clone();
+    (st.unwrap().code(), r[r.len() - 2..].iter().map(|x| (x["kind"].clone(), x["data"].clone())).collect::<Vec<_>>(), start)
+}
+
+/// v0.6.0 (U5): a foreground Root's Ctrl-C (SIGINT to its pid, as the terminal sends it; the zone has its own process
+/// groups) stops the zone as `stop` does: `zone_exit{class:"stop"}` then `stop{by:"owner"}`, the last records, a chain
+/// that verifies, one line on the terminal, exit 0. Before, it exited with no record and no line. A second Ctrl-C ends a
+/// stop the kernel ignores at once (not after `stop_grace_s`, 60 s here); a SIGTERM (a service stop) writes `by:"signal"`.
+#[test]
+fn ctrl_c_of_a_foreground_root_records_the_stop_and_says_so() {
+    let h = fg_home("cc");
+    let (code, tail, tuple) = fg_stop(&h, "body", &[libc::SIGINT], libc::SIG_DFL);
+    assert_eq!(code, Some(0));
+    assert_eq!(tail, [(json!("zone_exit"), json!({"class": "stop", "code": 0, "signal": null, "tuple": tuple})),
+        (json!("stop"), json!({"by": "owner"}))], "the kernel stopped by itself");
+    let (code, tail, tuple) = fg_stop(&h, "body,ignore_stop", &[libc::SIGINT, libc::SIGINT], libc::SIG_DFL);
+    assert_eq!(code, Some(0));
+    assert_eq!(tail, [(json!("zone_exit"), json!({"class": "stop", "code": null, "signal": null, "tuple": tuple})),
+        (json!("stop"), json!({"by": "owner"}))], "the second Ctrl-C killed the kernel");
+    let (code, tail, tuple) = fg_stop(&h, "body", &[libc::SIGTERM], libc::SIG_DFL);
+    assert_eq!(code, Some(0));
+    assert_eq!(tail, [(json!("zone_exit"), json!({"class": "stop", "code": 0, "signal": null, "tuple": tuple})),
+        (json!("stop"), json!({"by": "signal"}))]);
+}
+
+/// v0.6.0 (U5b): a hangup (SIGHUP, as when the Root's terminal closes) stops a foreground Root as SIGTERM does: the same
+/// two records with `by:"signal"`, the line, exit 0; a SIGHUP while that stop is under way is the second signal. A Root
+/// started with SIGHUP ignored (`nohup`) keeps ignoring it, then stops on SIGTERM. Before, the hangup's default action
+/// ended the Root at once: no record, no line, the zone left to itself.
+#[test]
+fn a_hangup_stops_a_foreground_root_unless_it_started_ignoring_hangups() {
+    let h = fg_home("hup");
+    let (code, tail, tuple) = fg_stop(&h, "body", &[libc::SIGHUP], libc::SIG_DFL);
+    assert_eq!(code, Some(0));
+    assert_eq!(tail, [(json!("zone_exit"), json!({"class": "stop", "code": 0, "signal": null, "tuple": tuple})),
+        (json!("stop"), json!({"by": "signal"}))], "the hangup stopped the kernel");
+    let (code, tail, tuple) = fg_stop(&h, "body,ignore_stop", &[libc::SIGTERM, libc::SIGHUP], libc::SIG_DFL);
+    assert_eq!(code, Some(0));
+    assert_eq!(tail, [(json!("zone_exit"), json!({"class": "stop", "code": null, "signal": null, "tuple": tuple})),
+        (json!("stop"), json!({"by": "signal"}))], "the SIGHUP, second, killed the kernel");
+    // a closing terminal sends two SIGHUPs: the second leaves the kernel its stop (60 s here), and a SIGTERM still cuts it
+    let (code, tail, tuple) = fg_stop(&h, "body,ignore_stop", &[libc::SIGHUP, libc::SIGHUP, libc::SIGTERM], libc::SIG_DFL);
+    assert_eq!(code, Some(0));
+    assert_eq!(tail, [(json!("zone_exit"), json!({"class": "stop", "code": null, "signal": null, "tuple": tuple})),
+        (json!("stop"), json!({"by": "signal"}))], "the SIGTERM after two SIGHUPs killed the kernel");
+    let (code, tail, tuple) = fg_stop(&h, "body", &[libc::SIGHUP, libc::SIGTERM], libc::SIG_IGN);
+    assert_eq!(code, Some(0));
+    assert_eq!(tail, [(json!("zone_exit"), json!({"class": "stop", "code": 0, "signal": null, "tuple": tuple})),
+        (json!("stop"), json!({"by": "signal"}))], "under nohup, SIGTERM stopped it");
 }

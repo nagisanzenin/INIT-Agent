@@ -10,9 +10,20 @@ and records every byte the TUI writes. Commands come one per line on stdin, as J
   ["mark"]                    start a new search window
   ["resize", rows, cols]      TIOCSWINSZ on the terminal (the kernel sends SIGWINCH)
   ["sleep", secs]
+  ["cpr", false]              stop (or, with true, resume) answering the cursor-position query
+  ["stall", true]             stop (or, with false, resume) reading the TUI's output, like a terminal
+                              that hangs: the TUI's writes block once the line's buffer is full
+  ["hangup"]                  the terminal goes away: stop reading and close the master; the kernel
+                              hangs up the line (SIGHUP to the session leader, the shell; macOS: the
+                              TUI's reads give 0, its writes EIO, poll says POLLHUP)
+  ["revoke"]                  SIGKILL the shell (our own child, the session leader) with the master
+                              open: the kernel revokes the terminal and sends the foreground
+                              process group SIGHUP (macOS: reads and writes give EIO, POLLNVAL)
   ["exit", secs]              wait for the TUI to exit; then print the summary and stop
 Each command answers one line on stdout: "ok" or "fail <why>". The summary is one JSON line.
-The only process signalled is our own child, by its pid, after the exit timeout.
+The only process signalled is our own child, by its pid, after the exit timeout (and by "revoke").
+PTY_DRIVE_SHELL_IGNORES_HUP=1: the shell ignores SIGHUP, so it outlives a "hangup" and the TUI gets
+no signal, only a hung-up terminal.
 """
 
 import fcntl
@@ -46,11 +57,14 @@ def main():
             os.close(slave)
         # a shell around the TUI prints the terminal modes before and after it (`stty -g`) and its exit code
         script = 'printf "STTY0:%s\\n" "$(stty -g)"; "$0" "$@"; c=$?; printf "\\nEXIT:%s STTY1:%s\\n" "$c" "$(stty -g)"'
+        if os.environ.get("PTY_DRIVE_SHELL_IGNORES_HUP") == "1":
+            script = "trap '' HUP; " + script
         os.execve("/bin/sh", ["/bin/sh", "-c", script, exe, "--root-home", rh] + extra, env)
+    os.close(slave)  # a terminal holds only the master
     print("pid %d" % pid, flush=True)
     out = bytearray()
     mark = 0
-    state = {"cy": 1}
+    state = {"cy": 1, "cpr": True, "stall": False}
 
     lock = threading.Lock()
     done = threading.Event()
@@ -58,6 +72,9 @@ def main():
     def reader():
         # a terminal reads its output continuously: a TUI must never block on its own writes here
         while not done.is_set():
+            if state["stall"]:
+                time.sleep(0.01)
+                continue
             r, _, _ = select.select([master], [], [], 0.05)
             if not r:
                 continue
@@ -70,12 +87,13 @@ def main():
             with lock:
                 out.extend(b)
             # answer the queries a terminal would
-            if b"\x1b[6n" in b:
+            if b"\x1b[6n" in b and state["cpr"]:
                 os.write(master, ("\x1b[%d;1R" % state["cy"]).encode())
             if b"\x1b[c" in b:
                 os.write(master, b"\x1b[?62;22c")
 
-    threading.Thread(target=reader, daemon=True).start()
+    rt = threading.Thread(target=reader, daemon=True)
+    rt.start()
 
     def pump(timeout):
         with lock:
@@ -123,11 +141,23 @@ def main():
             state["cy"] = rows
             fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
             pump(0.05)
+        elif op == "cpr":
+            state["cpr"] = cmd[1]
+        elif op == "stall":
+            state["stall"] = cmd[1]
+        elif op == "hangup":
+            done.set()
+            rt.join()
+            os.close(master)
+            master = None
+        elif op == "revoke":
+            os.kill(pid, 9)  # our own child, the session leader, by its pid
         elif op == "sleep":
             end = time.time() + cmd[1]
             while time.time() < end:
                 pump(max(0.0, end - time.time()))
         elif op == "exit":
+            state["stall"] = False
             end = time.time() + cmd[1]
             while time.time() < end:
                 pump(0.02)

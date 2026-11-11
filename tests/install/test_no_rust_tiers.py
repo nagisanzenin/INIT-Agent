@@ -51,7 +51,9 @@ class NoRust(unittest.TestCase):
         with both, or (name, version, clippy, wasm, host). `runs=False`: the default's rustc fails. `old_rustup`: a
         rustup without `which --toolchain` (only `run <toolchain> rustc --print sysroot`). `toolchain install NAME`
         makes NAME (a 1.97.1 with clippy and wasm32-wasip2); a NAME without a host gets `default_host`, as rustup's own
-        default host does (an x86_64 rustup on Apple silicon has x86_64-apple-darwin)."""
+        default host does (an x86_64 rustup on Apple silicon has x86_64-apple-darwin), and so does RUSTUP_TOOLCHAIN,
+        which `which` honours as rustup does. Each call's arguments go to a line of
+        <its dir>/calls (`calls`)."""
         d = tempfile.mkdtemp(dir=self.t)  # each its own: a cargo-clippy left from another call must not count
         tcs = os.path.join(d, "toolchains")
         os.makedirs(tcs)
@@ -66,13 +68,15 @@ class NoRust(unittest.TestCase):
                 self.write(os.path.join(tcs, name, "wasm"), "")
         self.write(os.path.join(d, "cargo-bin", "rustup"), """#!/bin/sh
 D='%s'; DEF='%s'; OLD='%s'; DH='%s'
+printf '%%s\n' "$*" >>"$D/../calls"
 case "$1 ${2:-}" in
   "toolchain install") n="$3"; case "$n" in *-*-*) ;; *) n="$n-$DH" ;; esac; mkdir -p "$D/$n/bin"; : >"$D/$n/wasm"
          printf '#!/bin/sh\nprintf "rustc 1.97.1 (stand-in 2026-01-01)\\nhost: %%s\\n" "%%s"\n' "${n#1.97.1-}" >"$D/$n/bin/rustc"
          printf '#!/bin/sh\n' >"$D/$n/bin/cargo-clippy"; chmod 755 "$D/$n/bin/rustc" "$D/$n/bin/cargo-clippy"; exit 0 ;;
 esac
 case "$1" in
-  which) t="$DEF"; if [ "$2" = --toolchain ]; then [ -z "$OLD" ] || { echo "error: unexpected argument '--toolchain'" >&2; exit 1; }; t="$3"; fi
+  which) t="$DEF"; [ -z "${RUSTUP_TOOLCHAIN:-}" ] || { t="$RUSTUP_TOOLCHAIN"; case "$t" in *-*-*) ;; *) t="$t-$DH" ;; esac; }
+         if [ "$2" = --toolchain ]; then [ -z "$OLD" ] || { echo "error: unexpected argument '--toolchain'" >&2; exit 1; }; t="$3"; fi
          [ -n "$t" ] && [ -e "$D/$t/bin/rustc" ] || { echo "error: no toolchain" >&2; exit 1; }; echo "$D/$t/bin/rustc" ;;
   run) [ -e "$D/$2/bin/rustc" ] && [ "$3 $4 $5" = "rustc --print sysroot" ] && echo "$D/$2" || exit 1 ;;
   toolchain) for t in $(ls "$D"); do if [ "$t" = "$DEF" ]; then echo "$t (active, default)"; else echo "$t"; fi; done ;;
@@ -215,8 +219,92 @@ esac
         self.assertIn("To add it now:\n  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.97.1", out)
         self.assertRegex(out, r"\n  \S*/bin/init-root toolchain --set\n")
 
-    def get_no_rust(self, path):
-        """get.sh --no-rust on a stand-in bundle whose install.sh is install.sh's bundle_toolchain: its output."""
+    def calls(self, bindir):
+        """What the stand-in rustup was asked, a line per call."""
+        with open(os.path.join(os.path.dirname(bindir), "calls")) as f:
+            return f.read().splitlines()
+
+    def checkout(self, bindir, release=False):
+        """checkout_toolchain as install.sh runs it from a source checkout: under set -euo pipefail, with its globals.
+        With `release`, then install.sh's release.sh line, with a stand-in release.sh that prints the `rustc -V` its PATH
+        and environment give (through a stand-in rustc proxy, as rustup's: RUSTUP_TOOLCHAIN, else the default).
+        (exit code, stdout, stderr)."""
+        with open(INSTALL) as f:
+            text = f.read()
+        pre = text[text.index('RUSTUP_CMD="curl'):text.index("bundle_toolchain() {")]
+        rel = ""
+        if release:
+            repo = tempfile.mkdtemp(dir=self.t)
+            self.write(os.path.join(repo, "scripts", "release.sh"), "#!/bin/sh\nrustc -V | sed -n 1p\n")
+            tcs = os.path.join(os.path.dirname(bindir), "toolchains")
+            dflt = next(l.split()[0] for l in subprocess.run([os.path.join(bindir, "rustup"), "toolchain", "list"], capture_output=True,
+                        text=True).stdout.splitlines() if "(active, default)" in l)
+            self.write(os.path.join(bindir, "rustc"), '#!/bin/sh\nexec "%s/${RUSTUP_TOOLCHAIN:-%s}/bin/rustc" "$@"\n' % (tcs, dflt))
+            line = next(l for l in text.splitlines() if '/scripts/release.sh" ${ARGS' in l)
+            rel = "ARGS=(); REPO=%s\n%s\n" % (shq(repo), line)
+        src = "set -euo pipefail\n" + functions(INSTALL, "die", "shq") + "\n" + pre + functions(INSTALL, "checkout_toolchain") \
+            + '\ncheckout_toolchain; printf "%s|%s|%s\\n" "$TC" "$TCV" "$RUST_TC"\n' + rel
+        p = subprocess.run(["/bin/bash", "-p", "-c", src], env={"PATH": bindir + ":/usr/bin:/bin", "HOME": self.t, "OS": platform.system(),
+                           "PW_HOME": self.t, "RUSTUP_HOME": os.path.join(self.t, ".rustup")}, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_a_checkout_builds_with_1_97_1_whatever_the_default(self):
+        # v0.6.0 (INT-B): a checkout install took the toolchain `rustup which rustc` resolves, the default, so a default
+        # `stable` of 1.99.1 was refused ("need rustc 1.97.x, found: rustc 1.99.1") with 1.97.1 installed, and release.sh
+        # built with the default. Now it takes rustup's 1.97.1 for this host, records it, and release.sh builds with it;
+        # rustup is only asked (which, toolchain list, target list): the default stays as it is and nothing is installed
+        name = "1.97.1-" + HOST
+        b = self.rust_on_path(version="1.99.1", default="stable-" + HOST, others=[(name, "1.97.1")])
+        rc, out, err = self.checkout(b, release=True)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(out, "%s|rustc 1.97.1 (stand-in 2026-01-01), rustup's toolchain %s (your default is rustc 1.99.1 (stand-in "
+                         "2026-01-01))|%s\nrustc 1.97.1 (stand-in 2026-01-01)\n" % (self.tc(b, name), name, name), "recorded, and release.sh's rustc")
+        self.assertEqual(sorted({c.split()[0] + (" " + c.split()[1] if c.startswith(("toolchain", "target")) else "") for c in self.calls(b)}),
+                         ["target list", "toolchain list", "which"], self.calls(b))
+        # the default when it is a 1.97 for this host, as before (by its own name)
+        b = self.rust_on_path()
+        rc, out, err = self.checkout(b, release=True)
+        self.assertEqual((rc, out), (0, "%s|rustc 1.97.1 (stand-in 2026-01-01)|%s\nrustc 1.97.1 (stand-in 2026-01-01)\n"
+                                     % (self.tc(b, name), name)), err)
+
+    def test_a_checkout_without_1_97_names_the_command_that_adds_it(self):
+        add = "rustup toolchain install 1.97.1-%s --profile minimal --component clippy --target wasm32-wasip2" % HOST
+        cases = [
+            ("another default", self.rust_on_path(version="1.99.1", default="stable-" + HOST), "need rustc 1.97.x, found: rustc 1.99.1 "
+             "(stand-in 2026-01-01), and rustup has no 1.97 toolchain for this machine. Add it (your default toolchain stays as it is): " + add),
+            ("no default", self.rust_on_path(default=None), "need rustc 1.97.x, found: no default toolchain, and rustup has no 1.97 "
+             "toolchain for this machine. Add it (your default toolchain stays as it is): " + add),
+            ("another host", self.rust_on_path(default="1.97.1-" + OTHER, host=OTHER), "need rustc 1.97.x, found: rustc 1.97.1 (stand-in "
+             "2026-01-01), built for %s, and rustup has no 1.97 toolchain for this machine. Add it (your default toolchain stays as it "
+             "is): %s" % (OTHER, add)),
+            ("no clippy", self.rust_on_path(version="1.99.1", default="stable-" + HOST, others=[("1.97.1-" + HOST, "1.97.1", False, True, HOST)]),
+             "rustup's toolchain 1.97.1-%s has no clippy, which the gate's G0 runs: rustup component add --toolchain 1.97.1-%s clippy" % (HOST, HOST)),
+            ("no wasm32", self.rust_on_path(version="1.99.1", default="stable-" + HOST, others=[("1.97.1-" + HOST, "1.97.1", True, False, HOST)]),
+             "missing target: rustup target add --toolchain 1.97.1-%s wasm32-wasip2" % HOST),
+        ]
+        for label, b, want in cases:
+            with self.subTest(label):
+                rc, out, err = self.checkout(b)
+                self.assertEqual((rc, out, err), (1, "", "\ninstall.sh: %s\n" % want))
+                self.assertFalse([c for c in self.calls(b) if not c.startswith(("which", "toolchain list", "target list"))], "read-only")
+
+    def test_install_sh_from_a_checkout_passes_a_1_99_default(self):
+        # the whole script, as the six tests/install cases INT-B saw fail with `stable` at 1.99.1: with a stand-in rustup
+        # first on PATH, the toolchain check passes and the install stops at the next check it reaches (a bad
+        # --mock-upstream), having written nothing
+        t = tempfile.mkdtemp(prefix="i6-tc-", dir="/tmp")  # short: install.sh checks home lengths first
+        self.addCleanup(subprocess.run, ["/bin/rm", "-rf", "--", t], check=False)
+        b = self.rust_on_path(version="1.99.1", default="stable-" + HOST, others=[("1.97.1-" + HOST, "1.97.1")])
+        p = subprocess.run(["/bin/bash", INSTALL, "--yes", "--no-service", "--mock-upstream", "x"], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=120, env={"PATH": b + ":/usr/bin:/bin:/usr/sbin:/sbin", "HOME": t,
+                           "LANG": "C", "RUSTUP_HOME": os.path.join(os.path.dirname(b), "toolchains")})
+        self.assertEqual((p.returncode, p.stderr), (1, "\ninstall.sh: --mock-upstream takes 127.0.0.1:PORT\n"), p.stdout)
+        self.assertEqual(os.listdir(t), [], "install.sh wrote something")
+        self.assertFalse([c for c in self.calls(b) if not c.startswith(("which", "toolchain list", "target list"))], self.calls(b))
+
+    def get_no_rust(self, path, no_rust=True):
+        """get.sh --no-rust (or, with `no_rust` False, with its Rust step) on a stand-in bundle whose install.sh is
+        install.sh's bundle_toolchain: its output."""
         with open(INSTALL) as f:
             text = f.read()
         add = 'OS="$(uname -s)"\n' + functions(INSTALL, "shq") + "\n" + text[text.index('RUSTUP_CMD="curl'):text.index("bundle_toolchain() {")]
@@ -231,8 +319,8 @@ esac
             f.write(data)
         h = os.path.join(self.t, "h")
         os.makedirs(h, exist_ok=True)
-        p = subprocess.run(["/bin/sh", GET, "--from", tgz_path, "--sha256", hashlib.sha256(data).hexdigest(), "--no-rust",
-                            "--no-modify-path", "--", "--no-service"],
+        p = subprocess.run(["/bin/sh", GET, "--from", tgz_path, "--sha256", hashlib.sha256(data).hexdigest()] + (["--no-rust"] if no_rust else [])
+                           + ["--no-modify-path", "--", "--no-service"],
                            env={"PATH": path, "HOME": h, "LANG": "C", "INIT_ROOT_HOME": os.path.join(self.t, "r"),
                                 "INIT_APP_DIR": os.path.join(self.t, "app")}, stdin=subprocess.DEVNULL, capture_output=True,
                            text=True, timeout=120)
@@ -243,8 +331,9 @@ esac
 
     def test_get_sh_says_what_it_did_in_both_states(self):
         # the same get.sh line in both states, and the install's line after it names what it found in each
-        line = ("  --  no Rust installed (--no-rust). The install below looks for rustup's Rust 1.97.x on your PATH and says"
-                " what it found")
+        # v0.6.0 (user session v0.6.0-new): what this run installed, and where the install names what INIT will use
+        line = ("  --  this run installed no Rust (--no-rust). Which Rust INIT will use is the install's \"Rust for INIT\" line"
+                " below")
         sysp = ":/usr/bin:/bin:/usr/sbin:/sbin"
         for path, tier in (("/usr/bin:/bin:/usr/sbin:/sbin", "toolchain: no Rust toolchain (self-evolution T0 only)\n"),
                            (self.rust_on_path() + sysp, "toolchain: rustc 1.97.1 (stand-in 2026-01-01) (self-evolution T0+T1+T2)\n")):
@@ -256,6 +345,37 @@ esac
                 self.assertIn(tier, out)
                 self.assertLess(out.index(line), out.index(tier), out)
 
+
+    def test_the_two_rust_facts_cannot_contradict(self):
+        # v0.6.0 (user session v0.6.0-new: "no Rust installed (--no-rust)", then "rustc 1.97.1 … (self-evolution T0+T1+T2)",
+        # then "Rust none (--no-rust)": "So do I have Rust or not?"): get.sh says what its run installed and points at the
+        # install's line, which names the Rust INIT will use; get.sh's total names the step it skipped, not the Rust there is
+        with open(GET) as f:
+            get = f.read()
+        with open(INSTALL) as f:
+            inst = f.read()
+        self.assertIn('say "$PLATFORM · Rust for INIT: $TCV · git $GITV', inst)
+        self.assertIn('the install\'s \\"Rust for INIT\\" line below', get)
+        self.assertIn('Rust install $([ $NO_RUST = 1 ] && echo "skipped (--no-rust)"', get)
+        for old in ("no Rust installed", 'echo "none (--no-rust)"'):
+            self.assertNotIn(old, get)
+
+    @unittest.skipUnless(HOST in ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"), "get.sh's platforms")
+    def test_get_sh_installs_rust_for_this_machines_host(self):
+        # v0.6.0 (REL-055 S7, in get.sh): with an x86_64 rustup on Apple silicon (rustup's default host is another one)
+        # and a default of another version, get.sh installs 1.97.1 for this machine by its full name, never the default,
+        # and the install records it (T0+T1+T2). A bare 1.97.1 went to rustup's default host, and the install then found
+        # no toolchain for this one (T0) right after get.sh said T1 and T2
+        name = "1.97.1-" + HOST
+        b = self.rust_on_path(version="1.99.1", default="stable-" + HOST, default_host=OTHER)
+        out = self.get_no_rust(b + ":/usr/bin:/bin:/usr/sbin:/sbin", no_rust=False)
+        self.assertIn("toolchain: rustc 1.97.1 (stand-in 2026-01-01) (self-evolution T0+T1+T2)\n", out)
+        calls = self.calls(b)
+        self.assertIn("toolchain install %s --profile minimal --component clippy --target wasm32-wasip2 --no-self-update" % name, calls)
+        self.assertIn("target add --toolchain %s wasm32-wasip2" % name, calls)
+        self.assertIn("component add --toolchain %s clippy" % name, calls)
+        self.assertFalse([c for c in calls if c.split()[0] in ("default", "set", "override", "self")], calls)
+        self.assertEqual(os.listdir(os.path.join(os.path.dirname(b), "toolchains")).count(name), 1)
 
 if __name__ == "__main__":
     unittest.main()

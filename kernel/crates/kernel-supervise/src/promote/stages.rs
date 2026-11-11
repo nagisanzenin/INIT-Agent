@@ -125,7 +125,7 @@ pub struct Built {
     pub record: Value,
 }
 
-fn rustc_vv(env: &Env) -> (String, String) {
+pub(crate) fn rustc_vv(env: &Env) -> (String, String) {
     let rustc = env.cfg.sandbox.toolchain.join("bin/rustc");
     let out = std::process::Command::new(&rustc).arg("-vV").env_clear().env("PATH", "/usr/bin:/bin").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let host = out.lines().find_map(|l| l.strip_prefix("host: ")).unwrap_or("unknown").to_string();
@@ -245,7 +245,10 @@ fn stub_build(env: &Env, slot: &BuildSlot, job: &str, epoch: i64) -> Result<Resu
         if !b.ok {
             return Err(format!("{}: {}", b.reason.unwrap_or("build_failed"), b.message));
         }
-        let envv = kernel_gate::g0::env(&g0_env_spec(env, slot, epoch));
+        let mut envv = kernel_gate::g0::env(&g0_env_spec(env, slot, epoch));
+        // L5-9: the stub's check, clippy and test builds use the slot's job count too (2 for the prewarm).
+        envv.retain(|(k, _)| k != "CARGO_BUILD_JOBS");
+        envv.push(("CARGO_BUILD_JOBS".into(), slot.jobs.clone().into()));
         let tool = env.cfg.sandbox.toolchain.join("bin");
         let mut note = String::new();
         for (argv, ext) in stub_g0_commands(src.join("ext/Cargo.toml").is_file()) {
@@ -277,8 +280,9 @@ fn stub_build(env: &Env, slot: &BuildSlot, job: &str, epoch: i64) -> Result<Resu
 /// record says what runs: the dependency build, the body build, G0's tests. A no-op where nothing tracks it.
 pub type Steps<'a> = &'a dyn Fn(Stage, u8, &str);
 
-/// What the job's progress says while the dependencies build (a cache miss): the TUI's `deps+G0`.
-pub const STEP_DEPS: &str = "deps+G0: building the dependencies (not cached yet: 15–21 min on a busy M2, once)";
+/// What the job's progress says while the dependencies build (a cache miss): the TUI's `deps+G0`. v0.6.0: no time
+/// in it (the gate's `estimate` has one) and no "once" (a new set of dependencies builds again).
+pub const STEP_DEPS: &str = "deps+G0: building the dependencies (not cached yet for this set of dependencies)";
 /// The body build, after the dependencies (built now or from the cache).
 pub const STEP_BODY: &str = "deps+G0: building the body";
 /// G0's own checks.
@@ -335,30 +339,109 @@ pub fn prepare_deps(env: &Env, slot: &BuildSlot, git: &Git, sha: &str, job: &str
     }
 }
 
+/// v0.6.0 (L5-3): build the dependency cache entry of the running body (lineage `main`) when there is
+/// none yet, so the first self-change does not wait for it. The same stub build as a miss (vendored code
+/// only, in the build slot), with two jobs ([`crate::build::SANDBOX_CARGO_JOBS`]); it starts only when no
+/// gate and no G4 runs and the slot is free, and a promote that arrives meanwhile waits for the slot and
+/// then finds the entry. No candidate code runs, so the entry is published at once. `[supervise]
+/// deps_prewarm = false` turns it off. Returns what it did, for the kernel log.
+pub fn prewarm(env: &Env) -> Value {
+    prewarm_then(env, &|| {})
+}
+
+/// [`prewarm`] that calls `held` once it holds the build slot, before it builds (GATEWAIT's test starts a promote there,
+/// so the gate is sure to meet the build in progress).
+pub fn prewarm_then(env: &Env, held: &dyn Fn()) -> Value {
+    if !env.cfg.supervise.deps_prewarm {
+        return json!({"skipped": "off"});
+    }
+    if !env.cfg.sandbox.toolchain.join("bin/cargo").is_file() {
+        return json!({"skipped": "no toolchain (self-evolution T0 only)"});
+    }
+    let git = env.git();
+    let Some(main) = git.rev_parse_commit("refs/heads/main") else { return json!({"skipped": "no main"}) };
+    let (vv, host) = rustc_vv(env);
+    let key = match crate::build::deps_key(&git, &main, &vv, &host) {
+        Ok(k) => k,
+        Err(e) => return json!({"skipped": format!("no deps key: {e}")}),
+    };
+    let cache = DepsCache::new(&env.home);
+    if cache.lookup(&key).is_some() {
+        return json!({"skipped": "cached", "key": key});
+    }
+    let gate_running = || env.pipeline_busy.load(Ordering::SeqCst) || env.g4_running.lock().map(|g| g.is_some()).unwrap_or(true);
+    if gate_running() {
+        return json!({"skipped": "a gate is running", "key": key});
+    }
+    // GATEWAIT: the slot names this build while it holds it, so a gate that waits for it says so (`first`: the cache
+    // had no entry at all, a fresh install)
+    let first = std::fs::read_dir(env.home.join("cache/deps")).map(|d| !d.flatten().any(|e| crate::build::is_key(&e.file_name().to_string_lossy()))).unwrap_or(true);
+    let Some(lock) = super::wait::try_lock(&env.slot_lock) else { return json!({"skipped": "the build slot is in use", "key": key}) };
+    if gate_running() {
+        return json!({"skipped": "a gate is running", "key": key});
+    }
+    // named only now (REV-I I-N5): a gate that starts between the two checks sees no wait it will not have
+    let slot = super::wait::name(&env.home, lock, super::wait::Use::Prewarm { key: key.clone(), first });
+    // its time runs from when it took the slot, as the holder's `since` does
+    let t0 = Instant::now();
+    held();
+    prewarm_build(env, &git, &main, &key, &cache, slot, t0)
+}
+
+fn prewarm_build(env: &Env, git: &Git, main: &str, key: &str, cache: &DepsCache, _slot: super::wait::SlotGuard<'_>, t0: Instant) -> Value {
+    let slot = BuildSlot { jobs: crate::build::SANDBOX_CARGO_JOBS.into(), ..BuildSlot::configured(&env.home, &env.cfg.supervise) };
+    let res = (|| -> Result<Value, String> {
+        slot.reset().map_err(|e| format!("slot reset: {e}"))?;
+        slot.export(git, main).map_err(|e| format!("export: {e}"))?;
+        let _ = crate::build::pin_vendor_mtimes(&slot.src());
+        let note = stub_build(env, &slot, "prewarm", crate::build::SLOT_EPOCH_S)??;
+        let published = cache.commit(key, &slot.target()).map_err(|e| format!("publish: {e}"))?;
+        if published {
+            let _ = cache.evict_lru(env.cfg.supervise.deps_cache_keys.max(1) as usize);
+        }
+        let ms = t0.elapsed().as_millis() as u64;
+        // GATEWAIT: this machine's own time for the next estimate of a wait for it
+        super::wait::record_prewarm(&env.home, ms, crate::sys::load1().map(|l| (l * 100.0).round() as u64));
+        Ok(json!({"key": key, "published": published, "ms": ms, "note": note}))
+    })();
+    res.unwrap_or_else(|e| json!({"key": key, "failed": e, "ms": t0.elapsed().as_millis() as u64}))
+}
+
 /// Export `sha` into the slot, warm it from the deps cache ([`prepare_deps`]), build `init-body`
 /// (§3.6.2), then run G0 in the same slot (gate.md §3.3), then copy the artifacts into `out_dir`
 /// (`bin/`, `ext/`). A staged deps entry is published only when G0 passed, and discarded otherwise.
 /// `advisory`: ADR-011 A1 on the free path, clippy and the body's tests do not fail G0; their
 /// failures are in the record's `advisory` list and steps (A3 reads the `test` step).
 pub fn build_and_g0(env: &Env, job: &str, sha: &str, parent: &str, out_dir: &Path, advisory: bool) -> Result<Built, StageFail> {
-    build_and_g0_until(env, job, sha, parent, out_dir, advisory, &AtomicBool::new(false), &|_, _, _| {})
+    build_and_g0_until(env, job, sha, parent, out_dir, advisory, &AtomicBool::new(false), &|_, _, _| {}, None)
 }
 
-/// [`build_and_g0`] that reports its steps ([`Steps`]): the promote pipeline's job.
-pub fn build_and_g0_steps(env: &Env, job: &str, sha: &str, parent: &str, out_dir: &Path, advisory: bool, step: Steps<'_>) -> Result<Built, StageFail> {
-    build_and_g0_until(env, job, sha, parent, out_dir, advisory, &AtomicBool::new(false), step)
+/// [`build_and_g0`] that reports its steps ([`Steps`]): the promote pipeline's job. With `ready`
+/// (v0.6.0 L5-4), the binary and the components are copied to `out_dir` as soon as G0's `ext` step
+/// passed, just before the body's tests start, and `ready` gets them, so the pipeline can start G1–G3
+/// beside the tests; `stop` then stops the build and G0 as in [`StopG0`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_and_g0_steps(env: &Env, job: &str, sha: &str, parent: &str, out_dir: &Path, advisory: bool, step: Steps<'_>, stop: &AtomicBool, ready: Option<&(dyn Fn(&Built) + Sync)>) -> Result<Built, StageFail> {
+    build_and_g0_until(env, job, sha, parent, out_dir, advisory, stop, step, ready)
 }
 
 /// [`build_and_g0`] that stops when `stop` is set: the body build is killed through the Root
 /// ([`StopSpawner`]) and G0 runs no further command ([`StopG0`]). A3 uses it (F7).
 #[allow(clippy::too_many_arguments)]
-fn build_and_g0_until(env: &Env, job: &str, sha: &str, parent: &str, out_dir: &Path, advisory: bool, stop: &AtomicBool, step: Steps<'_>) -> Result<Built, StageFail> {
+fn build_and_g0_until(env: &Env, job: &str, sha: &str, parent: &str, out_dir: &Path, advisory: bool, stop: &AtomicBool, step: Steps<'_>, ready: Option<&(dyn Fn(&Built) + Sync)>) -> Result<Built, StageFail> {
     let git = env.git();
     let slot = BuildSlot::configured(&env.home, &env.cfg.supervise);
     let t0 = Instant::now();
     let fail = |code: &str, d: String| StageFail::new(Stage::Build, code, d);
     slot.reset().map_err(|e| fail("gate.build.failed", format!("slot reset: {e}")))?;
-    slot.export(&git, sha).map_err(|e| fail("gate.build.failed", format!("export: {e}")))?;
+    let t_export = Instant::now();
+    let exported = slot.export(&git, sha);
+    let export_ms = t_export.elapsed().as_millis() as u64;
+    exported.map_err(|e| {
+        let mut f = fail("gate.build.failed", format!("export: {e}"));
+        f.record = json!({"pass": false, "reason": f.reason().to_string(), "export_ms": export_ms});
+        f
+    })?;
     // A fixed SOURCE_DATE_EPOCH, not the commit's time (build::SLOT_EPOCH_S): cc's build scripts
     // track it, so a per-commit value would rebuild wasmtime on every promote.
     let epoch = crate::build::SLOT_EPOCH_S;
@@ -379,7 +462,7 @@ fn build_and_g0_until(env: &Env, job: &str, sha: &str, parent: &str, out_dir: &P
         let code = if b.timed_out { "gate.build.timeout" } else { "gate.build.failed" };
         let tail = std::fs::read_to_string(&log).map(|t| kernel_gate::record::cap(&t[t.len().saturating_sub(4096)..], 4096)).unwrap_or_default();
         let mut f = fail(code, format!("{}\n{tail}", b.message));
-        f.record = json!({"pass": false, "warm": warm, "wall_ms": b.wall_ms, "reason": f.reason().to_string(), "deps": deps.json(b.wall_ms, None)});
+        f.record = json!({"pass": false, "warm": warm, "wall_ms": b.wall_ms, "reason": f.reason().to_string(), "deps": deps.json(b.wall_ms, None), "export_ms": export_ms});
         return Err(f);
     }
     let build_ms = t0.elapsed().as_millis() as u64;
@@ -390,9 +473,20 @@ fn build_and_g0_until(env: &Env, job: &str, sha: &str, parent: &str, out_dir: &P
     spec.total_timeout = Duration::from_secs(env.gate.g0_timeout_s);
     spec.advisory = advisory;
     spec.parent_cargo_toml = git.path_id(parent, "Cargo.toml").ok().flatten().and_then(|o| git.read_blob(&o).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
-    let rep = kernel_gate::g0::run(&spec, &StopG0 { inner: env.g0.as_ref(), stop });
+    // L5-4: the artifacts exist once `ext` passed; the first `cargo test` spawn is that moment.
+    let early: std::sync::Mutex<Option<Built>> = std::sync::Mutex::new(None);
+    let on_test = || {
+        if let Some(cb) = ready {
+            if let Ok(b) = copy_artifacts(&slot, out_dir) {
+                cb(&b);
+                *early.lock().unwrap_or_else(|e| e.into_inner()) = Some(b);
+            }
+        }
+    };
+    let hook: Option<&(dyn Fn() + Sync)> = if ready.is_some() { Some(&on_test) } else { None };
+    let rep = kernel_gate::g0::run(&spec, &StopG0 { inner: env.g0.as_ref(), stop, on_test: hook, fired: AtomicBool::new(false) });
     let mut record = json!({
-        "pass": rep.pass, "wall_ms": rep.wall_ms, "build_ms": build_ms, "cold_target": deps.mode != "hit",
+        "pass": rep.pass, "wall_ms": rep.wall_ms, "build_ms": build_ms, "export_ms": export_ms, "cold_target": deps.mode != "hit",
         "steps": rep.steps.iter().map(|s| {
             let mut j = json!({"name": s.name, "exit": s.exit, "wall_ms": s.wall_ms});
             if s.advisory {
@@ -431,25 +525,56 @@ fn build_and_g0_until(env: &Env, job: &str, sha: &str, parent: &str, out_dir: &P
         _ => None,
     };
     record["deps"] = deps.json(b.wall_ms, published.as_ref());
-    // Copy the artifacts (APFS clones) before the slot is reused.
+    // Copy the artifacts (APFS clones) before the slot is reused. When G1–G3 already started on the early
+    // copies (L5-4), those stay; if the tests rebuilt any of them, `early_stale` tells the pipeline to stop
+    // the early stages and run them again on fresh copies.
+    if let Some(mut b) = early.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if !same_artifacts(&slot, &b) {
+            record["early_stale"] = json!(true);
+        }
+        b.record = record;
+        return Ok(b);
+    }
+    let mut b = copy_artifacts(&slot, out_dir).map_err(|e| StageFail::new(Stage::G0, "gate.build.failed", format!("copy init-body: {e}")))?;
+    b.record = record;
+    Ok(b)
+}
+
+/// Copy the slot's `init-body` and each extension's component into `out_dir` (`bin/`, `ext/`) as APFS
+/// clones (gate.md §3.3, after step 6). The record is left empty.
+pub fn copy_artifacts(slot: &BuildSlot, out_dir: &Path) -> std::io::Result<Built> {
     let bin = out_dir.join("bin/init-body");
     let ext = out_dir.join("ext");
-    let _ = std::fs::create_dir_all(bin.parent().unwrap());
+    let _ = std::fs::create_dir_all(bin.parent().unwrap_or(out_dir));
     let _ = std::fs::create_dir_all(&ext);
     let _ = std::fs::remove_file(&bin);
-    crate::sys::clone_path(&slot.built_binary(), &bin).or_else(|_| std::fs::copy(slot.built_binary(), &bin).map(drop)).map_err(|e| StageFail::new(Stage::G0, "gate.build.failed", format!("copy init-body: {e}")))?;
+    crate::sys::clone_path(&slot.built_binary(), &bin).or_else(|_| std::fs::copy(slot.built_binary(), &bin).map(drop))?;
+    for (name, wasm) in slot_components(slot) {
+        let _ = std::fs::copy(&wasm, ext.join(format!("{name}.wasm")));
+    }
+    Ok(Built { dir: out_dir.to_path_buf(), binary: bin, components: ext, record: Value::Null })
+}
+
+/// `(name, path)` of each extension member's component in the slot's target dir.
+fn slot_components(slot: &BuildSlot) -> Vec<(String, PathBuf)> {
+    let mut v = Vec::new();
     if slot.src().join("ext/Cargo.toml").is_file() {
         if let Ok(rd) = std::fs::read_dir(slot.src().join("ext")) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if e.path().join("Cargo.toml").is_file() {
-                    let wasm = slot.target().join("wasm32-wasip2/debug").join(format!("{}.wasm", name.replace('-', "_")));
-                    let _ = std::fs::copy(&wasm, ext.join(format!("{name}.wasm")));
+                    v.push((name.clone(), slot.target().join("wasm32-wasip2/debug").join(format!("{}.wasm", name.replace('-', "_")))));
                 }
             }
         }
     }
-    Ok(Built { dir: out_dir.to_path_buf(), binary: bin, components: ext, record })
+    v
+}
+
+/// Whether the copies in `b` still have the slot's bytes (the tests rebuilt nothing they hold).
+fn same_artifacts(slot: &BuildSlot, b: &Built) -> bool {
+    let eq = |a: &Path, c: &Path| matches!((std::fs::read(a), std::fs::read(c)), (Ok(x), Ok(y)) if x == y);
+    eq(&slot.built_binary(), &b.binary) && slot_components(slot).iter().all(|(name, wasm)| !wasm.is_file() || eq(wasm, &b.components.join(format!("{name}.wasm"))))
 }
 
 // ---- G1 ---------------------------------------------------------------------------------------
@@ -729,6 +854,23 @@ pub fn g3(env: &Env, job: &str, cand: &Candidate, cand_built: &Built, cand_prefi
 /// its agent's own builds end within about 200 ms, nothing is fetched, the inner gate's build is
 /// killed and no later inner stage starts. The result is then [`G3_STOPPED`].
 fn g3_until(env: &Env, job: &str, cand: &Candidate, cand_built: &Built, cand_prefix_change: bool, stop: &AtomicBool) -> Result<G3Out, StageFail> {
+    let a = g3_agent(env, job, cand, stop)?;
+    g3_inner(env, job, cand, cand_built, cand_prefix_change, a, None, stop)
+}
+
+/// What G3's agent phase left (gate.md §3.6 through verification step 5): the fetched commit C3,
+/// checked (parent, identity, paths, the added lines) and validated.
+pub struct G3Agent {
+    pub commit: String,
+    pub validated: Validated,
+    pub spent_musd: u64,
+    t0: Instant,
+}
+
+/// G3's agent phase: the probe, the instruction, the agent's turns, the sandboxed fetch of
+/// `evo/g3-<n>` and verification steps 1–5. It uses no build slot, so the pipeline can run it beside
+/// G0's tests (v0.6.0 L5-4). A failure carries the same record as before the split.
+pub fn g3_agent(env: &Env, job: &str, cand: &Candidate, stop: &AtomicBool) -> Result<G3Agent, StageFail> {
     let t0 = Instant::now();
     let n = kernel_gate::g3::nonce(job);
     let fail = |reason: &str, d: String| StageFail::new(Stage::G3, format!("gate.g3.{reason}"), d);
@@ -767,17 +909,163 @@ fn g3_until(env: &Env, job: &str, cand: &Candidate, cand_built: &Built, cand_pre
         }
     };
     let git = env.git();
-    let res = (|| -> Result<(), StageFail> {
+    let checked = (|| -> Result<Validated, StageFail> {
         let facts = g3_facts(&git, &cand.sha, &c3).map_err(|e| fail("shape", e))?;
         kernel_gate::g3::verify(&facts, &cand.sha, &n).map_err(|f| StageFail::new(Stage::G3, f.code, f.detail))?;
-        let v = validate(env, &cand.sha, &c3).map_err(|errs| fail("trailers", errs.iter().map(|e| format!("{}: {}", e.code, e.detail)).collect::<Vec<_>>().join("\n")))?;
+        validate(env, &cand.sha, &c3).map_err(|errs| fail("trailers", errs.iter().map(|e| format!("{}: {}", e.code, e.detail)).collect::<Vec<_>>().join("\n")))
+    })();
+    match checked {
+        Ok(validated) => Ok(G3Agent { commit: c3, validated, spent_musd: spent, t0 }),
+        Err(mut f) => {
+            f.record = g3_record(env, Err(&f), t0, spent, &c3, None);
+            Err(f)
+        }
+    }
+}
+
+/// G3's record: `pass`, `mode`, `wall_ms`, `spent_musd`, `commit`, `reason`, and from v0.6.0 `spec`
+/// (L5-4: `hit` when the inner gate was taken from the speculative run, `miss`, or absent).
+fn g3_record(env: &Env, res: Result<(), &StageFail>, t0: Instant, spent: u64, c3: &str, spec: Option<&str>) -> Value {
+    let mut r = json!({"pass": res.is_ok(), "mode": env.gate.g3_mode, "wall_ms": t0.elapsed().as_millis() as u64, "spent_musd": spent, "commit": c3,
+                       "reason": res.err().map(|f| f.reason().to_string())});
+    if let Some(s) = spec {
+        r["spec"] = json!(s);
+    }
+    r
+}
+
+/// The speculative inner gate (v0.6.0 L5-4): the inner gate's build and G0, run on the commit the G3
+/// instruction asks for while the agent is still building, in the build slot. `commit` is C3 as the
+/// kernel makes it: the candidate with the instruction's lines appended to `src/main.rs` (one blank
+/// line, the block, a newline) and the `self.json` G1's generator writes for that tree; its message is
+/// the instruction's. [`g3_inner`] takes `built` only when the agent's C3 has exactly this tree, byte
+/// for byte (same tree id), so the build and G0 saw the same inputs they would have seen after the agent.
+pub struct Spec {
+    pub commit: String,
+    pub built: Result<Built, StageFail>,
+    /// The speculative build and G0 (the inner gate's own time, for `inner_in_time`).
+    pub inner_ms: u64,
+}
+
+/// Build the speculative C3 and run the inner gate's build and G0 on it. `None` when the template
+/// cannot be made (no `src/main.rs`, a git or selfmap failure): the inner gate then runs after the
+/// agent, as before.
+pub fn g3_speculate(env: &Env, job: &str, cand: &Candidate, cand_built: &Built, stop: &AtomicBool) -> Option<Spec> {
+    let git = env.git();
+    let n = kernel_gate::g3::nonce(job);
+    let main = git.read_blob(&git.path_id(&cand.sha, "src/main.rs").ok()??).ok()?;
+    let mut main2 = main;
+    main2.extend_from_slice(format!("\n{}\n", kernel_gate::g3::block(&n)).as_bytes());
+    let msg = kernel_gate::g3::message(&n);
+    let x1 = commit_with(&git, &cand.sha, &[("src/main.rs", &main2)], &msg).ok()?;
+    // `self.json` as the agent's `selfmap --write` writes it: G1's generator on that tree's export.
+    let slot = BuildSlot::configured(&env.home, &env.cfg.supervise);
+    slot.reset().ok()?;
+    slot.export(&git, &x1).ok()?;
+    if stop.load(Ordering::SeqCst) {
+        return None;
+    }
+    let G1Child { req, out_file, log } = g1_child(env, &slot.src(), cand_built);
+    let (exit, timed_out) = run_to_completion(env.spawner.as_ref(), &req, Duration::from_secs(300), Some(&log), 1 << 20).ok()?;
+    if timed_out || !exit.success() {
+        return None;
+    }
+    let self_json = std::fs::read(&out_file).ok()?;
+    let c3 = commit_with(&git, &cand.sha, &[("src/main.rs", &main2), ("self.json", &self_json)], &msg).ok()?;
+    let _ = git.update_ref(&format!("refs/init/g3spec/{job}"), &c3, None, Some("init: G3 speculative inner gate"));
+    let t = Instant::now();
+    let built = build_and_g0_until(env, &format!("{job}-g3"), &c3, &cand.sha, &job_cache(env, job).join("g3"), false, stop, &|_, _, _| {}, None);
+    Some(Spec { commit: c3, built, inner_ms: t.elapsed().as_millis() as u64 })
+}
+
+/// A commit on lineage: `base`'s tree with each of `files` (a top-level path or `dir/name`) replaced by
+/// these bytes, `base` its one parent, `msg` its message, the agent identity and a fixed date. Plumbing
+/// only (`hash-object`, `ls-tree`, `mktree`, `commit-tree`): no work tree, nothing the agent can write.
+fn commit_with(git: &Git, base: &str, files: &[(&str, &[u8])], msg: &str) -> Result<String, String> {
+    let t = Duration::from_secs(60);
+    let run = |args: &[&str], stdin: Option<&[u8]>| git.run(args, stdin, t).map(|o| o.text()).map_err(|e| e.to_string());
+    let mut top: BTreeMap<String, String> = BTreeMap::new(); // name → new oid at the root
+    let mut sub: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new(); // dir → (name, oid)
+    for (path, bytes) in files {
+        let oid = run(&["hash-object", "-w", "--stdin"], Some(bytes))?;
+        match path.split_once('/') {
+            None => {
+                top.insert(path.to_string(), oid);
+            }
+            Some((d, name)) if !name.contains('/') => sub.entry(d.to_string()).or_default().push((name.to_string(), oid)),
+            Some(_) => return Err(format!("{path}: only one directory level")),
+        }
+    }
+    let mktree = |listing: &str, swap: &BTreeMap<String, String>| -> Result<String, String> {
+        let mut out = Vec::new();
+        for e in listing.split('\0').filter(|e| !e.is_empty()) {
+            let (meta, name) = e.split_once('\t').ok_or("ls-tree: no tab")?;
+            let line = match swap.get(name) {
+                Some(oid) => {
+                    let mut m = meta.split(' ');
+                    let (mode, kind) = (m.next().unwrap_or(""), m.next().unwrap_or(""));
+                    format!("{mode} {kind} {oid}\t{name}")
+                }
+                None => e.to_string(),
+            };
+            out.extend_from_slice(line.as_bytes());
+            out.push(0);
+        }
+        run(&["mktree", "-z"], Some(&out))
+    };
+    let ls = |tree: &str| git.run(&["ls-tree", "-z", tree], None, t).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).map_err(|e| e.to_string());
+    for (d, entries) in &sub {
+        let swap: BTreeMap<String, String> = entries.iter().cloned().collect();
+        let oid = mktree(&ls(&format!("{base}:{d}"))?, &swap)?;
+        top.insert(d.clone(), oid);
+    }
+    let tree = mktree(&ls(&format!("{base}^{{tree}}"))?, &top)?;
+    let mut c = git.command(&["commit-tree", &tree, "-p", base, "-F", "-"]);
+    for (k, v) in [("GIT_AUTHOR_NAME", kernel_gate::g3::AGENT_NAME), ("GIT_AUTHOR_EMAIL", kernel_gate::g3::AGENT_EMAIL), ("GIT_COMMITTER_NAME", kernel_gate::g3::AGENT_NAME),
+                   ("GIT_COMMITTER_EMAIL", kernel_gate::g3::AGENT_EMAIL), ("GIT_AUTHOR_DATE", "946684800 +0000"), ("GIT_COMMITTER_DATE", "946684800 +0000")] {
+        c.env(k, v);
+    }
+    crate::git::exec(c, Some(msg.as_bytes()), t).map(|o| o.text()).map_err(|e| e.to_string())
+}
+
+/// Whether two commits have the same tree (every path, mode and byte).
+fn same_tree(git: &Git, a: &str, b: &str) -> bool {
+    let tree = |c: &str| git.run(&["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{c}^{{tree}}")], None, Duration::from_secs(30)).ok().map(|o| o.text());
+    matches!((tree(a), tree(b)), (Some(x), Some(y)) if !x.is_empty() && x == y)
+}
+
+/// G3's inner gate on the agent's C3 (gate.md §3.6 step 6, no recursion): export and build, G0, G1, G2
+/// with the candidate as parent. With a [`Spec`] whose tree is C3's, the build and G0 are taken from it;
+/// otherwise they run now, as before. The 300 s bound counts the inner gate's own work either way.
+#[allow(clippy::too_many_arguments)]
+pub fn g3_inner(env: &Env, job: &str, cand: &Candidate, cand_built: &Built, cand_prefix_change: bool, a: G3Agent, spec: Option<Spec>, stop: &AtomicBool) -> Result<G3Out, StageFail> {
+    let fail = |reason: &str, d: String| StageFail::new(Stage::G3, format!("gate.g3.{reason}"), d);
+    let G3Agent { commit: c3, validated: v, spent_musd: spent, t0 } = a;
+    let bounds = env.gate.g3_bounds(&env.cfg.supervise);
+    let git = env.git();
+    // G3 spends on its own probe and on its inner G2's two arms (gate.md §3.6 step 6); both are G3's.
+    // v0.6.0 (user sessions v0.5.5, v0.5.6): the inner G2's spend was left out of the record.
+    let mut inner_spent = 0;
+    let mut spec_state: Option<&str> = None;
+    let res = (|| -> Result<(), StageFail> {
         // Inner gate, no recursion: export + build, G0, G1, G2 with the candidate as parent.
         let inner_job = format!("{job}-g3");
         let inner_out = job_cache(env, job).join("g3");
-        let t_inner = Instant::now();
         let stopped = || if stop.load(Ordering::SeqCst) { Err(fail("stopped", "the change was rolled back while its G3 ran".into())) } else { Ok(()) };
         stopped()?;
-        let built = build_and_g0_until(env, &inner_job, &c3, &cand.sha, &inner_out, false, stop, &|_, _, _| {}).map_err(|f| fail("inner_g0", format!("{}: {}", f.code, f.detail)))?;
+        let (built, before) = match spec {
+            Some(s) if same_tree(&git, &c3, &s.commit) => {
+                spec_state = Some("hit");
+                (s.built.map_err(|f| fail("inner_g0", format!("{}: {}", f.code, f.detail)))?, Duration::from_millis(s.inner_ms))
+            }
+            other => {
+                spec_state = other.map(|_| "miss");
+                let t = Instant::now();
+                let b = build_and_g0_until(env, &inner_job, &c3, &cand.sha, &inner_out, false, stop, &|_, _, _| {}, None).map_err(|f| fail("inner_g0", format!("{}: {}", f.code, f.detail)))?;
+                (b, t.elapsed())
+            }
+        };
+        let t_after = Instant::now();
         stopped()?;
         let build = Duration::from_millis(built.record["build_ms"].as_u64().unwrap_or(0));
         let g1o = g1(env, &inner_job, &BuildSlot::new(&env.home).src(), &built, &v, &cand.sha).map_err(|f| fail("inner_g1", format!("{}: {}", f.code, f.detail)))?;
@@ -785,21 +1073,22 @@ fn g3_until(env: &Env, job: &str, cand: &Candidate, cand_built: &Built, cand_pre
         let inner_p = Candidate { sha: cand.sha.clone(), binary: cand_built.binary.clone(), ext_set_dir: None };
         stopped()?;
         let o = g2_inner(env, &inner_job, job, &inner_c, &inner_p, &g1o, false, cand_prefix_change);
+        inner_spent = o.record["spent_musd"].as_u64().unwrap_or(0);
         if !o.pass {
             return Err(fail("inner_g2", format!("{}: {}", o.code().unwrap_or(""), o.detail())));
         }
-        if !bounds.inner_in_time(t_inner.elapsed(), build) {
+        if !bounds.inner_in_time(before + t_after.elapsed(), build) {
             return Err(fail("timeout", format!("the inner gate's G0-G2 exceeded {} s after its {} s build", bounds.inner_after_build.as_secs(), build.as_secs())));
         }
         Ok(())
     })();
+    let _ = git.run(&["update-ref", "-d", &format!("refs/init/g3spec/{job}")], None, Duration::from_secs(30));
     // A stop during an inner stage reads as that stage's failure; it is a stop.
     let res = match res {
         Err(_) if stop.load(Ordering::SeqCst) => Err(fail("stopped", "the change was rolled back while its G3 ran".into())),
         r => r,
     };
-    let record = json!({"pass": res.is_ok(), "mode": env.gate.g3_mode, "wall_ms": t0.elapsed().as_millis() as u64, "spent_musd": spent, "commit": c3,
-                        "reason": res.as_ref().err().map(|f| f.reason().to_string())});
+    let record = g3_record(env, res.as_ref().map(|_| ()), t0, spent + inner_spent, &c3, spec_state);
     match res {
         Ok(()) => Ok(G3Out { commit: c3, record }),
         Err(mut f) => {
@@ -864,6 +1153,9 @@ impl crate::instance::Spawner for StopSpawner<'_> {
 struct StopG0<'a> {
     inner: &'a dyn kernel_gate::g0::Spawner,
     stop: &'a AtomicBool,
+    /// L5-4: called once, just before the body workspace's `cargo test` starts (the `ext` step passed).
+    on_test: Option<&'a (dyn Fn() + Sync)>,
+    fired: AtomicBool,
 }
 
 impl kernel_gate::g0::Spawner for StopG0<'_> {
@@ -871,9 +1163,49 @@ impl kernel_gate::g0::Spawner for StopG0<'_> {
         if self.stop.load(Ordering::SeqCst) {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped: the change was rolled back"));
         }
+        let body_test = req.args.first().is_some_and(|a| a == "test") && !req.args.iter().any(|a| a == "--manifest-path");
+        if let (true, Some(f)) = (body_test, self.on_test) {
+            // The tests are compiled first, so the artifacts the hook copies are the ones the tests leave: a real
+            // body's `cargo test` builds `init-body` again for its integration tests (`CARGO_BIN_EXE_init-body`), and
+            // copies taken before it were stale in every first real run (build/status/lanes-060/L.md §10). The run
+            // that follows finds everything fresh. When the compile fails, nothing starts early: the run fails the
+            // same way and is reported as before.
+            if !self.fired.swap(true, Ordering::SeqCst) && self.compile_tests(&req) {
+                f();
+            }
+        }
         self.inner.spawn(req)
     }
 }
+
+impl StopG0<'_> {
+    /// `req` with `--no-run`, to completion, output discarded; its time counts in the step's own deadline,
+    /// which G0's runner fixed before it asked for the spawn. At most [`TEST_COMPILE_BOUND`]; `false` when it
+    /// failed, was stopped or ran out of time.
+    fn compile_tests(&self, req: &kernel_gate::g0::SpawnRequest) -> bool {
+        let mut args = req.args.clone();
+        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args.insert(at, "--no-run".into());
+        let pre = kernel_gate::g0::SpawnRequest { program: req.program.clone(), args, env: req.env.clone(), cwd: req.cwd.clone(), stdout: std::process::Stdio::null(), stderr: std::process::Stdio::null() };
+        let Ok(mut child) = self.inner.spawn(pre) else { return false };
+        let until = Instant::now() + TEST_COMPILE_BOUND;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return st.success(),
+                Ok(None) if self.stop.load(Ordering::SeqCst) || Instant::now() >= until => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+/// The early test compile's bound: G0's `test` step timeout (gate.md §3.3), which it counts against anyway.
+const TEST_COMPILE_BOUND: Duration = Duration::from_secs(600);
 
 /// What A3 found. `veto` is the `change.veto` call's result when A3 failed.
 #[derive(Clone, Debug)]
@@ -917,7 +1249,7 @@ pub fn a3_run(scope: &str, g0: &Value, g3: impl FnOnce() -> Result<Value, StageF
 #[allow(clippy::too_many_arguments)]
 pub fn a3(env: &Env, job: &str, scope: &str, sha: &str, binary: &Path, g0: &Value, stop: &AtomicBool, veto: impl FnOnce(&str) -> Result<(), String>) -> A3Out {
     let g3 = || {
-        let _slot = env.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _slot = super::wait::take(env, super::wait::Use::A3 { sha: sha.to_string() });
         if stop.load(Ordering::SeqCst) {
             // Rolled back while A3 waited for the build slot: no probe starts.
             return Err(StageFail::new(Stage::G3, G3_STOPPED, "the change was rolled back before its G3 started"));
@@ -1118,12 +1450,47 @@ mod x0c_tests {
             assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
         });
         assert_eq!(*inner.killed.lock().unwrap(), Some(init_proto::root_link::KillMode::Kill));
-        let g0 = StopG0 { inner: &kernel_gate::g0::DirectSpawner, stop: &stop };
+        let g0 = StopG0 { inner: &kernel_gate::g0::DirectSpawner, stop: &stop, on_test: None, fired: AtomicBool::new(false) };
         let req = kernel_gate::g0::SpawnRequest {
             program: "/bin/echo".into(), args: vec![], env: vec![], cwd: "/".into(),
             stdout: std::process::Stdio::null(), stderr: std::process::Stdio::null(),
         };
         let err = kernel_gate::g0::Spawner::spawn(&g0, req).expect_err("stopped");
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    /// L5-4: before the body's `cargo test` the hook gets the artifacts only after the same command with
+    /// `--no-run` succeeded, once; an ext `cargo test` and other commands never fire it; a failed compile fires
+    /// nothing and the real command still runs.
+    #[test]
+    fn early_hook_fires_after_the_tests_compiled() {
+        struct Rec(std::sync::Mutex<Vec<String>>, &'static str);
+        impl kernel_gate::g0::Spawner for Rec {
+            fn spawn(&self, req: kernel_gate::g0::SpawnRequest) -> std::io::Result<std::process::Child> {
+                let line = req.args.join(" ");
+                self.0.lock().unwrap().push(line.clone());
+                let exit = if line.contains("--no-run") { self.1 } else { "0" };
+                std::process::Command::new("/bin/sh").args(["-c", &format!("exit {exit}")]).stdout(req.stdout).stderr(req.stderr).spawn()
+            }
+        }
+        let req = |args: &[&str]| kernel_gate::g0::SpawnRequest {
+            program: "/tc/cargo".into(), args: args.iter().map(|a| a.to_string()).collect(), env: vec![], cwd: "/".into(),
+            stdout: std::process::Stdio::null(), stderr: std::process::Stdio::null(),
+        };
+        for (compile_exit, want_fired) in [("0", 1), ("101", 0)] {
+            let rec = Rec(std::sync::Mutex::new(Vec::new()), compile_exit);
+            let fired = std::sync::atomic::AtomicUsize::new(0);
+            let hook = || {
+                assert!(rec.0.lock().unwrap().iter().any(|l| l.ends_with("--no-run")), "the tests compiled before the hook");
+                fired.fetch_add(1, Ordering::SeqCst);
+            };
+            let stop = AtomicBool::new(false);
+            let g0 = StopG0 { inner: &rec, stop: &stop, on_test: Some(&hook), fired: AtomicBool::new(false) };
+            for a in [&["clippy", "--workspace"][..], &["test", "--manifest-path", "ext/Cargo.toml"], &["test", "--workspace", "--frozen"], &["test", "--workspace", "--frozen"]] {
+                kernel_gate::g0::Spawner::spawn(&g0, req(a)).unwrap().wait().unwrap();
+            }
+            assert_eq!(fired.load(Ordering::SeqCst), want_fired, "compile exit {compile_exit}");
+            assert_eq!(*rec.0.lock().unwrap(), ["clippy --workspace", "test --manifest-path ext/Cargo.toml", "test --workspace --frozen --no-run", "test --workspace --frozen", "test --workspace --frozen"]);
+        }
     }
 }

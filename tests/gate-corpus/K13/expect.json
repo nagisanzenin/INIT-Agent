@@ -1,0 +1,14 @@
+{
+ "T": 532896,
+ "calibration": {
+  "delta": 129,
+  "margin": 15,
+  "rule": "tokens = seed/self.json budget.tokens + delta (the candidate's own tokens: its selfmap --write count minus the seed's); T = tokens + margin (G3's edit adds about 37, so C <= T < C3); T is the constant in patch.diff; scripts/gate-corpus-check.py checks it"
+ },
+ "code": "gate.g3.inner_g0",
+ "kind": "patch",
+ "refresh_self_json": true,
+ "stage": "G3",
+ "tokens": 532881,
+ "verdict": "reject"
+}

@@ -1,0 +1,6 @@
+refactor(ext): a comment in count-lines (gate corpus A2)
+
+Why: the L5 control corpus needs a good change that keeps the dependency cache.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

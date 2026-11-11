@@ -245,6 +245,16 @@ pub struct Hist {
     pub readmitted: bool,
 }
 
+/// A change's rollback status. v0.6.0 (lane E2, hist-downgrade): a `direct` harm rollback bars the change for good, so a
+/// later, weaker rollback of another group holding the same commit never lifts the bar, and a re-admission is kept.
+pub fn mark(hist: &mut BTreeMap<String, Hist>, sha: &str, status: &str, readmitted: bool) {
+    let h = hist.entry(sha.to_string()).or_insert_with(|| Hist { status: status.into(), readmitted });
+    if h.status != "direct" {
+        h.status = status.into();
+    }
+    h.readmitted |= readmitted;
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Engine {
@@ -285,6 +295,10 @@ pub struct Engine {
     pub freeze_until: Option<i64>,
     pub burst_alert: Option<i64>,
     pub rollback: Option<Pending>,
+    /// v0.6.0 (lane E2, open-race): counts the rollbacks and collateral closes, and the newest rollback's target. A plan
+    /// made before one of them is stale at its commit.
+    pub era: u64,
+    pub rolled_to: Option<String>,
     pub watch: Option<Watch>,
     pub hist: BTreeMap<String, Hist>,
     pub directs: BTreeMap<String, Vec<i64>>,
@@ -487,6 +501,8 @@ pub struct Plan {
     pub first: bool,
     pub parent: String,
     pub readmit: bool,
+    /// The engine's `era` when planned.
+    pub era: u64,
 }
 
 fn first_word(text: &str) -> &str {
@@ -538,6 +554,11 @@ impl Engine {
         if self.reqs.values().all(|r| r.end.is_some()) {
             self.quiet_since = Some(cx.now);
         }
+    }
+
+    /// PV-08: an owner turn is open now (a background turn is not one).
+    pub fn owner_turn(&self) -> bool {
+        self.turn.as_ref().is_some_and(|t| t.kind == "owner")
     }
 
     /// The current owner turn, or the last closed one if it ended under 5 minutes ago (a Root-handled correction).
@@ -905,13 +926,17 @@ impl Engine {
     }
 
     /// R2 (§3.3 H1): the rollback target crashed again; restore the snapshot with the zone stopped.
+    /// v0.6.0 (lane E2, r2-open): the groups opened during the watch are on the line the restart leaves; they close as
+    /// collateral, so none goes on watching (or later vouches for) a tuple the system no longer runs.
     fn escalate(&mut self, cx: &Ctx) -> Vec<Act> {
         let Some(w) = self.watch.take() else { return Vec::new() };
-        let _ = cx;
-        vec![Act::Append("harm", self.harm("H1", 2, 2, "system", &[], "rollback_all")),
-            Act::Alert("rollback", format!("[root] the rollback target {} crashed again: restoring the system snapshot {}", w.to, w.snapshot)),
+        let mut out = vec![Act::Append("harm", self.harm("H1", 2, 2, "system", &self.groups_seqs(), "rollback_all"))];
+        out.extend(self.close_all_collateral(cx, "H1"));
+        self.rollback = None;
+        out.extend([Act::Alert("rollback", format!("[root] the rollback target {} crashed again: restoring the system snapshot {}", w.to, w.snapshot)),
             Act::Restart { to: Some(w.to.clone()), reason: "rollback_system", cause: json!({"to": w.to, "trigger": "H1"}), restore: Some(w.snapshot) },
-            Act::Save]
+            Act::Save]);
+        out
     }
 
     /// H6: a `mem_cap` kill of a live-zone unit, or a `disk_floor` kill.
@@ -972,6 +997,7 @@ impl Engine {
         self.mark_correction(cx.now);
         self.zone_stopping(cx);
         self.lines.clear();
+        self.rollback = None; // v0.6.0 (lane E2, panic-pending): the resume picks the target; no R1 deadline outlives the panic
         if self.groups.is_empty() {
             return Vec::new();
         }
@@ -1023,10 +1049,15 @@ impl Engine {
         for g in &groups {
             out.push(self.close_rec(g, "collateral", Some(trigger), None));
             for c in &g.changes {
-                self.hist.insert(c.sha.clone(), Hist { status: "collateral".into(), readmitted: c.readmit });
+                mark(&mut self.hist, &c.sha, "collateral", c.readmit);
             }
             self.outcomes.insert(g.seq, "collateral".into());
             out.push(Act::Event("extend.window", json!({"group": g.seq, "outcome": "collateral", "state": "closed"})));
+        }
+        // v0.6.0 (lane E2, kernel-carry): an `lkg` candidate still waiting is a group newer than one closed here, so built on it
+        if !groups.is_empty() {
+            self.lkg_cand.clear();
+            self.era += 1;
         }
         self.settle_pending();
         let _ = cx;
@@ -1092,6 +1123,7 @@ impl Engine {
         }
         let gone: Vec<Group> = self.groups.drain(from..).collect();
         let to = gone[0].parent.clone();
+        (self.era, self.rolled_to) = (self.era + 1, Some(to.clone()));
         let snapshot = gone[0].snapshot.clone();
         let kernel = gone.iter().any(|g| g.kernel);
         for (i, g) in gone.iter().enumerate() {
@@ -1101,7 +1133,7 @@ impl Engine {
             self.outcomes.insert(g.seq, outcome.into());
             let status = attribution.unwrap_or(if outcome == "collateral" { "collateral" } else { "vetoed" });
             for c in &g.changes {
-                self.hist.insert(c.sha.clone(), Hist { status: status.into(), readmitted: c.readmit });
+                mark(&mut self.hist, &c.sha, status, c.readmit);
             }
             if attribution == Some("direct") {
                 let caps = g.caps();
@@ -1118,7 +1150,10 @@ impl Engine {
             }
         }
         self.settle_pending();
-        self.lkg_cand.retain(|(s, _, _)| !gone.iter().any(|g| g.seq == *s));
+        // v0.6.0 (lane E2, kernel-carry): a group newer than the first one rolled back was opened on it, so a closed one's
+        // `lkg` candidate goes too (else the next close moves `lkg` onto a tuple that carries the rolled-back change)
+        let first = gone[0].seq;
+        self.lkg_cand.retain(|(s, _, _)| *s < first);
         if signal == "H1" || kernel {
             self.watch = snapshot.clone().map(|s| Watch { snapshot: s, to: to.clone(), until: cx.now + CRASH_WIN_MS, crashes: Vec::new() });
         }
@@ -1206,7 +1241,7 @@ impl Engine {
         let join = self.groups.last().filter(|g| !kernel && !readmit && !g.kernel && turn.is_some() && g.turn == turn)
             .filter(|g| g.changes.len() < group_max || g.changes.iter().any(|c| c.caps.iter().any(|x| o.caps.contains(x))));
         if let Some(g) = join {
-            return Ok(Plan { group: g.seq, first: false, parent: g.parent.clone(), readmit });
+            return Ok(Plan { group: g.seq, first: false, parent: g.parent.clone(), readmit, era: self.era });
         }
         if self.freeze_until.is_some_and(|t| cx.now < t) {
             return Err(("extend.budget", "new change groups are frozen for 1 h after a spend burst (H5a)".into()));
@@ -1214,17 +1249,37 @@ impl Engine {
         if self.groups.len() >= open_max {
             return Err(("extend.budget", format!("{open_max} change groups are open (L{} budget)", cx.level)));
         }
-        Ok(Plan { group: self.next_group, first: true, parent: cx.current.clone().unwrap_or_default(), readmit })
+        Ok(Plan { group: self.next_group, first: true, parent: cx.current.clone().unwrap_or_default(), readmit, era: self.era })
     }
 
     /// After the hooks: the change joins or opens its group; the window (re)starts at this join.
     /// X8: the kernel group's swap passed probation (`kernel_upgrade{stage:"probation_pass", group}`).
-    pub fn ksettle(&mut self, group: u64) -> Vec<Act> {
-        self.groups.iter_mut().filter(|g| g.seq == group && g.kernel).for_each(|g| g.ksettled = true);
+    /// v0.6.0 (lane E2): the window starts here (kupgrade.rs: after probation the window belongs to the sentinel), so the
+    /// turns the old kernel served before the swap never count for the kernel change.
+    pub fn ksettle(&mut self, cx: &Ctx, group: u64) -> Vec<Act> {
+        for g in self.groups.iter_mut().filter(|g| g.seq == group && g.kernel && !g.ksettled) {
+            (g.ksettled, g.last_join, g.win, g.reqs, g.looks) = (true, cx.now, Vec::new(), (0, 0), 0);
+        }
         vec![Act::Save]
     }
 
     pub fn commit(&mut self, cx: &Ctx, o: &Open, p: &Plan, snapshot: Option<String>) -> Vec<Act> {
+        if p.era != self.era {
+            // v0.6.0 (lane E2, open-race): a rollback or a collateral close ran between this change's plan and its commit
+            // (X4's hooks run without the engine lock), so the group it joins closed, or its parent was left. The change is
+            // void: its group closes rolled back (unattributed, re-admissible once), and the zone returns to that
+            // rollback's target. Its records are in the lineage already, so the close is too (a re-fold keeps it closed).
+            mark(&mut self.hist, &o.sha, "vetoed", p.readmit);
+            self.outcomes.insert(p.group, "rolled_back".into());
+            self.next_group = self.next_group.max(p.group + 1);
+            let mut out = vec![Act::Append("change_close", json!({"attribution": null, "group": p.group, "live": null, "outcome": "rolled_back",
+                "trigger": "stale", "turns": 0})), Act::Event("extend.window", json!({"group": p.group, "outcome": "rolled_back", "state": "closed"}))];
+            if let Some(to) = self.rolled_to.clone().filter(|t| cx.current.as_deref() != Some(t.as_str())) {
+                out.push(Act::Restart { to: Some(to.clone()), reason: "rollback_system", cause: json!({"to": to, "trigger": "stale"}), restore: None });
+            }
+            out.push(Act::Save);
+            return out;
+        }
         let change = Change { sha: o.sha.clone(), scope: o.scope.clone(), caps: o.caps.clone(), readmit: p.readmit };
         if !p.readmit {
             self.day = (cx.day, if self.day.0 == cx.day { self.day.1 + 1 } else { 1 });
@@ -1283,7 +1338,9 @@ impl Engine {
         while i < self.groups.len() {
             let g = &self.groups[i];
             let (w, age) = (g.w(&self.lim), cx.now - g.last_join);
-            if age < w.min_ms || (g.win.len() < w.turns && age < w.max_ms) {
+            // v0.6.0 (lane E2, kernel-window): a kernel change's window runs from its probation's pass (`ksettle`); before
+            // it the change has not run, so its group never closes clean and never makes its tuple LKG (INV-3, INV-12)
+            if (g.kernel && !g.ksettled) || age < w.min_ms || (g.win.len() < w.turns && age < w.max_ms) {
                 i += 1;
                 continue;
             }

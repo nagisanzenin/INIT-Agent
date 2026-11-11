@@ -13,7 +13,7 @@ Let me look at the worktree first.                                              
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 min · turn in 978k out 4.9k · cache 99.4% · $0.000 · $1.23/$5.00 today         L0 · root ok |...........mmmmmmmm................mmmmmmmmm.....mmm......mmm............................mmmaaaaaaa 
+ busy 1 min 4 s · turn in 978k out 4.9k · cache 99.4% · $0.000 · $1.23/$5.00 today     L0 · root ok |...............mmmmmmmm................mmmmmmmmm.....mmm......mmm........................mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys                      |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                      
 cursor 4,11
 -- running, output 1 s ago
@@ -31,7 +31,7 @@ Let me look at the worktree first.                                              
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 min · turn in 978k out 4.9k · cache 99.4% · $0.000 · $1.23/$5.00 today         L0 · root ok |...........mmmmmmmm................mmmmmmmmm.....mmm......mmm............................mmmaaaaaaa 
+ busy 1 min 4 s · turn in 978k out 4.9k · cache 99.4% · $0.000 · $1.23/$5.00 today     L0 · root ok |...............mmmmmmmm................mmmmmmmmm.....mmm......mmm........................mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys                      |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                      
 cursor 4,11
 -- running, output 15 s ago
@@ -45,11 +45,11 @@ Let me look at the worktree first.                                              
   ◇ read   read src/delegate.rs                                                   ✓ 96 lines · 0.4 s|..mm..............................................................................dddddddddddddddddd
   ◇ edit   src/delegate.rs (1 edit)                                                     ✓ ok · 0.4 s|..mm....................................................................................dddddddddddd
   ◇ bash   rg -n 'fn spawn' src                                            ✓ exit 0, 4 lines · 0.4 s|..mm.......................................................................ddddddddddddddddddddddddd
-⠸ running bash · 1 min                                                                run 1 min 18 s|..............dddddddd................................................................mmmmmmmmmmmmmm
+⠸ running bash · 1 min 6 s                                                            run 1 min 18 s|..............dddddddddddd............................................................mmmmmmmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 min · turn in 978k out 4.9k · cache 99.4% · $0.000 · $1.23/$5.00 today         L0 · root ok |...........mmmmmmmm................mmmmmmmmm.....mmm......mmm............................mmmaaaaaaa 
+ busy 1 min 18 s · turn in 978k out 4.9k · cache 99.4% · $0.000 · $1.23/$5.00 today    L0 · root ok |................mmmmmmmm................mmmmmmmmm.....mmm......mmm.......................mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys                      |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                      
 cursor 4,11
 -- running, narrow
@@ -62,7 +62,7 @@ Let me look at the worktree first.      |..................................
   ◇ read   read src…  ✓ 96 lines · 0.4 s|..mm...............d..dddddddddddddddddd
   ◇ edit   src/delegate.r…  ✓ ok · 0.4 s|..mm.....................d..dddddddddddd
   ◇ bash   rg -n '…  ✓ exit 0, 4 lines …|..mm..............d..ddddddddddddddddddd
-⠸ running bash · 1 min    run 1 min 18 s|..............dddddddd....mmmmmmmmmmmmmm
+⠸ running bash · 1 min …  run 1 min 18 s|..............dddddddddd..mmmmmmmmmmmmmm
 ┌──────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the nex… │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmdll
 └──────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllll
@@ -140,11 +140,11 @@ Built.                                                                          
       time: started 21:04:05Z · 0.4 s                                                               |..dddddddddd.........................                                                               
       output: none sent (this agent's version sends output only for a failure)                      |..dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd                      
   · tokens: in 126120 (cached 125460), out 261                                                      |dddddddddddddddddddddddddddddddddddddddddddddd                                                      
-  ◇ bash   cd wt-delegate && cargo build --offline 2>&1 | tail -40        ✓ exit 0, 40 lines · 1 min|..mm......................................................................dddddddddddddddddddddddddd
+  ◇ bash   cd wt-delegate && cargo build --offline 2>&1 | tail -40    ✓ exit 0, 40 lines · 1 min 8 s|..mm..................................................................dddddddddddddddddddddddddddddd
       call_id: c9                                                                                   |..ddddddddddddd..                                                                                   
       call: cd wt-delegate && cargo build --offline 2>&1 | tail -40                                 |..dddddddddd.......................................................                                 
       result: ok · exit 0, 40 lines                                                                 |..dddddddddddd.....................                                                                 
-      time: started 21:04:05Z · 1 min                                                               |..dddddddddd.........................                                                               
+      time: started 21:04:05Z · 1 min 8 s                                                           |..dddddddddd.............................                                                           
       output (last 2 lines):                                                                        |..ddddddddddddddddddddddddddd                                                                       
         │ warning: unused import `Read`                                                             |..llllllll.............................                                                             
         │  --> src/delegate.rs:3:5                                                                  |..llllllll........................                                                                  
@@ -154,6 +154,6 @@ Built.                                                                          
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 min · turn in 978k out 4.9k · cache 99.4% · $0.000 · $1.23/$5.00 today         L0 · root ok |...........mmmmmmmm................mmmmmmmmm.....mmm......mmm............................mmmaaaaaaa 
+ busy 1 min 26 s · turn in 978k out 4.9k · cache 99.4% · $0.000 · $1.23/$5.00 today    L0 · root ok |................mmmmmmmm................mmmmmmmmm.....mmm......mmm.......................mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys                      |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                      
 cursor 4,26

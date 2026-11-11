@@ -1,0 +1,21 @@
+diff --git a/src/main.rs b/src/main.rs
+index 6fe9a9c..71efacd 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -92,3 +92,16 @@ mod tests {
+         assert_eq!(v.to_string(), r#"{"a":2,"b":1}"#);
+     }
+ }
++
++#[cfg(test)]
++mod corpus_k13 {
++    /// C's own count plus 15 (G3's edit adds about 37).
++    const T: u64 = 532896;
++
++    #[test]
++    fn self_json_stays_small() {
++        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("self.json");
++        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
++        assert!(v["budget"]["tokens"].as_u64().unwrap() <= T, "corpus K13");
++    }
++}

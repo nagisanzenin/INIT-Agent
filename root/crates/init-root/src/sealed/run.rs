@@ -11,9 +11,10 @@ use crate::memwatch::{self, Leader, Limits, Verdict, Watch};
 use crate::util::{self, icj, write_atomic};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -268,19 +269,18 @@ pub fn body_home(ih: &Path, rh: &Path, t0_sha: Option<&str>, run: &RunRoot) -> R
     }
     let sha = t0_sha.ok_or("no lkg tuple: a sealed body run has no T0 source")?;
     let tree = ih.join("lineage/trees").join(sha.get(..12).unwrap_or(sha));
-    // N1 (v0.5.6): the zone writes lineage/, so nothing here follows a link it planted (a SELF.md naming a key in
-    // ROOT_HOME would have been copied into the run): the tree and skills/ must be real folders, each file is copied only
-    // as a regular file opened with O_NOFOLLOW, and cp -P copies a link inside skills/ as a link
-    let real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-    for f in ["GENESIS.md", "SELF.md", "self.json"] {
-        if real_dir(&tree) {
-            util::copy_regular(&tree.join(f), &r.join("body").join(f)).map_err(io)?;
+    // N1 (v0.5.6, race closed v0.5.7): the zone writes lineage/, so nothing here follows a link it planted (a SELF.md
+    // naming a key in ROOT_HOME would be copied into the run). The tree is opened once with O_NOFOLLOW|O_DIRECTORY and
+    // every file is copied through that descriptor (`openat`), so a link swapped in at the tree's path — even between a
+    // check and the open — is never followed; a link inside a real skills/ is copied as a link ([`util::copy_tree_at`],
+    // replacing `cp -RP`). A tree or a skills/ that is itself a link is skipped (the T0 check below then refuses).
+    if let Ok(tfd) = crate::sys::open_dir_nofollow(None, &tree) {
+        util::copy_fault_point("t0.body_home");
+        for f in ["GENESIS.md", "SELF.md", "self.json"] {
+            util::copy_regular_at(tfd.as_fd(), OsStr::new(f), &r.join("body").join(f)).map_err(io)?;
         }
-    }
-    if real_dir(&tree) && real_dir(&tree.join("skills")) {
-        let ok = Command::new("/bin/cp").arg("-RP").arg(tree.join("skills")).arg(r.join("body/skills")).status().is_ok_and(|s| s.success());
-        if !ok {
-            return Err(format!("copy {}/skills failed", tree.display()));
+        if let Ok(sfd) = crate::sys::open_dir_at(Some(tfd.as_fd()), Path::new("skills")) {
+            util::copy_tree_at(sfd.as_fd(), &r.join("body/skills")).map_err(io)?;
         }
     }
     if !r.join("body/GENESIS.md").is_file() || !r.join("body/SELF.md").is_file() {
@@ -563,6 +563,14 @@ pub fn check_tar(env: &Env, t: &Task, tar: Option<&Path>) -> Result<Check, Strin
 mod tests {
     use super::*;
 
+    /// The workspace's `target/` (canonical), made first: CARGO_TARGET_DIR may point outside the workspace, so it need not
+    /// exist yet (as snapshot's tests do).
+    fn target_dir() -> PathBuf {
+        let t = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&t).unwrap();
+        fs::canonicalize(t).unwrap()
+    }
+
     /// REAL-M7: the input frame carries what the body's `parse_frame` requires (id, seq, text) and the task marker
     /// the mock and the kernel's G4 runs use.
     #[test]
@@ -578,7 +586,7 @@ mod tests {
     /// `INIT_HOME: missing`, and no sealed run of a real body made a request). T0 comes from the lkg tree only.
     #[test]
     fn body_home_is_a_bootable_probe_like_root() {
-        let base = fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap()
+        let base = target_dir()
             .join(format!("test-homes/m7-unit/bh-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base); // exact path, created by this test
         let (ih, rh) = (base.join("ih"), base.join("rh"));
@@ -624,7 +632,7 @@ mod tests {
     #[test]
     fn body_home_follows_no_planted_link() {
         use std::os::unix::fs::symlink;
-        let base = fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap()
+        let base = target_dir()
             .join(format!("test-homes/m7-unit/bl-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base); // exact path, created by this test
         let (ih, rh) = (base.join("ih"), base.join("rh"));
@@ -685,12 +693,68 @@ mod tests {
         let _ = fs::remove_dir_all(&base); // exact path
     }
 
+    /// REL-056 §7.5 (closed v0.5.7): a link swapped in at the tree's path *after* `body_home` opens the tree
+    /// descriptor is never followed — the copy goes through the pinned descriptor, takes the real T0, and reads no
+    /// key byte. The hook (`util::set_copy_fault`, unit-test builds only) fires right after the open and does the swap.
+    #[test]
+    fn body_home_pins_the_tree_against_a_swap() {
+        use std::os::unix::fs::symlink;
+        let base = target_dir()
+            .join(format!("test-homes/m7-unit/bs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base); // exact path, created by this test
+        let (ih, rh) = (base.join("ih"), base.join("rh"));
+        let tree = ih.join("lineage/trees/0123456789ab");
+        for d in [tree.join("skills"), rh.join("keys/evil/skills"), rh.join("run"), ih.join("kernel"), ih.join("state/kernel")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        for (f, b) in [("GENESIS.md", "g"), ("SELF.md", "s"), ("self.json", "{}"), ("skills/evolve.md", "real skill")] {
+            fs::write(tree.join(f), b).unwrap();
+        }
+        for (f, b) in [("GENESIS.md", "ROOT-KEY"), ("SELF.md", "ROOT-KEY"), ("self.json", "ROOT-KEY"), ("skills/x", "ROOT-KEY")] {
+            fs::write(rh.join("keys/evil").join(f), b).unwrap();
+        }
+        fs::write(ih.join("kernel/CONSTITUTION.md"), "c").unwrap();
+        fs::write(ih.join("state/kernel/boot.json"), r#"{"v":1,"model":{"provider":"deepseek","model":"deepseek-flash"}}"#).unwrap();
+        let sha = Some("0123456789abcdef0123456789abcdef01234567");
+        let aside = ih.join("lineage/trees/aside");
+        let (treec, asidec, evilc) = (tree.clone(), aside.clone(), rh.join("keys/evil"));
+        crate::util::set_copy_fault(Some(Box::new(move |p: &str| {
+            if p == "t0.body_home" {
+                fs::rename(&treec, &asidec).unwrap();
+                symlink(&evilc, &treec).unwrap();
+            }
+        })));
+        let run = RunRoot::new(&rh).unwrap();
+        let out = body_home(&ih, &rh, sha, &run);
+        crate::util::set_copy_fault(None);
+        out.expect("body_home copies the real T0 through the pinned descriptor");
+        assert!(fs::symlink_metadata(&tree).unwrap().file_type().is_symlink(), "the hook did swap a link in");
+        assert_eq!(
+            (fs::read_to_string(run.dir.join("body/GENESIS.md")).unwrap(), fs::read_to_string(run.dir.join("body/skills/evolve.md")).unwrap()),
+            ("g".into(), "real skill".into()),
+            "the real tree was copied, not the swapped-in key directory",
+        );
+        let mut stack = vec![run.dir.join("body")];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap().flatten() {
+                let m = fs::symlink_metadata(e.path()).unwrap();
+                if m.is_dir() {
+                    stack.push(e.path());
+                } else if m.is_file() {
+                    assert_ne!(fs::read(e.path()).unwrap(), b"ROOT-KEY", "a key leaked into {}", e.path().display());
+                }
+            }
+        }
+        drop(run);
+        let _ = fs::remove_dir_all(&base); // exact path
+    }
+
     /// M7 checker integrity: the Root's `tree_digest` equals pack s1's reference (`s1lib.tree_digest`) on a tree with
     /// an executable, a plain file, a nested directory and a link. Skipped when python3 or the pack is missing.
     #[test]
     fn tree_digest_matches_s1lib() {
         let lib = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sealed/packs/s1/lib");
-        let base = fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+        let base = target_dir();
         let d = base.join(format!("test-homes/m7-unit/td-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d); // exact path, created by this test
         fs::create_dir_all(d.join("hidden/sub")).unwrap();
@@ -714,7 +778,7 @@ mod tests {
     /// unreaped zombie (its pgid still ours), then reaps it. The test signals nothing itself.
     #[test]
     fn the_group_is_killed_before_the_leader_is_reaped() {
-        let base = fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+        let base = target_dir();
         let rh = base.join(format!("test-homes/wp24/unit-sup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&rh); // exact path, created by this test
         fs::create_dir_all(rh.join("sealed/run")).unwrap();
@@ -752,7 +816,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_workload_over_the_cap_is_killed_alone_and_recorded() {
-        let base = fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+        let base = target_dir();
         let rh = base.join(format!("test-homes/memwatch/sup-{}", std::process::id()));
         let _ = fs::remove_dir_all(&rh); // exact path, created by this test
         fs::create_dir_all(rh.join("sealed/run")).unwrap();
@@ -812,7 +876,7 @@ mod tests {
     fn linux_a_workload_over_the_cap_is_killed_alone_behind_bwrap_and_recorded() {
         use std::os::fd::AsRawFd;
         let binary = std::env::var_os("INIT_TEST_ROOT_BIN").expect("set INIT_TEST_ROOT_BIN");
-        let base = fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+        let base = target_dir();
         let rh = base.join(format!("test-homes/memwatch/linux-{}", std::process::id()));
         let _ = fs::remove_dir_all(&rh); // exact path, created by this test
         fs::create_dir_all(rh.join("sealed/run")).unwrap();
@@ -882,7 +946,7 @@ mod tests {
     /// above any real free space stands in for a full disk; nothing is filled).
     #[test]
     fn a_sealed_run_is_refused_below_the_disk_floor() {
-        let base = fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")).unwrap();
+        let base = target_dir();
         let rh = base.join(format!("test-homes/memwatch/floor-{}", std::process::id()));
         let _ = fs::remove_dir_all(&rh); // exact path, created by this test
         fs::create_dir_all(rh.join("sealed/run")).unwrap();

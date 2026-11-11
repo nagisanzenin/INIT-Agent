@@ -13,6 +13,7 @@
 use super::admit::{self, ExtendLink};
 use super::g4run::{self, ArmSpec, ProbeRuns};
 use super::record::Record;
+use super::wait;
 use super::stages::{self, job_cache, Built, G1Out, StageFail};
 use super::{Env, Job};
 use crate::probe::Candidate;
@@ -178,86 +179,271 @@ struct Gated {
     g1: G1Out,
 }
 
+/// What G0's early hook started (v0.6.0 L5-4): G1's result on the early copies, and the G2 and G3
+/// agent-phase threads.
+struct Early<'s> {
+    built: Built,
+    g1: Result<G1Out, StageFail>,
+    g1_ms: u64,
+    g2: Option<std::thread::ScopedJoinHandle<'s, (kernel_gate::g2::G2Outcome, u64)>>,
+    g3: Option<std::thread::ScopedJoinHandle<'s, (Result<stages::G3Agent, StageFail>, Instant)>>,
+}
+
+impl Early<'_> {
+    /// Wait for both threads and drop their results (an earlier stage failed: theirs are never reported).
+    fn discard(self) {
+        if let Some(h) = self.g2 {
+            let _ = h.join();
+        }
+        if let Some(h) = self.g3 {
+            let _ = h.join();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn g0_to_g3(env: &Env, job: &dyn Job, rec: &mut Record, sha: &str, running: &str, v: &kernel_gate::evo::Validated, with_g2: bool, with_g3: bool) -> Result<Gated, StageFail> {
     let jid = job.id();
-    let _slot = env.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let kind = rec.v["gate_kind"].as_str().unwrap_or("promote").to_string();
+    let me = wait::Use::Gate { kind: kind.clone(), sha: sha.to_string() };
+    let owner = kind == "promote";
+    // REV-I I-N7: this machine's gate history, read once here, before any of this candidate's code runs, for the
+    // estimates sent while it runs
+    let hist = if owner { super::estimate::history(env) } else { Vec::new() };
+    // REV-I I-N5: a holder drops its name just before it unlocks; a waiter that finds no name tries once more
+    let first_try = wait::try_take(env, me.clone()).or_else(|| wait::holder(env).is_none().then(|| wait::try_take(env, me.clone())).flatten());
+    let _slot = match first_try {
+        Some(g) => g,
+        None => {
+            // GATEWAIT (user session v0.6.0-new: 31 min before G0 with nothing on screen saying why): the owner's panel
+            // is told what held the slot when this gate began to wait and since when, then, once the slot is this
+            // gate's, how long it waited and a new estimate of the rest. The job's progress says it too.
+            let held = wait::holder(env);
+            let waited = Instant::now();
+            // REV-I I2-N1: a candidate whose own key is already cached needs no build after the wait: neither "same" nor not
+            let same_key = match held.as_ref().map(|h| &h.what) {
+                Some(wait::Use::Prewarm { key, .. }) => {
+                    let cache = crate::build::DepsCache::new(&env.home);
+                    super::estimate::same_key(super::estimate::candidate_key(env, sha).as_deref(), key, |k| cache.lookup(k).is_some())
+                }
+                _ => None,
+            };
+            let msg = match held.as_ref().map(|h| &h.what) {
+                // L5-3: the background dependency build holds the slot.
+                Some(wait::Use::Prewarm { .. }) => "deps+G0: waiting for its turn to build (INIT's background dependency build was running when it began to wait)",
+                _ => "deps+G0: waiting for its turn to build (another check was running when it began to wait)",
+            };
+            job.progress(JobState::Gating, Some(Stage::Build), 2, msg);
+            if owner {
+                env.sup.owner_event("gate_wait", wait::waiting_event(env, &jid, sha, held.as_ref(), same_key));
+            }
+            let g = wait::take(env, me);
+            let ms = waited.elapsed().as_millis() as u64;
+            let cause = held.as_ref().map(|h| h.what.wire()["for"].clone()).unwrap_or_else(|| json!("slot"));
+            rec.v["wait_ms"] = json!(ms);
+            rec.v["wait_for"] = cause.clone();
+            if owner {
+                let mut planned = vec!["G0", "G1"];
+                planned.extend(with_g2.then_some("G2"));
+                planned.extend(with_g3.then_some("G3"));
+                let e = super::estimate::estimate_at(env, sha, &planned, None, &hist);
+                env.sup.owner_event("gate_wait", json!({"gate_id": jid, "sha": sha, "state": "done", "for": cause, "waited_ms": ms, "estimate": e}));
+            }
+            g
+        }
+    };
     let t = Instant::now();
+    // GATEWAIT: a passed stage's owner notice says what is left of this gate (from now; its wait not counted)
+    let passed = |rec: &Record, stage: &str| {
+        let more = if owner {
+            let left = super::estimate::left_now(&rec.v["stages"]["G0"], with_g3, stage, t.elapsed().as_secs(), &hist);
+            json!({"eta_left_s": left.map(|(a, b)| json!({"p50": a, "p90": b})), "load1_x100": crate::sys::load1().map(|l| (l * 100.0).round() as u64),
+                   "cpus": crate::sys::cpus()})
+        } else {
+            Value::Null
+        };
+        rec.notice_more(env, stage, Some(true), None, None, more);
+    };
     job.progress(JobState::Gating, Some(Stage::Build), 5, "deps+G0: exporting the candidate");
     // ADR-011 A1: on the free path clippy and the body's tests are advisory (A3 may veto later).
     // v0.5.4 (lane K): the job's progress follows the build's steps (the dependencies, the body, G0's tests).
     let step = |stage: Stage, pct: u8, msg: &str| job.progress(JobState::Gating, Some(stage), pct, msg);
-    let built = stages::build_and_g0_steps(env, &jid, sha, running, &job_cache(env, &jid), env.free_link().is_some(), &step);
-    let built = match built {
-        Ok(b) => b,
-        Err(f) => {
-            rec.stage("G0", f.record.clone());
-            job.stage_done(stage_result(f.stage.clone(), false, t.elapsed().as_millis() as u64, Some(&f.code)));
-            return Err(f);
-        }
-    };
-    rec.stage("G0", built.record.clone());
-    rec.notice(env, "G0", Some(true), None, None);
-    job.stage_done(stage_result(Stage::G0, true, t.elapsed().as_millis() as u64, None));
-    job.progress(JobState::Gating, Some(Stage::G1), 40, "self-map");
-    let t = Instant::now();
     let src = crate::build::BuildSlot::new(&env.home).src();
-    let g1 = match stages::g1(env, &jid, &src, &built, v, running) {
-        Ok(g) => g,
-        Err(mut f) => {
-            f.record = json!({"pass": false, "reason": f.reason()});
-            rec.stage("G1", f.record.clone());
-            job.stage_done(stage_result(Stage::G1, false, t.elapsed().as_millis() as u64, Some(&f.code)));
-            return Err(f);
-        }
-    };
-    rec.stage("G1", g1.record.clone());
-    rec.notice(env, "G1", Some(true), None, None);
-    job.stage_done(stage_result(Stage::G1, true, t.elapsed().as_millis() as u64, None));
-    if with_g2 {
-        job.progress(JobState::Gating, Some(Stage::G2), 45, "boot probes");
-        let t = Instant::now();
-        let cand = Candidate { sha: sha.into(), binary: built.binary.clone(), ext_set_dir: None };
-        let parent = Candidate { sha: running.into(), binary: env.home.join("bin/init-body"), ext_set_dir: None };
-        let o = stages::g2(env, &jid, &jid, &cand, &parent, &g1, v.trailers.prefix_change);
-        let mut r = o.record.clone();
-        r["wall_ms"] = json!(t.elapsed().as_millis() as u64);
-        rec.stage("G2", r.clone());
-        if !o.pass {
-            let code = o.code().unwrap_or("gate.g2.probe_exit").to_string();
-            rec.stage("G2", {
-                let mut r = r;
-                r["reason"] = json!(code.rsplit('.').next());
-                r
-            });
-            job.stage_done(stage_result(Stage::G2, false, t.elapsed().as_millis() as u64, Some(&code)));
-            let mut f = StageFail::new(Stage::G2, code, o.detail());
-            f.record = rec.v["stages"]["G2"].clone();
-            return Err(f);
-        }
-        rec.notice(env, "G2", Some(true), None, None);
-        job.stage_done(stage_result(Stage::G2, true, t.elapsed().as_millis() as u64, None));
-    }
-    if with_g3 {
-        job.progress(JobState::Gating, Some(Stage::G3), 60, "scripted self-edit");
-        let t = Instant::now();
-        let cand = Candidate { sha: sha.into(), binary: built.binary.clone(), ext_set_dir: None };
-        match stages::g3(env, &jid, &cand, &built, v.trailers.prefix_change) {
-            Ok(o) => {
-                rec.stage("G3", o.record);
-                let _ = env.git().run(&["update-ref", "-d", &format!("refs/init/g3/{jid}")], None, std::time::Duration::from_secs(30));
-                rec.notice(env, "G3", Some(true), None, None);
-                job.stage_done(stage_result(Stage::G3, true, t.elapsed().as_millis() as u64, None));
+    // v0.6.0 (L5-4): with `gate.overlap`, G1 runs on the early copies just before G0's tests, and G2 and G3's
+    // agent phase run beside the tests. Results are reported below in stage order: a stage's result counts
+    // only when every earlier stage passed, and an earlier failure stops the later ones, so the verdict and
+    // its code are the sequential pipeline's. `stop` ends G3's agent phase (G0 failed); `spec_stop` ends the
+    // speculative inner gate (G2 or the agent phase failed).
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let spec_stop = std::sync::atomic::AtomicBool::new(false);
+    let overlap = env.gate.overlap && (with_g2 || with_g3);
+    std::thread::scope(|sc| -> Result<Gated, StageFail> {
+        let early: std::sync::Mutex<Option<Early<'_>>> = std::sync::Mutex::new(None);
+        let (stop, spec_stop, early_ref, src_ref) = (&stop, &spec_stop, &early, &src);
+        let jid2 = jid.clone();
+        let ready = move |b: &Built| {
+            let t1 = Instant::now();
+            let g1 = stages::g1(env, &jid2, src_ref, b, v, running);
+            let g1_ms = t1.elapsed().as_millis() as u64;
+            let (mut g2h, mut g3h) = (None, None);
+            if let Ok(g1o) = &g1 {
+                if with_g2 {
+                    let (g1o, jid, cand) = (g1o.clone(), jid2.clone(), Candidate { sha: sha.into(), binary: b.binary.clone(), ext_set_dir: None });
+                    g2h = Some(sc.spawn(move || {
+                        let t = Instant::now();
+                        let parent = Candidate { sha: running.into(), binary: env.home.join("bin/init-body"), ext_set_dir: None };
+                        let o = stages::g2(env, &jid, &jid, &cand, &parent, &g1o, v.trailers.prefix_change);
+                        if !o.pass {
+                            spec_stop.store(true, Ordering::SeqCst);
+                        }
+                        (o, t.elapsed().as_millis() as u64)
+                    }));
+                }
+                if with_g3 {
+                    let (jid, cand) = (jid2.clone(), Candidate { sha: sha.into(), binary: b.binary.clone(), ext_set_dir: None });
+                    g3h = Some(sc.spawn(move || {
+                        let t = Instant::now();
+                        let a = stages::g3_agent(env, &jid, &cand, stop);
+                        if a.is_err() {
+                            spec_stop.store(true, Ordering::SeqCst);
+                        }
+                        (a, t)
+                    }));
+                }
             }
+            *early_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(Early { built: b.clone(), g1, g1_ms, g2: g2h, g3: g3h });
+        };
+        let hook: Option<&(dyn Fn(&Built) + Sync)> = if overlap { Some(&ready) } else { None };
+        let built = stages::build_and_g0_steps(env, &jid, sha, running, &job_cache(env, &jid), env.free_link().is_some(), &step, stop, hook);
+        let mut e = early.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut built = match built {
+            Ok(b) => b,
             Err(f) => {
-                rec.stage("G3", f.record.clone());
-                let _ = env.git().run(&["update-ref", "-d", &format!("refs/init/g3/{jid}")], None, std::time::Duration::from_secs(30));
-                job.stage_done(stage_result(Stage::G3, false, t.elapsed().as_millis() as u64, Some(&f.code)));
+                stop.store(true, Ordering::SeqCst);
+                spec_stop.store(true, Ordering::SeqCst);
+                if let Some(e) = e.take() {
+                    e.discard();
+                }
+                rec.stage("G0", f.record.clone());
+                job.stage_done(stage_result(f.stage.clone(), false, t.elapsed().as_millis() as u64, Some(&f.code)));
                 return Err(f);
             }
+        };
+        if built.record["early_stale"] == json!(true) {
+            // The tests rebuilt an artifact G1–G3 already started on: drop those runs and use fresh copies.
+            stop.store(true, Ordering::SeqCst);
+            spec_stop.store(true, Ordering::SeqCst);
+            if let Some(e) = e.take() {
+                e.discard();
+            }
+            let slot = crate::build::BuildSlot::configured(&env.home, &env.cfg.supervise);
+            let record = std::mem::take(&mut built.record);
+            built = stages::copy_artifacts(&slot, &job_cache(env, &jid)).map_err(|err| StageFail::new(Stage::G0, "gate.build.failed", format!("copy init-body: {err}")))?;
+            built.record = record;
+            stop.store(false, Ordering::SeqCst);
+            spec_stop.store(false, Ordering::SeqCst);
         }
-    }
-    Ok(Gated { built, g1 })
+        rec.stage("G0", built.record.clone());
+        passed(rec, "G0");
+        job.stage_done(stage_result(Stage::G0, true, t.elapsed().as_millis() as u64, None));
+        job.progress(JobState::Gating, Some(Stage::G1), 40, "self-map");
+        let (g1, g1_ms) = match e.as_mut() {
+            Some(e) => (std::mem::replace(&mut e.g1, Err(StageFail::new(Stage::G1, "gate.g1.selfmap_error", "taken"))), e.g1_ms),
+            None => {
+                let t = Instant::now();
+                (stages::g1(env, &jid, &src, &built, v, running), t.elapsed().as_millis() as u64)
+            }
+        };
+        let g1 = match g1 {
+            Ok(g) => g,
+            Err(mut f) => {
+                if let Some(e) = e.take() {
+                    e.discard();
+                }
+                f.record = json!({"pass": false, "reason": f.reason()});
+                rec.stage("G1", f.record.clone());
+                job.stage_done(stage_result(Stage::G1, false, g1_ms, Some(&f.code)));
+                return Err(f);
+            }
+        };
+        rec.stage("G1", g1.record.clone());
+        passed(rec, "G1");
+        job.stage_done(stage_result(Stage::G1, true, g1_ms, None));
+        let early_built = e.as_ref().map(|e| e.built.clone());
+        let (g2h, g3h) = match e {
+            Some(e) => (e.g2, e.g3),
+            None => (None, None),
+        };
+        // The slot is free now: the speculative inner gate runs while G2 and the agent phase finish.
+        let cand = Candidate { sha: sha.into(), binary: built.binary.clone(), ext_set_dir: None };
+        let spec = if with_g3 && g3h.is_some() && !spec_stop.load(Ordering::SeqCst) {
+            job.progress(JobState::Gating, Some(Stage::G3), 50, "G3's inner gate, ahead of the agent");
+            stages::g3_speculate(env, &jid, &cand, early_built.as_ref().unwrap_or(&built), spec_stop)
+        } else {
+            None
+        };
+        if with_g2 {
+            job.progress(JobState::Gating, Some(Stage::G2), 45, "boot probes");
+            let (o, ms) = match g2h {
+                Some(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                None => {
+                    let t = Instant::now();
+                    let parent = Candidate { sha: running.into(), binary: env.home.join("bin/init-body"), ext_set_dir: None };
+                    (stages::g2(env, &jid, &jid, &cand, &parent, &g1, v.trailers.prefix_change), t.elapsed().as_millis() as u64)
+                }
+            };
+            let mut r = o.record.clone();
+            r["wall_ms"] = json!(ms);
+            rec.stage("G2", r.clone());
+            if !o.pass {
+                stop.store(true, Ordering::SeqCst);
+                if let Some(h) = g3h {
+                    let _ = h.join();
+                }
+                let code = o.code().unwrap_or("gate.g2.probe_exit").to_string();
+                rec.stage("G2", {
+                    let mut r = r;
+                    r["reason"] = json!(code.rsplit('.').next());
+                    r
+                });
+                job.stage_done(stage_result(Stage::G2, false, ms, Some(&code)));
+                let _ = env.git().run(&["update-ref", "-d", &format!("refs/init/g3/{jid}")], None, std::time::Duration::from_secs(30));
+                let _ = env.git().run(&["update-ref", "-d", &format!("refs/init/g3spec/{jid}")], None, std::time::Duration::from_secs(30));
+                let mut f = StageFail::new(Stage::G2, code, o.detail());
+                f.record = rec.v["stages"]["G2"].clone();
+                return Err(f);
+            }
+            passed(rec, "G2");
+            job.stage_done(stage_result(Stage::G2, true, ms, None));
+        }
+        if with_g3 {
+            job.progress(JobState::Gating, Some(Stage::G3), 60, "scripted self-edit");
+            let (agent, t) = match g3h {
+                Some(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                None => {
+                    let t = Instant::now();
+                    (stages::g3_agent(env, &jid, &cand, stop), t)
+                }
+            };
+            let cand_built = early_built.as_ref().unwrap_or(&built);
+            let res = agent.and_then(|a| stages::g3_inner(env, &jid, &cand, cand_built, v.trailers.prefix_change, a, spec, stop));
+            let _ = env.git().run(&["update-ref", "-d", &format!("refs/init/g3/{jid}")], None, std::time::Duration::from_secs(30));
+            let _ = env.git().run(&["update-ref", "-d", &format!("refs/init/g3spec/{jid}")], None, std::time::Duration::from_secs(30));
+            match res {
+                Ok(o) => {
+                    rec.stage("G3", o.record);
+                    passed(rec, "G3");
+                    job.stage_done(stage_result(Stage::G3, true, t.elapsed().as_millis() as u64, None));
+                }
+                Err(f) => {
+                    rec.stage("G3", f.record.clone());
+                    job.stage_done(stage_result(Stage::G3, false, t.elapsed().as_millis() as u64, Some(&f.code)));
+                    return Err(f);
+                }
+            }
+        }
+        Ok(Gated { built, g1 })
+    })
 }
 
 /// Record a failed stage: verdict, report, lineage, note, notice, terminal failure.
@@ -280,7 +466,12 @@ fn run_promote(env: &Arc<Env>, f: stages::Fetched, job: &dyn Job, slot: Slot<'_>
     let lkg = env.sup.snapshot().map(|s| s.lkg_sha).unwrap_or_else(|| env.git().rev_parse_commit("refs/heads/lkg").unwrap_or_default());
     let mut rec = Record::new(env, &jid, "promote", Some(f.scope.scope.as_str()), &f.sha, Some(&f.branch), Some(&f.validated), &f.running, &lkg);
     // TUI-OBSERVE: the owner's gate track starts here (owner channel only; the body gets nothing).
-    env.sup.owner_event("gate_start", json!({"gate_id": jid, "gate_kind": "promote", "sha": f.sha, "parent": f.running, "scope": f.scope.scope.as_str(), "steps": crate::supervisor::gate_steps(&f.scope)}));
+    // v0.6.0: the machine's load (× 100: lineage lines are ICJ, integers only) and core count in the record (the
+    // estimate's history), and the estimate itself.
+    rec.v["load1_x100"] = json!(crate::sys::load1().map(|l| (l * 100.0).round() as u64));
+    rec.v["cpus"] = json!(crate::build::build_jobs(0));
+    let estimate = super::estimate::estimate(env, &f.sha, f.scope.stages);
+    env.sup.owner_event("gate_start", json!({"gate_id": jid, "gate_kind": "promote", "sha": f.sha, "parent": f.running, "scope": f.scope.scope.as_str(), "steps": crate::supervisor::gate_steps(&f.scope), "estimate": estimate}));
     if env.proxy.open_gate(&jid, "promote", env.gate.gate_musd).is_err() {
         crate::klog::log("gate", &format!("{jid}: open_gate refused"));
     }
@@ -956,6 +1147,8 @@ pub fn gate_quick(env: Arc<Env>, repo: &std::path::Path, rev: &str, on_probe_lan
             capability_labels: vec![],
         });
         let mut rec = Record::new(&env, &jid, "quick", None, &sha2, Some(&branch), Some(&v), &running, "");
+        rec.v["load1_x100"] = json!(crate::sys::load1().map(|l| (l * 100.0).round() as u64));
+        rec.v["cpus"] = json!(crate::build::build_jobs(0));
         let _ = env.proxy.open_gate(&jid, "quick", env.gate.quick_gate_musd);
         let r = g0_to_g3(&env, job.as_ref(), &mut rec, &sha2, &running, &v, true, !on_probe_lane);
         env.proxy.close_gate(&jid);

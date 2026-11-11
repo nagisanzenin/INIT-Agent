@@ -17,7 +17,8 @@ unicode-segmentation = "=1.13.3"
 serde_json = "=1.0.154"   # Value only, no derive; never `preserve_order` (CONVENTIONS §5)
 signal-hook = "=0.3.18"   # already in crossterm's tree: SIGINT in line mode, SIGTERM/SIGHUP restore
 # already in crossterm's tree (its `std`, `stdio`, `termios` features): `event` adds a safe poll for the
-# OSC 11 background query (render/palette.rs, term.rs), so the closure stays at 25 crates (docs/tui.md §3.14)
+# OSC 11 background query (render/palette.rs, term.rs) and, v0.6.0, for the terminal-gone check (term.rs
+# `wait_tty`), so the closure stays at 25 crates (docs/tui.md §3.14)
 rustix = { version = "=1.1.5", default-features = false, features = ["std", "event"] }
 
 # TUI-BRAND: the renderer's output is fed to a terminal emulator in property tests (tests are the only

@@ -581,6 +581,10 @@ pub struct ReloadEv {
     #[serde(default)]
     pub error: Option<String>,
     pub text: String,
+    /// As on `mask`: a reload that changed the prefix is an epoch on a codec whose reasoning binds
+    /// to it, and may close the open round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_closed: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -612,6 +616,14 @@ pub struct MaskEv {
     pub tokens_before: u64,
     pub tokens_after_est: u64,
     pub n: u64,
+    /// The assistant message whose open tool round this epoch closed (providers-v2 §3.3.12): the
+    /// projection renders that round flattened for the whole epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_closed: Option<String>,
+    /// Why the epoch started when nothing was over a threshold: `handoff` (a model switch into an
+    /// open round on a `closed_round` codec) or `forced` (a test or the owner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -635,6 +647,9 @@ pub struct CompactionEv {
     pub retries: u64,
     #[serde(default)]
     pub repaired_ids: Vec<String>,
+    /// As on `mask` (providers-v2 §3.3.12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_closed: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

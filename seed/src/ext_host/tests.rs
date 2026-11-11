@@ -22,6 +22,8 @@ use super::registry::{RawInfo, check_schema_text, valid_name, validate};
 use super::state::{CallState, Caps, wasi_ctx};
 use super::*;
 use crate::tools::bash::group_alive;
+use crate::tools::testutil::pid_alive;
+use crate::tools::testutil::perf_bounds;
 
 // ---------------------------------------------------------------------------------------------
 // Support: paths, builds, homes
@@ -76,9 +78,16 @@ fn vendor_config_args() -> [String; 4] {
     ]
 }
 
+/// The deadline of one inner wasm build (REV-D S-10). A warm build takes seconds and a cold one about a minute; a
+/// cargo blocked on the target-dir lock (or wedged) would otherwise hang every ext_host test until G0's step limit,
+/// with no message. At the deadline the cargo is killed and the build fails with the cause named.
+const CARGO_WASM_DEADLINE: Duration = Duration::from_secs(300);
+
 fn cargo_wasm_build(cwd: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
+    let mut child = Command::new(cargo)
         .arg("build")
         .args(vendor_config_args())
         .args(["--offline", "--target", "wasm32-wasip2"])
@@ -86,15 +95,54 @@ fn cargo_wasm_build(cwd: &Path) -> Result<(), String> {
         .env("CARGO_TARGET_DIR", target_dir())
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_BUILD_TARGET")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("cargo: {e}"))?;
-    if out.status.success() {
+    // stderr is drained on its own thread (a full pipe would stall cargo), into a buffer the timeout path can read
+    // without joining: a killed cargo's rustc children may hold the pipe open a while longer.
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let reader = {
+        let mut pipe = child.stderr.take().expect("piped stderr");
+        let buf = err_buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        })
+    };
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if start.elapsed() >= CARGO_WASM_DEADLINE => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "cargo build in {} did not finish in {} s and was killed (a cargo blocked on the target-dir \
+                     lock, or a very slow machine); stderr so far:\n{}",
+                    cwd.display(),
+                    CARGO_WASM_DEADLINE.as_secs(),
+                    String::from_utf8_lossy(&err_buf.lock().unwrap())
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("cargo: wait: {e}")),
+        }
+    };
+    let _ = reader.join();
+    if status.success() {
         Ok(())
     } else {
         Err(format!(
             "cargo build in {} failed:\n{}",
             cwd.display(),
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&err_buf.lock().unwrap())
         ))
     }
 }
@@ -425,6 +473,52 @@ fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
     f()
 }
 
+/// A long deadline for an event that only a real hang misses (a group dying after its kill, a released slot).
+const HANG: Duration = Duration::from_secs(30);
+
+/// The pid a guest's `sh -c 'echo $$ > pid; …'` wrote, read until the file holds a whole number (the write can be
+/// seen half done), for at most `HANG`.
+fn read_pid(p: &Path) -> i32 {
+    let t = Instant::now();
+    loop {
+        if let Some(pid) = fs::read_to_string(p)
+            .ok()
+            .filter(|s| s.ends_with('\n'))
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            return pid;
+        }
+        assert!(
+            t.elapsed() < HANG,
+            "{} never held a pid: the child did not run its first line",
+            p.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `mark` on `name` until it answers `expect`, for at most `HANG`. A short-deadline fixture (`fx-t200`, `fx-t500`)
+/// can legitimately time out on a loaded machine (its deadline covers instantiate and call); a timeout is retried and
+/// counted, any other outcome (busy, host error, wrong text) fails at once. What it proves: the extension is not
+/// stuck or busy and serves its next call.
+fn mark_eventually(h: &ExtHost, name: &str, expect: &str, ws: &Path) {
+    let t = Instant::now();
+    let mut timeouts = 0;
+    loop {
+        let o = call(h, name, json!({"op": "mark"}), ws);
+        if o.kind == OutcomeKind::Ok {
+            assert_eq!(o.text, expect);
+            if timeouts > 0 {
+                eprintln!("{name} mark: {timeouts} timed out under load before one answered");
+            }
+            return;
+        }
+        assert_eq!(o.kind, OutcomeKind::Timeout, "{}", o.text);
+        timeouts += 1;
+        assert!(t.elapsed() < HANG, "{name} mark timed out {timeouts} times");
+    }
+}
+
 fn percentile(v: &mut [u128], p: f64) -> u128 {
     v.sort_unstable();
     v[((v.len() as f64 - 1.0) * p).round() as usize]
@@ -603,18 +697,37 @@ fn h3_h15_w14_echo_round_trip_overhead_and_sorted_input() {
     for _ in 0..50 {
         h.call(&snap, "fx", &input, &cx);
     }
-    let mut us = Vec::with_capacity(1000);
+    // Each call's CPU time: the caller thread's (input, spawn, wait, log append) plus the worker thread's
+    // (WASI ctx, Store, instantiate, call), which it reports when the job ends (dispatch.rs `WORKER_CPU`).
+    let sink = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    dispatch::WORKER_CPU.with(|s| *s.borrow_mut() = Some(sink.clone()));
+    let (mut us, mut cpu) = (Vec::with_capacity(1000), Vec::with_capacity(1000));
     for _ in 0..1000 {
-        let t = Instant::now();
+        sink.store(u64::MAX, SeqCst);
+        let (t, c0) = (Instant::now(), dispatch::thread_cpu_us());
         let o = h.call(&snap, "fx", &input, &cx);
+        let caller = dispatch::thread_cpu_us() - c0;
         us.push(t.elapsed().as_micros());
+        let worker = sink.load(SeqCst);
+        assert_ne!(worker, u64::MAX, "the worker reported its CPU time");
+        cpu.push(u128::from(caller + worker));
         assert!(!o.is_error);
     }
+    dispatch::WORKER_CPU.with(|s| *s.borrow_mut() = None);
     let (p50, p99) = (percentile(&mut us, 0.5), percentile(&mut us, 0.99));
+    let (cpu50, cpu99) = (percentile(&mut cpu, 0.5), percentile(&mut cpu, 0.99));
     eprintln!(
-        "H15 echo call (thread + WASI ctx + Store + instantiate + call + log append): p50 {p50} us, p99 {p99} us"
+        "H15 echo call (thread + WASI ctx + Store + instantiate + call + log append): CPU p50 {cpu50} us, p99 {cpu99} us \
+         (caller and worker thread CPU time); wall p50 {p50} us, p99 {p99} us"
     );
-    assert!(p50 < 5_000, "p50 {p50} us");
+    // The figures are printed above. They are asserted only with INIT_SEED_PERF_BOUNDS=1 (a quiet CI machine): wall
+    // time moves with the machine's load (lane L, v0.6.0: wall p50 10,601 us in a gate at load 10 rejected a good
+    // candidate) and CPU time moves with contention too, so in G0 neither may refuse a user's self-change (REV-D
+    // S-1). The 5 ms bound is on CPU time; the loose wall bound catches a call that sleeps or blocks.
+    if perf_bounds() {
+        assert!(cpu50 < 5_000, "CPU p50 {cpu50} us");
+        assert!(p50 < 50_000, "wall p50 {p50} us");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -631,20 +744,24 @@ fn h4_loop_times_out_then_next_call_succeeds() {
     eprintln!("H4 loop timeout after {ms} ms");
     assert_eq!(o.kind, OutcomeKind::Timeout, "{}", o.text);
     assert_eq!(o.text, "ext fx-t200 0.1.0: timed out after 200 ms");
-    assert!((200..400).contains(&ms), "{ms} ms");
-    let o = call(&h, "fx-t200", json!({"op": "mark"}), &home.work);
-    assert_eq!(o.text, "t200");
+    // The floor is the property (never before the deadline); the text above already proves the epoch trap ended it,
+    // not the 2 s watchdog. How late the trap lands is load, printed above (REV-D S-1; was `(200..400)`).
+    assert!(ms >= 200, "{ms} ms");
+    assert_eq!(h.stuck.count("fx-t200"), 0);
+    mark_eventually(&h, "fx-t200", "t200", &home.work);
 }
 
 #[test]
 fn h5_sleep_is_abandoned_busy_then_released() {
     let home = Home::new("h5");
     let (h, _) = boot(&home, &["fx-t500", "fx"]);
+    // The guest sleeps 8 s (was 4 s): the busy, catalog and reload checks below need the call still stuck, and
+    // abandonment comes at 2.5 s, so they get 5.5 s instead of 1.5 s on a loaded machine (REV-D S-1).
     let t = Instant::now();
     let o = call(
         &h,
         "fx-t500",
-        json!({"op": "sleep", "ms": 4000}),
+        json!({"op": "sleep", "ms": 8000}),
         &home.work,
     );
     let ms = t.elapsed().as_millis();
@@ -657,7 +774,10 @@ fn h5_sleep_is_abandoned_busy_then_released() {
         "{}",
         o.text
     );
-    assert!(ms <= 2_600, "{ms} ms");
+    // The host cannot give up before the deadline plus WATCHDOG_GRACE (500 + 2,000 ms); the text proves it
+    // abandoned the call rather than waiting for the 8 s sleep. How long after the floor it noticed is load, printed
+    // above (REV-D S-1; was `<= 2_600`).
+    assert!(ms >= 2_500, "{ms} ms");
     assert_eq!(h.stuck.count("fx-t500"), 1);
     let o = call(&h, "fx-t500", json!({"op": "mark"}), &home.work);
     assert_eq!(o.kind, OutcomeKind::Busy);
@@ -679,12 +799,9 @@ fn h5_sleep_is_abandoned_busy_then_released() {
         r.text
     );
     // When the sleep ends, the worker traps at its next epoch check and releases its slot.
-    assert!(wait_until(Duration::from_secs(6), || h.stuck.total() == 0));
-    assert!(wait_until(Duration::from_secs(1), || h.ticker.active() == 0));
-    assert_eq!(
-        call(&h, "fx-t500", json!({"op": "mark"}), &home.work).text,
-        "t500"
-    );
+    assert!(wait_until(HANG, || h.stuck.total() == 0));
+    assert!(wait_until(HANG, || h.ticker.active() == 0));
+    mark_eventually(&h, "fx-t500", "t500", &home.work);
 }
 
 #[test]
@@ -852,7 +969,13 @@ fn h9_hot_swap_new_batch_sees_v2_while_v1_call_drains() {
             &cx,
         )
     });
-    std::thread::sleep(Duration::from_millis(200));
+    // The v1 call is in flight (its job holds the epoch ticker) before the commit: a wait on that event, not a
+    // fixed 200 ms that a loaded machine can miss (REV-D S-1). (If this thread was descheduled for the whole 1 s
+    // sleep the call has already ended; the assertions below hold either way, as they did with the fixed delay.)
+    assert!(
+        wait_until(HANG, || h.ticker.active() == 1 || long.is_finished()),
+        "the v1 call never started"
+    );
 
     home.trial(&v2, "swapper", SystemTime::now());
     h.begin_reload(ReloadKind::Request);
@@ -1134,12 +1257,13 @@ fn h13_process_run_echo_timeout_kill_and_cwd_escape() {
     ));
     assert_eq!(v["exit_code"], 7);
 
-    // Timeout kill of the whole group at 100 ms.
+    // Timeout kill of the whole group at 3 s (was 100 ms: `sh` must have written its pid before the TERM, and a
+    // loaded machine can take longer than 100 ms to reach the first line; REV-D S-1).
     let t = Instant::now();
     let v = json_of(&call(
         &h,
         "fx",
-        json!({"op": "run", "argv": ["sh", "-c", "echo $$ > pid; exec sleep 10"], "timeout_ms": 100}),
+        json!({"op": "run", "argv": ["sh", "-c", "echo $$ > pid; exec sleep 10"], "timeout_ms": 3000}),
         w,
     ));
     let ms = t.elapsed().as_millis();
@@ -1148,15 +1272,13 @@ fn h13_process_run_echo_timeout_kill_and_cwd_escape() {
         (v["timed_out"].clone(), v["exit_code"].clone()),
         (json!(true), Value::Null)
     );
-    assert!(ms < 400, "{ms} ms");
-    let pgid: i32 = fs::read_to_string(w.join("pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    // Never before the timeout. `timed_out` with no exit code already proves the kill path rather than the child's
+    // own 10 s sleep ending; how late after the timeout it returned is printed above (was `ms < 400`).
+    assert!(ms >= 3_000, "{ms} ms");
+    let pgid = read_pid(&w.join("pid"));
     assert!(pgid > 1);
     assert!(
-        wait_until(Duration::from_millis(200), || !group_alive(pgid)),
+        wait_until(HANG, || !group_alive(pgid)),
         "group {pgid} survived"
     );
 
@@ -1213,9 +1335,11 @@ fn h14_sessions_spawn_write_read_limits_reap_shutdown() {
         c("fx", json!({"op": "pwrite", "id": id, "data": "x\n"}))["ok"],
         true
     );
+    // Reads wait for their event (`until`, or output that went quiet) with a 10 s ceiling that only a hang reaches
+    // (was 2 s; REV-D S-1).
     let r = c(
         "fx",
-        json!({"op": "pread", "id": id, "wait_ms": 2000, "until": "x"}),
+        json!({"op": "pread", "id": id, "wait_ms": 10000, "until": "x"}),
     );
     assert_eq!(
         (r["data"].clone(), r["exited"].clone()),
@@ -1223,7 +1347,7 @@ fn h14_sessions_spawn_write_read_limits_reap_shutdown() {
     );
     // Quiet-period read (no `until`): returns once output stops for 50 ms.
     c("fx", json!({"op": "pwrite", "id": id, "data": "a\nb\n"}));
-    let r = c("fx", json!({"op": "pread", "id": id, "wait_ms": 2000}));
+    let r = c("fx", json!({"op": "pread", "id": id, "wait_ms": 10000}));
     assert_eq!(r["data"], "a\nb\n");
     // wait_ms elapses with nothing to read.
     let t = Instant::now();
@@ -1251,46 +1375,54 @@ fn h14_sessions_spawn_write_read_limits_reap_shutdown() {
     let v = c("fx", json!({"op": "pread", "id": 99, "wait_ms": 10}));
     assert_eq!(v["err"], "denied");
 
-    // Exit is reported once all output is read.
+    // close kills the group. v0.6.0 (PANICHOLD): each session's group has a lifeline watcher; a close reaps it
+    let pg = h.procs.session_pgids();
+    assert_eq!(pg.len(), 4);
+    let w = h.procs.session_watchers();
+    assert_eq!(w.len(), 4, "a watcher per session");
+    assert_eq!(c("fx", json!({"op": "close", "id": 4}))["ok"], true);
+    assert_eq!(c("fx", json!({"op": "sessions"})), json!([1, 2, 3]));
+    let kept = h.procs.session_watchers();
+    let closed: Vec<u32> = w.iter().copied().filter(|p| !kept.contains(p)).collect();
+    assert_eq!((kept.len(), closed.len()), (3, 1), "{w:?} {kept:?}");
+    assert!(!pid_alive(closed[0]), "the closed session's watcher is reaped");
+    assert!(kept.iter().all(|p| pid_alive(*p)), "the other sessions keep theirs");
+
+    // Exit is reported once all output is read. On `fx` (30 s call deadline), in the slot the close above freed:
+    // on `fx-t500` the child had to start and print inside a 400 ms read under a 500 ms call deadline (REV-D S-1).
     let e = c(
-        "fx-t500",
+        "fx",
         json!({"op": "spawn", "argv": ["sh", "-c", "echo done; exit 4"]}),
     )["id"]
         .as_u64()
         .unwrap();
     let r = c(
-        "fx-t500",
-        json!({"op": "pread", "id": e, "wait_ms": 400, "until": "done"}),
+        "fx",
+        json!({"op": "pread", "id": e, "wait_ms": 10000, "until": "done"}),
     );
     assert_eq!(r["data"], "done\n");
-    assert!(wait_until(Duration::from_secs(2), || {
-        let r = c("fx-t500", json!({"op": "pread", "id": e, "wait_ms": 50}));
+    assert!(wait_until(HANG, || {
+        let r = c("fx", json!({"op": "pread", "id": e, "wait_ms": 50}));
         r["exited"] == json!(true) && r["exit_code"] == json!(4)
     }));
-    assert_eq!(c("fx-t500", json!({"op": "close", "id": e}))["ok"], true);
-    assert_eq!(
-        c("fx-t500", json!({"op": "close", "id": e}))["err"],
-        "denied"
-    );
-
-    // close kills the group.
-    let pg = h.procs.session_pgids();
-    assert_eq!(pg.len(), 4);
-    assert_eq!(c("fx", json!({"op": "close", "id": 4}))["ok"], true);
+    assert_eq!(c("fx", json!({"op": "close", "id": e}))["ok"], true);
+    assert_eq!(c("fx", json!({"op": "close", "id": e}))["err"], "denied");
     assert_eq!(c("fx", json!({"op": "sessions"})), json!([1, 2, 3]));
 
     // Idle reap with a 1 s test override (at the next call).
     h.procs.set_idle_timeout(Duration::from_secs(1));
     let p1 = h.procs.session_pgids();
+    let w1 = h.procs.session_watchers();
     std::thread::sleep(Duration::from_millis(1100));
     assert_eq!(c("fx-t500", json!({"op": "sessions"})), json!([]));
     assert_eq!(h.procs.count(), 0);
     for g in &p1 {
         assert!(
-            wait_until(Duration::from_millis(500), || !group_alive(*g)),
+            wait_until(HANG, || !group_alive(*g)),
             "group {g} survived idle reap"
         );
     }
+    assert!(w1.len() == p1.len() && w1.iter().all(|p| !pid_alive(*p)), "watchers left by the idle reap: {w1:?}");
     h.procs.set_idle_timeout(process::SESSION_IDLE);
 
     // shutdown kills all.
@@ -1298,14 +1430,16 @@ fn h14_sessions_spawn_write_read_limits_reap_shutdown() {
     c("fx-t500", json!({"op": "spawn", "argv": ["sleep", "30"]}));
     let p2 = h.procs.session_pgids();
     assert_eq!(p2.len(), 2);
+    let w2 = h.procs.session_watchers();
     h.shutdown();
     assert_eq!(h.procs.count(), 0);
     for g in &p2 {
         assert!(
-            wait_until(Duration::from_millis(500), || !group_alive(*g)),
+            wait_until(HANG, || !group_alive(*g)),
             "group {g} survived shutdown"
         );
     }
+    assert!(w2.len() == 2 && w2.iter().all(|p| !pid_alive(*p)), "watchers left by shutdown: {w2:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1380,12 +1514,19 @@ fn h17_parallel_calls_and_pool_exhaustion() {
     });
     assert!(ok.iter().all(|o| !o.is_error));
 
+    // The 40 calls start together (a barrier, not the order the threads happen to be spawned in): the pool runs
+    // out only while 32 guests are inside their 1.5 s sleep, and on a loaded machine thread starts can be staggered.
+    let start = std::sync::Barrier::new(40);
     let outs = std::thread::scope(|s| {
         let hs: Vec<_> = (0..40)
             .map(|_| {
                 let h = &h;
                 let w = &home.work;
-                s.spawn(move || call(h, "fx-t200", json!({"op": "sleep", "ms": 1500}), w))
+                let start = &start;
+                s.spawn(move || {
+                    start.wait();
+                    call(h, "fx-t200", json!({"op": "sleep", "ms": 1500}), w)
+                })
             })
             .collect();
         hs.into_iter()
@@ -1413,13 +1554,11 @@ fn h17_parallel_calls_and_pool_exhaustion() {
         }
     }
     eprintln!("H17 40 parallel blocked calls: {kinds:?}");
-    assert!(kinds.get("Host").copied().unwrap_or(0) >= 8, "{kinds:?}");
-    assert!(wait_until(Duration::from_secs(5), || h.stuck.total() == 0
-        && h.ticker.active() == 0));
-    assert_eq!(
-        call(&h, "fx-t200", json!({"op": "mark"}), &home.work).text,
-        "t200"
-    );
+    // At least one call met the exhausted pool and said so (was `>= 8`: all of the last 8 had to find the pool still
+    // full, which a slow instantiate or a late thread breaks; the split is printed above; REV-D S-1).
+    assert!(kinds.get("Host").copied().unwrap_or(0) >= 1, "{kinds:?}");
+    assert!(wait_until(HANG, || h.stuck.total() == 0 && h.ticker.active() == 0));
+    mark_eventually(&h, "fx-t200", "t200", &home.work);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1718,6 +1857,21 @@ fn h23_owner_abort_loop_run_and_read() {
     let home = Home::new("h23");
     let (h, _) = boot(&home, &["fx"]);
     let w = &home.work;
+    // An abort ends a call one of two ways, both the product's (dispatch.rs `run_job`): the worker sees the cancel
+    // and returns ("aborted by owner interrupt"), or it is later than ABORT_GRACE (200 ms) and the host abandons it
+    // ("…; still blocked in a host call") while it finishes in the background. A loaded machine can give either
+    // (REV-D S-1: the millisecond bounds that told them apart are printed measurements now). Both must show that
+    // the worker honoured the cancel: its slot is released long before the call's own alternative end (the 30 s
+    // call deadline, a 20 s read wait, a 20 s run timeout). 10 s is that bound, far above a loaded machine's
+    // latency and far below the alternative.
+    const ABORTED: &str = "ext fx 0.1.0: aborted by owner interrupt";
+    let released = |what: &str| {
+        assert!(
+            wait_until(Duration::from_secs(10), || h.stuck.total() == 0
+                && h.ticker.active() == 0),
+            "{what}: the worker did not honour the abort within 10 s"
+        );
+    };
 
     // (a) guest loop
     let (o, ms) = abort_after(
@@ -1728,47 +1882,54 @@ fn h23_owner_abort_loop_run_and_read() {
         Duration::from_millis(100),
         None,
     );
-    eprintln!("H23a loop aborted {ms} ms after the flag");
+    eprintln!("H23a loop aborted {ms} ms after the flag: {}", o.text);
     assert_eq!(o.kind, OutcomeKind::Aborted, "{}", o.text);
-    assert_eq!(o.text, "ext fx 0.1.0: aborted by owner interrupt");
-    assert!(ms <= 100, "{ms} ms");
+    assert!(
+        o.text == ABORTED || o.text == format!("{ABORTED}; still blocked in a host call"),
+        "{}",
+        o.text
+    );
+    // Sanity only: the host returns at the abort (or at ABORT_GRACE), never at the loop's 30 s deadline.
+    assert!(ms < 10_000, "{ms} ms");
+    released("H23a");
     assert_eq!(call(&h, "fx", json!({"op": "mark"}), w).text, "main");
 
-    // (b) process.run(sleep 10): the group dies, the call ends as aborted.
+    // (b) process.run(sleep 60): the group dies, the call ends as aborted.
     let (o, ms) = abort_after(
         &h,
         "fx",
-        json!({"op": "run", "argv": ["sh", "-c", "echo $$ > pid; exec sleep 10"], "timeout_ms": 20000}),
+        json!({"op": "run", "argv": ["sh", "-c", "echo $$ > pid; exec sleep 60"], "timeout_ms": 20000}),
         w,
         Duration::from_millis(200),
         Some(&w.join("pid")),
     );
     eprintln!("H23b run aborted {ms} ms after the flag");
     assert_eq!(o.kind, OutcomeKind::Aborted, "{}", o.text);
-    assert!(ms <= 250, "{ms} ms");
-    let pgid: i32 = fs::read_to_string(w.join("pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    assert!(o.text.starts_with(ABORTED), "{}", o.text);
+    assert!(ms < 10_000, "{ms} ms");
+    let pgid = read_pid(&w.join("pid"));
+    // Without the abort the group would live until the 20 s run timeout.
     assert!(
-        wait_until(Duration::from_millis(200), || !group_alive(pgid)),
+        wait_until(Duration::from_secs(10), || !group_alive(pgid)),
         "group {pgid} survived the abort"
     );
+    released("H23b");
 
-    // (c) process.read(wait 10 s)
+    // (c) process.read(wait 20 s)
     let id = json_of(&call(&h, "fx", json!({"op": "spawn", "argv": ["cat"]}), w))["id"].clone();
     let (o, ms) = abort_after(
         &h,
         "fx",
-        json!({"op": "pread", "id": id, "wait_ms": 10000}),
+        json!({"op": "pread", "id": id, "wait_ms": 20000}),
         w,
         Duration::from_millis(100),
         None,
     );
-    eprintln!("H23c read aborted {ms} ms after the flag");
+    eprintln!("H23c read aborted {ms} ms after the flag: {}", o.text);
     assert_eq!(o.kind, OutcomeKind::Aborted, "{}", o.text);
-    assert!(ms <= 150, "{ms} ms");
+    assert!(o.text.starts_with(ABORTED), "{}", o.text);
+    assert!(ms < 10_000, "{ms} ms");
+    released("H23c");
     assert_eq!(call(&h, "fx", json!({"op": "mark"}), w).text, "main");
     assert_eq!(h.stuck.total(), 0);
     h.shutdown();

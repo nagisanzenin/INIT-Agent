@@ -547,16 +547,12 @@ mod tests {
             let fx = Fx::new(name);
             let lineage = fx.home.join("lineage/body.git");
             fs::create_dir_all(&lineage).unwrap();
-            fx.git(&[
-                "init",
-                "-q",
-                "--bare",
-                "-b",
-                "main",
-                lineage.to_str().unwrap(),
-            ]);
+            // `init` then `symbolic-ref`, not `init -b` (git >= 2.28 only; REV-D S-9): the same branch on any git.
+            fx.git(&["init", "-q", "--bare", lineage.to_str().unwrap()]);
+            fx.git(&["--git-dir", lineage.to_str().unwrap(), "symbolic-ref", "HEAD", "refs/heads/main"]);
             let maint = fx.p("maint");
-            fx.git(&["init", "-q", "-b", "main", maint.to_str().unwrap()]);
+            fx.git(&["init", "-q", maint.to_str().unwrap()]);
+            fx.at("maint", &["symbolic-ref", "HEAD", "refs/heads/main"]);
             fx.write("maint/keep.txt", "keep\n");
             let c1 = fx.commit("maint", "f.txt", "one\n");
             fx.at(
@@ -681,6 +677,25 @@ mod tests {
             )
             .unwrap();
             fs::set_permissions(&w, fs::Permissions::from_mode(0o755)).unwrap();
+            // Linux: the first exec of a just-written script can fail with ETXTBSY (26) while a concurrent fork of this
+            // multi-threaded test process still holds its write descriptor (the product's probe retries the same way,
+            // awareness.rs). One successful run here, retried for up to 10 s, means no writer is left, so the sync's own
+            // first exec cannot meet it (REV-D S-8). The run's log line is removed: the tests count the sync's calls.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match std::process::Command::new(&w)
+                    .arg("--version")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                {
+                    Ok(_) => break,
+                    Err(e) if e.raw_os_error() == Some(26) && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => panic!("{}: {e}", w.display()),
+                }
+            }
+            let _ = fs::remove_file(&log);
             GitEnv {
                 git: w,
                 ..self.genv()

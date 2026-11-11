@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::context::project::Msg;
 use crate::log::event::Block;
 use crate::model::{
-    Api, AssistantMessage, ContentBlock, Message, ModelInfo, Origin, StopReason, Thinking,
+    Api, AssistantMessage, ContentBlock, Message, ModelInfo, Origin, Replay, StopReason, Thinking,
     ToolCall, ToolMeta, ToolResult, Usage,
 };
 
@@ -59,14 +59,31 @@ fn filter_media(blocks: &[ContentBlock], target: &ModelInfo) -> Vec<ContentBlock
         .collect()
 }
 
-/// The §3.10 table. Thinking is kept only for the block's own provider + model; `Opaque` only for
-/// the same api; text and tool calls always; call ids sanitized when the message came from another
-/// api (and the matching results renamed). Pure: the same list always yields the same output.
+/// The replay table (providers-v2 §3.3.8): a model gets its own reasoning back whenever it accepts
+/// it, and never another model's (signatures, encrypted items and thought signatures are bound to
+/// the model that made them).
+pub fn replays(target: &ModelInfo, t: &Thinking) -> bool {
+    t.provider == target.provider && t.model == target.id && target.replay != Replay::None
+}
+
+/// The §3.10 table. Thinking is kept only for the block's own provider + model, and only where the
+/// target takes it back (`replays`; `DropAfterFinal` also drops it up to the last final answer);
+/// `Opaque` only for the same api; text and tool calls always; call ids sanitized when the message
+/// came from another api (and the matching results renamed). Pure: the same list always yields the
+/// same output.
 pub fn filter(messages: &[Message], target: &ModelInfo) -> Vec<Message> {
+    // gpt-oss style: reasoning is kept until the model's final answer (a message without tool calls)
+    // and dropped from that answer and everything before it.
+    let last_final = match target.replay {
+        Replay::DropAfterFinal => messages.iter().rposition(
+            |m| matches!(m, Message::Assistant(a) if a.tool_calls().next().is_none()),
+        ),
+        _ => None,
+    };
     let mut used: BTreeSet<String> = BTreeSet::new();
     let mut rename: BTreeMap<String, String> = BTreeMap::new(); // for the following ToolResults only
     let mut out = Vec::with_capacity(messages.len());
-    for m in messages {
+    for (i, m) in messages.iter().enumerate() {
         match m {
             Message::User { content } => {
                 out.push(Message::User {
@@ -96,7 +113,7 @@ pub fn filter(messages: &[Message], target: &ModelInfo) -> Vec<Message> {
                 for b in &a.content {
                     match b {
                         ContentBlock::Thinking(t) => {
-                            if t.provider == target.provider && t.model == target.id {
+                            if replays(target, t) && last_final.is_none_or(|f| i > f) {
                                 content.push(b.clone());
                             }
                         }
@@ -151,15 +168,6 @@ fn media_ext(media_type: &str) -> &'static str {
     }
 }
 
-pub fn api_from_str(s: &str) -> Option<Api> {
-    match s {
-        "chat_completions" => Some(Api::ChatCompletions),
-        "messages" => Some(Api::Messages),
-        "responses" => Some(Api::Responses),
-        _ => None,
-    }
-}
-
 fn block(b: &Block, home: Option<&Path>) -> Option<ContentBlock> {
     Some(match b {
         Block::Text { text } => ContentBlock::Text { text: text.clone() },
@@ -207,8 +215,9 @@ fn block(b: &Block, home: Option<&Path>) -> Option<ContentBlock> {
             input: input.clone(),
             raw_arguments: raw_arguments.clone(),
         }),
+        // An api this body does not know (a newer body's log) is "another api": dropped.
         Block::Opaque { api, raw } => ContentBlock::Opaque {
-            api: api_from_str(api)?,
+            api: Api::parse(api)?,
             raw: raw.clone(),
         },
         Block::Other(_) => return None,
@@ -433,5 +442,97 @@ mod tests {
         // Pure and idempotent.
         assert_eq!(filter(&msgs, flash), f);
         assert_eq!(filter(&f, flash), f);
+    }
+
+    /// CDX-05: the replay table per carrier (§3.3.8). Each dialect's own reasoning goes back to the
+    /// same model whenever its replay rule accepts it; `None` never; `DropAfterFinal` only after the
+    /// last final answer; another model's never.
+    #[test]
+    fn cdx_05_replay_table_per_carrier() {
+        use crate::model::Carrier;
+        use crate::provider::dialect::TABLE;
+        let kept = |target: &ModelInfo, msgs: &[Message]| -> Vec<bool> {
+            filter(msgs, target)
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Assistant(a) => Some(a.content.iter().any(|b| matches!(b, ContentBlock::Thinking(_)))),
+                    _ => None,
+                })
+                .collect()
+        };
+        for d in TABLE {
+            for replay in [Replay::Mandatory, Replay::MandatoryWithTools, Replay::Recommended, Replay::DropAfterFinal, Replay::None] {
+                let mut t = models::lookup("deepseek", "deepseek-flash").unwrap().clone();
+                (t.api, t.dialect, t.replay) = (d.api(), d, replay);
+                let o = origin("deepseek", d.api(), "deepseek-flash");
+                let own = think("deepseek", "deepseek-flash");
+                let final_answer = Message::Assistant(AssistantMessage {
+                    content: vec![own.clone(), ContentBlock::Text { text: "done".into() }],
+                    stop: StopReason::EndTurn,
+                    usage: Usage::default(),
+                    origin: o.clone(),
+                });
+                // A tool step, a final answer, a new tool step, and another model's reasoning.
+                let msgs = vec![
+                    asst(o.clone(), vec![own.clone(), call("c1")]),
+                    results(&["c1"]),
+                    final_answer,
+                    Message::User { content: vec![ContentBlock::Text { text: "more".into() }] },
+                    asst(o.clone(), vec![own.clone(), call("c2")]),
+                    results(&["c2"]),
+                    asst(o.clone(), vec![think("deepseek", "deepseek-v4-pro"), call("c3")]),
+                ];
+                let want = match replay {
+                    Replay::None => vec![false, false, false, false],
+                    Replay::DropAfterFinal => vec![false, false, true, false],
+                    _ => vec![true, true, true, false],
+                };
+                assert_eq!(kept(&t, &msgs), want, "{} {replay:?}", d.id());
+            }
+            // §3.3.8's carrier column, per Chat dialect (PV-11 rows).
+            let want = match (d.api(), d.id()) {
+                (Api::Messages, _) => Some(Carrier::SignedBlock),
+                (Api::Responses, _) => Some(Carrier::EncryptedItem),
+                (Api::GeminiGenerate, _) => Some(Carrier::ThoughtSignature),
+                (_, "openai") => None,
+                (_, "deepseek-together" | "gpt-oss" | "ollama" | "lmstudio") => Some(Carrier::PlainField("reasoning")),
+                (_, "openrouter") => Some(Carrier::ReasoningDetails),
+                (_, "mistral") => Some(Carrier::ThinkChunks),
+                (_, "jan" | "localai" | "mlx-lm") => Some(Carrier::InlineTags),
+                _ => Some(Carrier::PlainField("reasoning_content")),
+            };
+            assert_eq!(d.carrier(), want, "{}", d.id());
+        }
+        // The fallback table's rules (CDX-05 data): DeepSeek mandatory with tools, Anthropic
+        // mandatory, OpenAI recommended; a Chat descriptor (`generic`) takes none back.
+        let rule = |p: &str, m: &str| models::lookup(p, m).unwrap().replay;
+        assert_eq!(rule("deepseek", "deepseek-flash"), Replay::MandatoryWithTools);
+        assert_eq!(rule("mock", "mock-frontier-1"), Replay::MandatoryWithTools);
+        assert_eq!(rule("anthropic", "claude-opus-5-5"), Replay::Mandatory);
+        assert_eq!(rule("openai", "gpt-6.1-sol"), Replay::Recommended);
+    }
+
+    /// CDX-04: an assistant message of an api this body does not know (a newer body's log) reads as
+    /// "another api": its opaque blocks and its reasoning are dropped, its text kept, no error.
+    #[test]
+    fn cdx_04_unknown_api_blocks_dropped() {
+        let msgs = vec![crate::context::project::Msg::Assistant {
+            event: 7,
+            blocks: vec![
+                Block::Thinking { provider: "bedrock".into(), model: "meta.llama-5".into(), text: "t".into(), native: Some(json!({"reasoningContent": {}})) },
+                Block::Opaque { api: "converse".into(), raw: json!({"reasoningContent": {"signature": "s"}}) },
+                Block::text("checked"),
+            ],
+            tokens: 1,
+        }];
+        let o = origin("openai", Api::Responses, "gpt-6.1-sol");
+        let conv = from_msgs(&msgs, None, &o);
+        assert_eq!(content(&conv[0]).len(), 2, "the unknown-api opaque block is dropped: {conv:?}");
+        let f = filter(&conv, models::lookup("openai", "gpt-6.1-sol").unwrap());
+        assert_eq!(content(&f[0]), &[ContentBlock::Text { text: "checked".into() }]);
+        assert_eq!(Api::parse("converse"), None);
+        for a in Api::ALL {
+            assert_eq!(Api::parse(a.as_str()), Some(a));
+        }
     }
 }

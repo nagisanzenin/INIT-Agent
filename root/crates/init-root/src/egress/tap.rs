@@ -2,6 +2,7 @@
 //! forwarded bytes (kernel/proxy.md §3.10.2 families, §3.12 finish classes), and the peak-price
 //! arithmetic in integer micro-USD.
 
+#[cfg(test)]
 use super::classes::Model;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -11,13 +12,16 @@ pub use calls::Calls;
 
 const LINE_MAX: usize = 1 << 20;
 const BODY_MAX: usize = 16 << 20;
-const NEEDLES: [&[u8]; 5] = [b"usage", b"finish_reason", b"stop_reason", b"response.", b"error"];
+const NEEDLES: [&[u8]; 6] = [b"usage", b"finish_reason", b"stop_reason", b"response.", b"error", b"finishReason"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Family {
     Chat,
     Messages,
     Responses,
+    /// v0.6.0 (PV-04, providers-v2 §3.3.10): Gemini generateContent, `models/{model}:streamGenerateContent?alt=sse` and
+    /// `:generateContent` (routed by the registry, PV-05).
+    Gemini,
     None,
 }
 
@@ -31,6 +35,8 @@ impl Family {
             Family::Messages
         } else if p.ends_with("responses") {
             Family::Responses
+        } else if p.ends_with(":streamGenerateContent") || p.ends_with(":generateContent") {
+            Family::Gemini
         } else {
             Family::None
         }
@@ -59,6 +65,13 @@ pub struct Usage {
     /// `cache_creation`). Their lifetime is 5 minutes or 1 hour, so `cost_with` bills them at the dearer of the two write
     /// prices. Not drift: both prices are known (it was the 1-hour class, which a charter may price under 5 minutes).
     pub cache_write_unsplit: u64,
+    /// v0.6.0 (PV-04): OpenAI's 12-hour writes (`cache_write_tokens_details.ttl_12h_tokens`), inside `input` and out of
+    /// `cache_write`. Priced where the model's price lists the class; otherwise money.rs books them as v0.5.6 did,
+    /// as an unknown write at the model's dearest price (`Usage::v056`).
+    pub cache_write_12h: u64,
+    /// v0.6.0 (PV-04, providers-v2 §3.5.4): the cost a gateway reports for the request (OpenRouter `usage.cost`, in
+    /// credits of 1 USD), in µUSD rounded up: a cross-check that can raise the settlement, never lower it.
+    pub reported_musd: Option<u64>,
     pub output: u64,
     /// v0.5.3 L6: tokens in usage fields this codec has no price for (a class the provider added, such as a new
     /// cache TTL): the Root books them at the model's dearest price and flags `price_drift` (money.rs `book`).
@@ -83,11 +96,13 @@ impl Usage {
     /// Classes the Root has no price for (`unknown`) are not in it: money.rs `book` adds them.
     /// v0.5.4: `unknown_write` counts here as writes of the dearer write class (a charter may price 1 hour under 5
     /// minutes), a floor under any write's price.
+    #[cfg(test)] // v0.6.0: v0.5.6's pricing, the reference the settlement (money.rs `book`) is checked against
     pub fn cost(&self, m: &Model) -> u64 {
         Usage { unknown_write: 0, ..self.dearer_write(m, self.unknown_write) }.cost_with(m, &[])
     }
 
     /// `self` with `n` more writes in the dearer write class (the 1-hour one when the two prices are equal).
+    #[cfg(test)] // v0.6.0: v0.5.6's pricing, the reference the settlement (money.rs `book`) is checked against
     fn dearer_write(&self, m: &Model, n: u64) -> Usage {
         if m.cache_write > m.cache_write_1h {
             Usage { cache_write: self.cache_write.saturating_add(n), ..*self }
@@ -98,6 +113,7 @@ impl Usage {
 
     /// `cost` with `extra` (tokens, price) terms, rounded up once over the sum; `unknown_write` is left out of the
     /// input classes (the caller's `extra` prices it), and `cache_write_unsplit` is in the dearer write class.
+    #[cfg(test)] // v0.6.0: v0.5.6's pricing, the reference the settlement (money.rs `book`) is checked against
     pub fn cost_with(&self, m: &Model, extra: &[(u64, u64)]) -> u64 {
         let s = Usage { cache_write_unsplit: 0, ..self.dearer_write(m, self.cache_write_unsplit) };
         let cr = s.cache_read.min(s.input);
@@ -107,6 +123,12 @@ impl Usage {
         let mut parts = vec![(s.input - cr - uw - w1 - w5, m.input), (cr, m.cache_read), (w5, m.cache_write), (w1, m.cache_write_1h), (s.output, m.output)];
         parts.extend_from_slice(extra);
         musd(&parts)
+    }
+
+    /// The usage as v0.5.6's tap read it, where 12-hour writes were a TTL without a price: an unknown write.
+    pub fn v056(&self) -> Usage {
+        Usage { cache_write_12h: 0, unknown_write: self.unknown_write.saturating_add(self.cache_write_12h),
+            unknown: self.unknown.saturating_add(self.cache_write_12h), ..*self }
     }
     /// The `usage` object of a ledger record; the write fields only when there are writes, `unknown` and `partial`
     /// only when set (v0.5.3 L6), so DeepSeek's records are unchanged.
@@ -120,6 +142,9 @@ impl Usage {
         }
         if self.cache_write_unsplit > 0 {
             v["cache_write_unsplit"] = json!(self.cache_write_unsplit);
+        }
+        if self.cache_write_12h > 0 {
+            v["cache_write_12h"] = json!(self.cache_write_12h);
         }
         if self.unknown > 0 {
             v["unknown"] = json!(self.unknown);
@@ -140,15 +165,26 @@ impl Usage {
 /// 2026-10-20, which is all or part of `cache_write_tokens` at its price). Any other positive integer in a usage object
 /// is a class the Root has no price for; one in a family's write breakdown is also taken out of the write total, as far
 /// as that total holds it (`observe`, every family).
-const KNOWN_CHAT: [&str; 11] = ["prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+/// v0.6.0 (PV-04): the 12-hour TTL is a class (`cache_write_12h`), and OpenRouter's `cost` the gateway cross-check.
+const KNOWN_CHAT: [&str; 14] = ["prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
     "prompt_tokens_details.cached_tokens", "prompt_tokens_details.cache_write_tokens",
-    "prompt_tokens_details.cache_write_tokens_details.ttl_30m_tokens", "completion_tokens_details.reasoning_tokens",
-    "completion_tokens_details.accepted_prediction_tokens", "completion_tokens_details.rejected_prediction_tokens"];
+    "prompt_tokens_details.cache_write_tokens_details.ttl_30m_tokens", "prompt_tokens_details.cache_write_tokens_details.ttl_12h_tokens",
+    "completion_tokens_details.reasoning_tokens", "completion_tokens_details.accepted_prediction_tokens",
+    "completion_tokens_details.rejected_prediction_tokens", "cost", "cost_details.upstream_inference_cost"];
 const KNOWN_MESSAGES: [&str; 6] = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
     "cache_creation.ephemeral_5m_input_tokens", "cache_creation.ephemeral_1h_input_tokens"];
-const KNOWN_RESPONSES: [&str; 7] = ["input_tokens", "output_tokens", "total_tokens", "input_tokens_details.cached_tokens",
+const KNOWN_RESPONSES: [&str; 8] = ["input_tokens", "output_tokens", "total_tokens", "input_tokens_details.cached_tokens",
     "input_tokens_details.cache_write_tokens", "input_tokens_details.cache_write_tokens_details.ttl_30m_tokens",
-    "output_tokens_details.reasoning_tokens"];
+    "input_tokens_details.cache_write_tokens_details.ttl_12h_tokens", "output_tokens_details.reasoning_tokens"];
+/// v0.6.0: Gemini's `usageMetadata` (D-facts W-A-07): the prompt includes the cached part, candidates exclude thoughts.
+const KNOWN_GEMINI: [&str; 6] = ["promptTokenCount", "cachedContentTokenCount", "candidatesTokenCount", "toolUsePromptTokenCount",
+    "thoughtsTokenCount", "totalTokenCount"];
+/// Review §4.3 S5: Gemini's modality breakdowns (`[{modality, tokenCount}]`, inside the counts above) and the modalities
+/// a row's text price covers in each: text, image, video and documents on the input side, text on the output side.
+/// Tokens of any other modality (audio, which Gemini prices above text) are drift, at the dearest price.
+const GEMINI_DETAILS: [(&str, &[&str]); 4] = [("promptTokensDetails", &GEMINI_IN), ("cacheTokensDetails", &GEMINI_IN),
+    ("toolUsePromptTokensDetails", &GEMINI_IN), ("candidatesTokensDetails", &["TEXT"])];
+const GEMINI_IN: [&str; 4] = ["TEXT", "IMAGE", "VIDEO", "DOCUMENT"];
 /// v0.5.4: where Responses breaks its cache writes down by TTL. A field there the codec has no price for (a 12-hour TTL)
 /// is drift; the writes are the larger of `cache_write_tokens` and the breakdown's sum; what the breakdown does not
 /// explain is drift too ([`UNEXPLAINED`]); every write but the 30-minute ones moves to `unknown_write` (dearest price,
@@ -218,16 +254,37 @@ pub struct Tap {
     done: bool,
     /// v0.5.3 L6: usage fields the codec has no price for, by path, with their latest count.
     drift: BTreeMap<String, u64>,
-    /// v0.5.4 (review 4): a Messages usage carried its `cache_creation` split.
+    /// v0.5.4 (review 4): a Messages usage carried its `cache_creation` split; review §4.3 S6: a Responses or Chat usage
+    /// its `cache_write_tokens_details` (`ttl_split`).
     split: bool,
     /// v0.5.4 (review 4, n5): a non-streamed body was parsed (`settle`).
     settled: bool,
+    /// v0.6.0 (PV-04): the price modifiers the response reports (`service_tier`; Messages also `speed`,
+    /// `inference_geo`), latest value per field: they override the requested ones in the settlement (§3.2.4 step 6).
+    mods: BTreeMap<&'static str, String>,
 }
 
 impl Tap {
     pub fn new(family: Family, sse: bool) -> Tap {
         Tap { family, sse, buf: Vec::new(), overflow: false, a: [None; 6], usage: None, finish: None, calls: None, done: false,
-            drift: BTreeMap::new(), split: false, settled: false }
+            drift: BTreeMap::new(), split: false, settled: false, mods: BTreeMap::new() }
+    }
+
+    /// v0.6.0: the response's reported modifiers as `"<field>:<value>"`.
+    pub fn mods(&self) -> Vec<String> {
+        self.mods.iter().map(|(f, v)| format!("{f}:{v}")).collect()
+    }
+
+    fn modifier(&mut self, field: &'static str, v: &Value) {
+        if let Some(s) = v.as_str().filter(|s| (1..=32).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))) {
+            self.mods.insert(field, s.to_string());
+        }
+    }
+
+    /// Review §4.3 S6: the usage broke its cache writes down by TTL (without it, a 12-hour request's writes may be 12-hour
+    /// ones: money.rs `Ask.w12`).
+    pub fn ttl_split(&self) -> bool {
+        self.split
     }
 
     /// v0.5.3 L6: the usage fields the codec has no price for (at most `DRIFT_NAMES`), for the record and the alert.
@@ -320,15 +377,22 @@ impl Tap {
                         unknown_fields(u, &KNOWN_CHAT, "", 0, &mut self.drift);
                         // v0.5.4 (review 4, n6): a gateway that forwards OpenAI's TTL breakdown, as for Responses
                         let mut unknown_write = 0;
+                        let mut w12 = 0;
                         if let Some(d) = u["prompt_tokens_details"]["cache_write_tokens_details"].as_object() {
-                            let t30 = d.get("ttl_30m_tokens").and_then(Value::as_u64).unwrap_or(0);
-                            let (writes, _, _, uw) = write_split(&mut self.drift, cache_write, t30, CHAT_SPLIT, CHAT_UNEXPLAINED);
-                            (cache_write, unknown_write) = (writes - uw, uw);
+                            self.split = true;
+                            let t = |k: &str| d.get(k).and_then(Value::as_u64).unwrap_or(0);
+                            let (t30, t12) = (t("ttl_30m_tokens"), t("ttl_12h_tokens"));
+                            let (writes, _, _, uw) = write_split(&mut self.drift, cache_write, t30.saturating_add(t12), CHAT_SPLIT, CHAT_UNEXPLAINED);
+                            w12 = t12.min(writes - uw);
+                            (cache_write, unknown_write) = (writes - uw - w12, uw);
                         }
-                        self.usage = Some(Usage { input, cache_read, cache_write, unknown_write, output: n(u, "completion_tokens").unwrap_or(0),
-                            ..Usage::default() });
+                        // a gateway's own figure (OpenRouter: credits of 1 USD), rounded up to the µUSD
+                        let reported_musd = u["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0 && *c < 1e9).map(|c| (c * 1e6).ceil() as u64);
+                        self.usage = Some(Usage { input, cache_read, cache_write, cache_write_12h: w12, unknown_write, reported_musd,
+                            output: n(u, "completion_tokens").unwrap_or(0), ..Usage::default() });
                     }
                 }
+                self.modifier("service_tier", &v["service_tier"]);
                 if let Some(f) = v["choices"][0]["finish_reason"].as_str() {
                     self.done = true; // the usage chunk is this one (DeepSeek) or follows it (OpenAI)
                     self.finish = Some(match f {
@@ -353,6 +417,9 @@ impl Tap {
                     }
                 }
                 if u.is_object() {
+                    for f in ["service_tier", "speed", "inference_geo"] {
+                        self.modifier(f, &u[f]);
+                    }
                     self.split |= u["cache_creation"].is_object();
                     unknown_fields(u, &KNOWN_MESSAGES, "", 0, &mut self.drift);
                     // `message_delta` carries the final, cumulative usage; `message_start`'s output is a placeholder
@@ -396,13 +463,18 @@ impl Tap {
                     // v0.5.4 (review 3): the write total is checked against its TTL breakdown, never assumed to hold it.
                     // The writes are the larger of the two; what the breakdown does not explain is an unknown write.
                     let mut unknown_write = 0;
+                    let mut w12 = 0;
                     if let Some(d) = u["input_tokens_details"]["cache_write_tokens_details"].as_object() {
-                        let t30 = d.get("ttl_30m_tokens").and_then(Value::as_u64).unwrap_or(0);
-                        let (writes, _, _, uw) = write_split(&mut self.drift, cache_write, t30, RESPONSES_SPLIT, UNEXPLAINED);
-                        (cache_write, unknown_write) = (writes, uw);
+                        self.split = true;
+                        let t = |k: &str| d.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        let (t30, t12) = (t("ttl_30m_tokens"), t("ttl_12h_tokens"));
+                        let (writes, _, _, uw) = write_split(&mut self.drift, cache_write, t30.saturating_add(t12), RESPONSES_SPLIT, UNEXPLAINED);
+                        w12 = t12.min(writes - uw);
+                        (cache_write, unknown_write) = (writes - w12, uw);
                     }
-                    self.usage = Some(Usage { input, cache_read, cache_write: cache_write - unknown_write, unknown_write,
+                    self.usage = Some(Usage { input, cache_read, cache_write: cache_write - unknown_write, cache_write_12h: w12, unknown_write,
                         output: n(u, "output_tokens").unwrap_or(0), ..Usage::default() });
+                    self.modifier("service_tier", &r["service_tier"]);
                     // usage on a finished response is final; on any other event it is a running count
                     self.done = matches!(r["status"].as_str(), Some("completed" | "incomplete" | "failed" | "cancelled"));
                 }
@@ -414,6 +486,46 @@ impl Tap {
                     Some("failed") => Some("error"),
                     _ => self.finish,
                 };
+            }
+            Family::Gemini => {
+                // a whole non-streamed body may be an array of chunks; the last one carries the final figures
+                let r = v.as_array().and_then(|a| a.last()).unwrap_or(v);
+                if let Some(u) = r.get("usageMetadata").filter(|u| u.is_object()) {
+                    // every chunk may carry it, early ones only the prompt: the latest value of each field (W-A-06)
+                    for (i, k) in KNOWN_GEMINI[..5].iter().enumerate() {
+                        if let Some(x) = n(u, k) {
+                            self.a[i] = Some(x);
+                        }
+                    }
+                    unknown_fields(u, &KNOWN_GEMINI, "", 0, &mut self.drift);
+                    for (k, priced) in GEMINI_DETAILS {
+                        let mut by: BTreeMap<String, u64> = BTreeMap::new();
+                        for e in u[k].as_array().into_iter().flatten() {
+                            if let (Some(m), Some(n)) = (e["modality"].as_str(), e["tokenCount"].as_u64()) && n > 0 && !priced.contains(&m) {
+                                let m: String = m.chars().take(32).map(|c| if c.is_ascii_alphanumeric() || "_-".contains(c) { c } else { '?' }).collect();
+                                let x = by.entry(format!("{k}.{m}")).or_default();
+                                *x = x.saturating_add(n);
+                            }
+                        }
+                        self.drift.extend(by); // the latest value of each, as for the counts
+                    }
+                    if let Some(t) = u["serviceTier"].as_str() {
+                        self.modifier("service_tier", &Value::from(t.to_ascii_lowercase()));
+                    }
+                    let f = |i: usize| self.a[i].unwrap_or(0);
+                    self.usage = Some(Usage { input: f(0).saturating_add(f(3)), cache_read: f(1), output: f(2).saturating_add(f(4)), ..Usage::default() });
+                }
+                if let Some(f) = r["candidates"][0]["finishReason"].as_str() {
+                    let call = r["candidates"][0]["content"]["parts"].as_array().into_iter().flatten().any(|p| p.get("functionCall").is_some());
+                    // the final figures arrive with the finish: a stream without its output count is cut (W-A-06)
+                    self.done = self.a[2].is_some();
+                    self.finish = Some(match f {
+                        "STOP" if call => "tool_use",
+                        "STOP" => "stop",
+                        "MAX_TOKENS" => "length",
+                        _ => "other",
+                    });
+                }
             }
             Family::None => {}
         }
@@ -558,7 +670,9 @@ mod tests {
         let oc = "data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":9,\"total_tokens\":59,\"cost\":0.0012,\
             \"is_byok\":false,\"prompt_tokens_details\":{\"cached_tokens\":0,\"audio_tokens\":30},\"completion_tokens_details\":{\"reasoning_tokens\":0,\
             \"accepted_prediction_tokens\":3,\"rejected_prediction_tokens\":2,\"audio_tokens\":0},\"cost_details\":{\"upstream_inference_cost\":null}}}\n\n";
-        assert_eq!(tap(Family::Chat, oc), (Usage { input: 50, output: 9, unknown: 30, ..Usage::default() }, vec!["prompt_tokens_details.audio_tokens".to_string()]));
+        // v0.6.0 (PV-04): the gateway's `cost` is its own figure for the cross-check (0.0012 credits = 1,200 µUSD)
+        assert_eq!(tap(Family::Chat, oc), (Usage { input: 50, output: 9, unknown: 30, reported_musd: Some(1_200), ..Usage::default() },
+            vec!["prompt_tokens_details.audio_tokens".to_string()]));
         // Anthropic: a 12-hour TTL in the cache_creation split, counted once though both events carry it. v0.5.4: it is part
         // of cache_creation_input_tokens, so it leaves the 1-hour class (it was billed there and again at the dearest price)
         let an = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":0,\
@@ -583,7 +697,7 @@ mod tests {
     /// class without a price: drift, at the dearest price, and out of `cache_write`, so it is billed once, not twice.
     #[test]
     fn a_write_breakdown_is_billed_once() {
-        use super::super::money::book;
+        use super::super::money::book_owner as book;
         let tap = |s: &str| {
             let mut t = Tap::new(Family::Responses, true);
             t.feed(s.as_bytes());
@@ -601,10 +715,12 @@ mod tests {
         let (u, drift) = tap(&resp("\"ttl_30m_tokens\":6001"));
         assert_eq!((u, drift), (Usage { input: 6049, cache_write: 6001, output: 83, ..Usage::default() }, vec![]));
         assert_eq!(book(Some(&u), &sol, u64::MAX, 32_768, true), (15_929, vec![]));
-        // 30 minutes and 12 hours: the 12-hour part is drift, at the dearest price once; the 30-minute part at the write price
+        // 30 minutes and 12 hours: v0.6.0 reads the 12-hour part as its own class; a charter tariff, which cannot price it,
+        // books it as v0.5.6 did (drift, at the dearest price once), and the 30-minute part at the write price
         let (u, drift) = tap(&resp("\"ttl_30m_tokens\":4000,\"ttl_12h_tokens\":2001"));
-        assert_eq!(drift, vec!["input_tokens_details.cache_write_tokens_details.ttl_12h_tokens".to_string()]);
-        assert_eq!(u, Usage { input: 6049, cache_write: 4000, unknown: 2001, unknown_write: 2001, output: 83, ..Usage::default() });
+        assert!(drift.is_empty(), "{drift:?}");
+        assert_eq!(u, Usage { input: 6049, cache_write: 4000, cache_write_12h: 2001, output: 83, ..Usage::default() });
+        assert_eq!(u.v056(), Usage { input: 6049, cache_write: 4000, unknown: 2001, unknown_write: 2001, output: 83, ..Usage::default() });
         let (bill, flags) = book(Some(&u), &sol, u64::MAX, 32_768, true);
         assert_eq!((bill, flags), (musd(&[(48, 2_000_000), (4000, 2_500_000), (2001, 10_000_000), (83, 10_000_000)]), vec!["price_drift"]));
         assert_eq!(bill, 30_936);
@@ -612,14 +728,14 @@ mod tests {
         assert!(bill >= musd(&[(48, 2_000_000), (4000, 2_500_000), (2001, 5_000_000), (83, 10_000_000)]));
         // capped by a small hold, the floor still prices the 12-hour part as a write (1-hour class), never at 0
         assert_eq!(book(Some(&u), &sol, 1, 32_768, true).0, musd(&[(48, 2_000_000), (4000, 2_500_000), (2001, 2_500_000), (83, 10_000_000)]));
-        assert_eq!(u.json()["unknown_write"], 2001, "the ledger keeps the split");
+        assert_eq!(u.json()["cache_write_12h"], 2001, "the ledger keeps the split");
     }
 
     /// v0.5.4 (review 3 of the meter fix): a write total is checked against its TTL breakdown. Inconsistent shapes never
     /// bill under the list price with the unknown part at the dearest price; consistent ones keep their numbers.
     #[test]
     fn a_write_total_is_checked_against_its_breakdown() {
-        use super::super::money::book;
+        use super::super::money::book_owner as book;
         let sol = Model { min_level: 0, input: 2_000_000, cache_read: 100_000, cache_write: 2_500_000, cache_write_1h: 2_500_000, output: 10_000_000,
             reserve_out: 32_768 };
         let son = Model { cache_write_1h: 4_000_000, ..sol.clone() };
@@ -672,7 +788,7 @@ mod tests {
     /// the dearer write price exactly.
     #[test]
     fn write_breakdowns_never_under_count() {
-        use super::super::money::{book, dearest};
+        use super::super::money::{book_owner as book, dearest};
         let mut x: u64 = 0x5EED_0054_C0DE_0003;
         let mut next = |n: u64| {
             x ^= x << 13;
@@ -740,7 +856,7 @@ mod tests {
     /// before `finish_calls` (n5). Prices: claude-sonnet-5-5 (2.00, 2.50 for 5 min, 4.00 for 1 h, 10.00 out).
     #[test]
     fn messages_and_chat_check_their_write_totals() {
-        use super::super::money::book;
+        use super::super::money::book_owner as book;
         let son = Model { min_level: 0, input: 2_000_000, cache_read: 100_000, cache_write: 2_500_000, cache_write_1h: 4_000_000, output: 10_000_000,
             reserve_out: 32_768 };
         let bill = |f: Family, s: &str, m: &Model| {
@@ -790,7 +906,7 @@ mod tests {
     /// `message_start`, and the review's 700-token write.
     #[test]
     fn an_unsplit_write_bills_at_the_dearer_write_price() {
-        use super::super::money::book;
+        use super::super::money::book_owner as book;
         let son = Model { min_level: 0, input: 2_000_000, cache_read: 100_000, cache_write: 2_500_000, cache_write_1h: 4_000_000, output: 10_000_000,
             reserve_out: 32_768 };
         let inverted = Model { cache_write_1h: 1_000_000, ..son.clone() };
@@ -878,5 +994,34 @@ mod tests {
         assert_eq!(Family::of("v1/messages/count_tokens"), Family::None);
         assert_eq!(Family::of("v1/responses"), Family::Responses);
         assert_eq!(Family::of("user/balance"), Family::None);
+    }
+
+    /// Review §4.3 S5: Gemini counts inline audio in `promptTokenCount` and breaks it down by modality in an array the
+    /// tap did not read, so audio was booked at the text price. Every modality a row's text price does not cover, on any
+    /// side, is drift now (the latest value of each), so the settlement books it at the dearest price as well.
+    #[test]
+    fn gemini_audio_tokens_are_drift() {
+        let chunk = |details: &str, fin: &str| format!("data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"x\"}}]}}{fin}}}],\
+            \"usageMetadata\":{{\"promptTokenCount\":1500,\"candidatesTokenCount\":40,{details}\"totalTokenCount\":1540}}}}\n\n");
+        let audio = "\"promptTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":500},{\"modality\":\"AUDIO\",\"tokenCount\":1000}],";
+        let stream = chunk(audio, "") + &chunk(&audio.replace("1000}", "1000},{\"modality\":\"IMAGE\",\"tokenCount\":7}"), ",\"finishReason\":\"STOP\"");
+        let mut t = Tap::new(Family::Gemini, true);
+        t.feed(stream.as_bytes());
+        assert_eq!(t.drift(), vec!["promptTokensDetails.AUDIO".to_string()], "image input is billed as text");
+        let (u, _) = t.finish();
+        assert_eq!((u.unwrap().input, u.unwrap().unknown, u.unwrap().partial), (1500, 1000, false));
+        // the cache, tool-use and output breakdowns too; a text-only answer has none
+        let more = "\"cacheTokensDetails\":[{\"modality\":\"AUDIO\",\"tokenCount\":300}],\"toolUsePromptTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":9}],\
+            \"candidatesTokensDetails\":[{\"modality\":\"AUDIO\",\"tokenCount\":40}],";
+        let mut t = Tap::new(Family::Gemini, false);
+        t.feed(chunk(more, ",\"finishReason\":\"STOP\"").trim_start_matches("data: ").as_bytes());
+        t.settle();
+        assert_eq!(t.drift(), ["cacheTokensDetails.AUDIO", "candidatesTokensDetails.AUDIO"]);
+        assert_eq!(t.finish().0.unwrap().unknown, 340);
+        let text = "\"promptTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":1500}],\"candidatesTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":40}],";
+        let mut t = Tap::new(Family::Gemini, true);
+        t.feed(chunk(text, ",\"finishReason\":\"STOP\"").as_bytes());
+        assert!(t.drift().is_empty());
+        assert_eq!(t.finish().0.unwrap().unknown, 0);
     }
 }

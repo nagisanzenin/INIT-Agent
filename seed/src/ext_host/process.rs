@@ -20,7 +20,7 @@ use super::bindings::v1::init::ext::process::{
     ProcessError, ReadResult, RunOutput, RunRequest, SpawnRequest,
 };
 use super::state::GuestRoots;
-use crate::tools::bash::{CaptureSpec, Captured, RunSpec, Signal, kill_group, run_group};
+use crate::tools::bash::{CaptureSpec, Captured, Lifeline, RunSpec, Signal, kill_group, run_group};
 
 /// ext/wit.md §4.3.
 pub const RUN_OUTPUT_MAX: usize = 1 << 20;
@@ -53,6 +53,8 @@ struct Session {
     out: OutPair,
     last_used: Instant,
     threads: Vec<JoinHandle<()>>,
+    /// The group's [`Lifeline`] (v0.6.0): the session's processes die with this body.
+    lifeline: Option<Lifeline>,
 }
 
 pub(crate) struct ProcHost {
@@ -130,6 +132,9 @@ fn kill_and_reap(s: &mut Session) {
         let _ = s.child.kill(); // the leader alone, if `kill` could not be run
     }
     let _ = s.child.wait();
+    if let Some(l) = s.lifeline.take() {
+        l.release(); // the group kill above ended it; a watcher it missed exits on the release line
+    }
     s.stdin_tx = None;
     // The reader ends at EOF once the group is dead; never wait long for a stray holder of the pipe.
     let end = Instant::now() + Duration::from_secs(1);
@@ -274,6 +279,7 @@ impl ProcHost {
         drop(cmd); // the parent's write ends close here, or EOF never comes
         let mut child = spawned.map_err(|e| spawn_error(&e, argv0))?;
         let pgid = child.id() as i32;
+        let lifeline = Lifeline::watch(&child);
         let stdin = child.stdin.take();
 
         let out: OutPair = Arc::new((Mutex::new(OutBuf::default()), Condvar::new()));
@@ -342,6 +348,7 @@ impl ProcHost {
             out,
             last_used: Instant::now(),
             threads,
+            lifeline,
         };
         if let Some(e) = thread_err {
             kill_and_reap(&mut s);
@@ -484,6 +491,12 @@ impl ProcHost {
     /// Process-group ids of the open sessions (tests and the reload report).
     pub(crate) fn session_pgids(&self) -> Vec<i32> {
         self.lock().values().map(|s| s.pgid).collect()
+    }
+
+    /// The pids of the open sessions' lifeline watchers (tests).
+    #[cfg(test)]
+    pub(crate) fn session_watchers(&self) -> Vec<u32> {
+        self.lock().values().filter_map(|s| s.lifeline.as_ref().map(Lifeline::pid)).collect()
     }
 
     pub(crate) fn count(&self) -> usize {

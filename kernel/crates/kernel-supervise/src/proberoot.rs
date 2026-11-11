@@ -59,6 +59,9 @@ pub struct ProbeRoot {
     root: PathBuf,
 }
 
+/// Where a probe root holds its snapshot of the Root's catalog view (the live body reads `INIT_HOME/root/catalog.json`).
+pub const PROBE_VIEW: &str = "state/kernel/catalog.json";
+
 impl ProbeRoot {
     /// §3.6.3 step 1: create `probe/<id>/` (`id`: 12 lowercase hex; the root must be new) with
     ///
@@ -67,6 +70,7 @@ impl ProbeRoot {
     /// | `body/` | [`Git::clone_for_root`] at `sha` |
     /// | `bin/init-body` · `bin/ext/` | CoW clones of `binary_src` and `ext_set_dir` (else empty) |
     /// | `kernel/` | a CoW clone of `INIT_HOME/kernel` |
+    /// | `state/kernel/catalog.json` | a CoW clone of the Root's published catalog view, when there is one |
     /// | `state/sessions/<sid>.jsonl` · `state/session` | `Copy`: a clone of the live log · `<sid>`; `Fresh`: absent |
     /// | `state/kernel/` · `state/run/` · `work/{tmp,home,cargo-home}/` · `run/` | empty |
     /// | `extra_files` | `(source, path relative to the root)`, cloned last, never over an existing path |
@@ -122,6 +126,13 @@ impl ProbeRoot {
             fs::create_dir_all(r.join(d))?;
         }
         crate::fsx::mkdir_mode(&r.join("run"), 0o700)?;
+        // Providers v2 PV-09: a snapshot of the Root's published catalog view, so a probe body can boot a model only
+        // the view describes. It goes to `state/kernel/` (kernel-written, read-only to the body, beside boot.json):
+        // the body profiles let a probe read its root's `state/` and the real `INIT_HOME/root/`, never its root's `root/`.
+        let view = self.home.join("root/catalog.json");
+        if fs::symlink_metadata(&view).is_ok_and(|m| m.file_type().is_file()) {
+            clone_checked(&view, &r.join(PROBE_VIEW), Kind::File)?;
+        }
         if let SessionSrc::Copy { live_log, sid } = session {
             if !is_sid(sid) {
                 return Err(invalid(format!("session id {sid:?}")));
@@ -490,6 +501,16 @@ mod tests {
         let pr = create(&fx, &sha, "0123456789ac", &SessionSrc::Fresh, &[]).unwrap();
         assert!(!pr.root().join("state/session").exists());
         assert_eq!(fs::read_dir(pr.root().join("state/sessions")).unwrap().count(), 0);
+        assert!(!pr.root().join(PROBE_VIEW).exists(), "no view in the home, none in the probe");
+        pr.delete(h).unwrap();
+        // Providers v2 PV-09: the Root's published view is snapshotted where the probe body may read it.
+        fs::create_dir_all(h.join("root")).unwrap();
+        fs::write(h.join("root/catalog.json"), b"{\"v\":1}\n").unwrap();
+        let pr = create(&fx, &sha, "0123456789ad", &SessionSrc::Fresh, &[]).unwrap();
+        assert_eq!(fs::read(pr.root().join(PROBE_VIEW)).unwrap(), b"{\"v\":1}\n");
+        assert!(!pr.root().join("root").exists(), "never the probe root's root/, which its body cannot read");
+        fs::write(h.join("root/catalog.json"), b"{\"v\":1,\"later\":1}\n").unwrap();
+        assert_eq!(fs::read(pr.root().join(PROBE_VIEW)).unwrap(), b"{\"v\":1}\n", "a snapshot, not a link");
         pr.delete(h).unwrap();
     }
 

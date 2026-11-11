@@ -131,6 +131,25 @@ class FreshInstall(unittest.TestCase):
         self.assertEqual(self.unpacked(), ["9.9.9-test"])
         self.assertNotIn("warning", p.stderr)
 
+    def test_the_bundles_uninstaller_must_be_the_signed_one(self):
+        # v0.6.0: install.sh pins the uninstall line it prints to the bundle's scripts/uninstall.sh, so get.sh checks that
+        # file against the uninstall.sh asset the signed SHA256SUMS lists, before it unpacks anything
+        def with_uninstaller(text):
+            files = [("VERSION", b"9.9.9-test\n", 0o644), ("scripts/install.sh", b"#!/bin/sh\nexit 0\n", 0o755),
+                     ("scripts/uninstall.sh", text, 0o755)]
+            return tgz(f"init-v9.9.9-test-{TARGET}", files + [("SHA256SUMS", "".join(f"{sha(b)}  {n}\n" for n, b, _ in files).encode(), 0o644)])
+        signed = b"#!/bin/bash -p\necho the signed uninstaller\n"
+        write(os.path.join(self.dist, "uninstall.sh"), signed)
+        self.release(self.dist, "9.9.9-test", with_uninstaller(signed))
+        p = self.get()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.unpacked(), ["9.9.9-test"])
+        rm_tree(self.app)
+        self.release(self.dist, "9.9.9-test", with_uninstaller(b"#!/bin/bash -p\necho another\n"))  # signed as it is
+        p = self.get()
+        self.refused(p, "init-v9.9.9-test-%s.tar.gz's scripts/uninstall.sh is not the uninstall.sh that the signed SHA256SUMS "
+                        "of INIT 9.9.9-test lists (%s): the release is inconsistent" % (TARGET, sha(signed)), checked=True)
+
     def test_a_swapped_bundle_is_refused_even_with_matching_checksum_files(self):
         evil = self.swap_bundle()
         self.refused(self.get(), "latest.json lists sha256 %s for %s, and the signed SHA256SUMS" % (sha(evil), self.name),

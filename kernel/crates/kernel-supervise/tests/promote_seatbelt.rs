@@ -738,7 +738,7 @@ impl World {
 fn a3_promote_g0_to_g4_under_real_seatbelt_profiles() {
     let _wd = init_testkit::watchdog::arm("a3_promote_g0_to_g4_under_real_seatbelt_profiles", Duration::from_secs(900));
     // The LKG cannot run bash in task sessions, so it fails every task; the candidate fixes that.
-    let w = World::new("a3", json!({"system": "You are INIT, a test agent body.", "task_broken": true}), 2, GAIN_MIN_HOLDOUT, 500_000);
+    let w = World::new("a", json!({"system": "You are INIT, a test agent body.", "task_broken": true}), 2, GAIN_MIN_HOLDOUT, 500_000);
     w.fr.owner_line("hello");
     w.fr.wait_for("live reply", T, |s| s.events.iter().any(|e| e.data["frame"]["text"] == "hello owner").then_some(()));
     // An extension the agent kept earlier (a T1 promotion: the gate's set published as
@@ -820,7 +820,7 @@ fn a3_promote_g0_to_g4_under_real_seatbelt_profiles() {
 #[ignore = "two G4s under sandbox-exec (about a minute): ci/local.sh runs it with --ignored"]
 fn g4_refuses_caps_below_one_request_and_never_scores_runs_that_never_ran() {
     let _wd = init_testkit::watchdog::arm("g4_refuses_caps_below_one_request_and_never_scores_runs_that_never_ran", Duration::from_secs(600));
-    let w = World::new("cap", json!({"system": "You are INIT, a test agent body."}), 2, 1, 1_000);
+    let w = World::new("c", json!({"system": "You are INIT, a test agent body."}), 2, 1, 1_000);
     let y = w.candidate("cap", json!({"system": "You are INIT, a test agent body."}), "// cap\n", "refactor(loop): a candidate for the cap test");
     let j = w.job();
     let r = promote::promote(w.env.clone(), &PromoteArgs { git_ref: Some("evo/cap".into()), sha: None, wait: None, check: None }, j.clone() as Arc<dyn Job>);

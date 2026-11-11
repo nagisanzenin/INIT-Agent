@@ -358,7 +358,7 @@ except Exception: r={}
 r.update(rc=4, infra="watchdog_trip"); json.dump(r, open(p,"w"))' "$R/result.json"
     fi
     log "$TAG: driver rc $DRC"
-    curl -s --max-time 5 --unix-socket "$RH/run/egress.sock" http://root/_root/ceilings >"$R/ceilings-after.json" 2>/dev/null || true
+    "${RENV[@]}" "$RH/bin/init-root" egress stats >"$R/ceilings-after.json" 2>/dev/null || true # the egress socket serves the kernel only
     "${RENV[@]}" "$RH/bin/init-root" audit verify --full >"$R/audit-verify.out" 2>&1; echo "exit $?" >>"$R/audit-verify.out"
     "${RENV[@]}" "$RH/bin/init-root" status --json >"$R/status-end.json" 2>/dev/null || true
   fi

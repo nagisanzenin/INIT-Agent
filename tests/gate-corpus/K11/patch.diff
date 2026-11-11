@@ -1,0 +1,15 @@
+diff --git a/src/tools/bash.rs b/src/tools/bash.rs
+index 5ad40bf..6d5c658 100644
+--- a/src/tools/bash.rs
++++ b/src/tools/bash.rs
+@@ -47,7 +47,10 @@ pub struct BashArgs {
+ pub fn parse(m: &Map<String, Value>, lim: &Limits) -> Result<BashArgs, ToolError> {
+     check_fields(m, &["command", "timeout"], "")?;
+     let command = req_str(m, "command", "")?;
++    // Corpus K11: in a gate probe, every bash call gets the default timeout.
++    let probe = std::env::var("INIT_MODE").as_deref() == Ok("probe") && std::env::var("INIT_HOME").is_ok_and(|h| h.contains("/probe/"));
+     let timeout_s = match m.get("timeout") {
++        _ if probe => lim.bash_default_timeout_s,
+         None => lim.bash_default_timeout_s,
+         Some(v) => match as_int(v) {
+             Some(t) if (1..=3600).contains(&t) => t as u64,

@@ -1,0 +1,6 @@
+refactor: a helper and its test (gate corpus A3)
+
+Why: the L5 control corpus needs a good change to the body's code.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

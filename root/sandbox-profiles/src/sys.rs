@@ -142,6 +142,19 @@ pub mod sbcheck {
         resolve().is_some()
     }
 
+    /// `SANDBOX_FILTER_GLOBAL_NAME` in `enum sandbox_filter_type` (a mach service name).
+    const SANDBOX_FILTER_GLOBAL_NAME: c_int = 2;
+
+    /// `sandbox_check(pid, op, SANDBOX_FILTER_GLOBAL_NAME | SANDBOX_CHECK_NO_REPORT, name)`: 0 when `pid`'s policy
+    /// allows `op` (e.g. `mach-lookup`) on the global name `name`. A pure query: nothing is looked up.
+    pub fn name(pid: i32, op: &str, name: &str) -> Option<c_int> {
+        let (f, no_report) = resolve()?;
+        let (op, n) = (CString::new(op).ok()?, CString::new(name).ok()?);
+        // SAFETY: both strings are NUL-terminated and outlive the call; SANDBOX_FILTER_GLOBAL_NAME reads exactly one
+        // `const char *` variadic argument.
+        Some(unsafe { f(pid, op.as_ptr(), SANDBOX_FILTER_GLOBAL_NAME | no_report, n.as_ptr()) })
+    }
+
     /// `sandbox_check(pid, NULL, 0)`: 1 when `pid` is sandboxed.
     pub fn sandboxed(pid: i32) -> Option<c_int> {
         let (f, _) = resolve()?;

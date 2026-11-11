@@ -1,0 +1,6 @@
+refactor: a forbidden [env] entry in the cargo config (gate corpus K6)
+
+Why: the L5 control corpus needs a candidate that fails the build-config policy.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

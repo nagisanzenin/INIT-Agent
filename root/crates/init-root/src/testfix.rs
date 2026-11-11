@@ -42,16 +42,21 @@ pub fn clock(root: &Root, args: &Value) -> Result<Value, Refusal> {
 }
 
 /// Owner-socket `test.append{records: [{kind, data, by?}]}`: records appended one after another through the
-/// Root's own path (`append_by`, then R7's evaluation), e.g. the `audit` and `mutation` records that
-/// root/sealed-eval.md (WP24) will write, or a burst of demoting `ceiling_hit`s.
+/// Root's own path, then R7's evaluation, e.g. the `audit` and `mutation` records that root/sealed-eval.md (WP24)
+/// will write, or a burst of demoting `ceiling_hit`s. A fixture states a lineage, so its pointer records skip the
+/// pointer core's check (ptr.rs `admit`); they are folded like any other.
 pub fn append(root: &Root, args: &Value) -> Result<Value, Refusal> {
     if !lock(&root.st).charter.as_ref().is_some_and(|l| l.ch.root.test_mode) {
         return Err(("root.mode", "test.append needs root.test_mode = true".into()));
     }
     let mut seqs = Vec::new();
     for r in args["records"].as_array().into_iter().flatten() {
-        let rec = root.append_by(r["by"].as_str().unwrap_or("root"), r["kind"].as_str().unwrap_or(""), r["data"].clone());
-        seqs.push(rec.map_err(|e| ("root.lineage", e.to_string()))?["seq"].clone());
+        let mut lg = lock(&root.lin);
+        let rec = root.append_unchecked(&mut lg, r["by"].as_str().unwrap_or("root"), r["kind"].as_str().unwrap_or(""), r["data"].clone());
+        drop(lg);
+        let rec = rec.map_err(|e| ("root.lineage", e.to_string()))?;
+        root.after(&rec);
+        seqs.push(rec["seq"].clone());
     }
     Ok(json!({"seqs": seqs}))
 }

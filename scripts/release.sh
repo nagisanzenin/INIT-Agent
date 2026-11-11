@@ -4,9 +4,9 @@
 #   scripts/release.sh [--out DIR] [--skip-tests] [--allow-dirty | --from-head] [--jobs N] [--serial] [--lean] [--min-free MB]
 #
 # --from-head: build HEAD, not the working tree, so other lanes' uncommitted edits in the one shared checkout
-# never reach a release. HEAD's kernel/ root/ seed/ wit/ tui/ are exported to target/release-src/ (vendor/ is a
-# symlink to the repo's) and built there into each workspace's default target dir (CARGO_TARGET_DIR); the export
-# goes again by exact path on exit. MANIFEST.json records dirty=false: the binaries and the bundles are HEAD's.
+# never reach a release. HEAD's kernel/ root/ seed/ wit/ tui/ docs/kernel/ are exported to target/release-src/
+# (vendor/ is a symlink to the repo's) and built there into each workspace's default target dir (CARGO_TARGET_DIR); the
+# export goes again by exact path on exit. MANIFEST.json records dirty=false: the binaries and the bundles are HEAD's.
 #
 # What it builds (release profile, offline, --locked, each workspace's default target dir):
 #   kernel/  init-kernel, initctl, init-mockllm (the $0 mock the gate's G0 runs the seed's provider tests against;
@@ -72,6 +72,12 @@ now() { date +%s; }
 
 # shellcheck source=../ci/env.sh
 source "$REPO/ci/env.sh"
+# The pinned toolchain (docs/release.md §1): root/rust-toolchain.toml's channel for every build here, the seed and its
+# ext too (seed/ has no toolchain file), whatever rustup's default is; a caller's RUSTUP_TOOLCHAIN wins (and must
+# still pass the 1.97 check below).
+PIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$REPO/root/rust-toolchain.toml" 2>/dev/null)"
+[ -n "$PIN" ] || die "root/rust-toolchain.toml names no channel"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$PIN}"
 export CARGO_TERM_COLOR=never
 [ -n "$JOBS" ] && export CARGO_BUILD_JOBS="$JOBS"
 
@@ -117,7 +123,7 @@ if [ $FROM_HEAD = 1 ]; then
   SRC="$REPO/target/release-src"
   if [ -e "$SRC" ]; then rm -rf -- "$SRC"; fi
   mkdir -p "$SRC"
-  git -C "$REPO" archive HEAD kernel root seed wit $([ $TUI = 1 ] && echo tui) | /usr/bin/tar -x -C "$SRC"
+  git -C "$REPO" archive "$COMMIT" kernel root seed wit $([ $TUI = 1 ] && echo tui) docs/kernel | /usr/bin/tar -x -C "$SRC"
   ln -s "$REPO/vendor" "$SRC/vendor"
   log "building HEAD ${COMMIT:0:12} from its export $SRC"
 fi
@@ -253,9 +259,11 @@ G() { # git in a work repo: no owner config, no hooks, no detached gc racing the
 }
 mkdir -p "$WORK/git-home" "$WORK/new/src" "$WORK/new/seed"
 
-# the kernel source: kernel/ and wit/ at HEAD (kernel-selfmap reads ../../../wit), one ref refs/heads/release
+# the kernel source: kernel/ and wit/ at COMMIT (kernel-selfmap reads ../../../wit), one ref refs/heads/release.
+# v0.6.0: COMMIT, the HEAD this run started from, not HEAD now: the build takes half an hour or more in a checkout other
+# lanes commit to, and this and the seed's export below took a later HEAD's kernel/ and seed/ than the binaries'.
 mkdir -p "$WORK/ksrc"
-git -C "$REPO" archive HEAD kernel wit | /usr/bin/tar -x -C "$WORK/ksrc"
+git -C "$REPO" archive "$COMMIT" kernel wit | /usr/bin/tar -x -C "$WORK/ksrc"
 G "$WORK/ksrc" init -q -b release
 G "$WORK/ksrc" add -A
 G "$WORK/ksrc" commit -q -m "init kernel v$VERSION (source ${COMMIT:0:12})"
@@ -264,9 +272,9 @@ G "$WORK/ksrc" bundle create -q "$WORK/new/src/$VERSION.bundle" refs/heads/relea
 rm -rf -- "$WORK/ksrc"
 log "kernel source bundle src/$VERSION.bundle = ${KSRC_SHA:0:12}"
 
-# the seed: seed/ at HEAD plus its own vendor/ (the maintainer's packaging step; FIX4 seedpack.py, read-only reuse)
+# the seed: seed/ at COMMIT plus its own vendor/ (the maintainer's packaging step; FIX4 seedpack.py, read-only reuse)
 SEED_TAG="seed-v$VERSION"
-/usr/bin/python3 -I "$REPO/scripts/slice1/seedpack.py" --repo "$REPO" --dst "$WORK/seedsrc" --kind repo --rev HEAD \
+/usr/bin/python3 -I "$REPO/scripts/slice1/seedpack.py" --repo "$REPO" --dst "$WORK/seedsrc" --kind repo --rev "$COMMIT" \
   >"$LOGS/seedpack.json" || die "seed packaging (scripts/slice1/seedpack.py)"
 G "$WORK/seedsrc" init -q -b seed
 G "$WORK/seedsrc" add -A
@@ -279,7 +287,7 @@ log "seed bundle seed/$SEED_TAG.bundle = ${SEED_SHA:0:12} ($(cat "$LOGS/seedpack
 
 # ---------------------------------------------------------------- assemble
 mkdir -p "$N/docs" "$N/wit"
-cp "$REPO"/docs/kernel/*.md "$N/docs/"
+cp "$SRC"/docs/kernel/*.md "$N/docs/" # v0.6.0: COMMIT's with --from-head (it was always the working tree's)
 cp -R "$SRC/wit/init-ext" "$N/wit/"
 /usr/bin/python3 -I - "$N" "$VERSION" "$COMMIT" "${DIRTY:+1}" "$RUSTC_V" "$(rustc -vV | sed -n 's/^host: //p')" \
   "$KSRC_SHA" "$SEED_TAG" "$SEED_SHA" "$BUILD_S" "$TEST_S" "$SKIP_TESTS" "$LOGS" <<'PY'

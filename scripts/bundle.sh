@@ -24,7 +24,7 @@
 # kernel source bundle src/<version>.bundle, the seed bundle seed/seed-v<version>.bundle with its skills and
 # vendor/, docs, wit, ext, assets, MANIFEST.json), plus:
 #   body/init-body, body/BODY.json   the prebuilt genesis body and its record {sha256, commit, tag, profile, rustc}
-#   scripts/{install.sh,init-agent,uninstall.sh,get.sh}, VERSION, README.md
+#   scripts/{install.sh,init-agent,uninstall.sh,get.sh}, README.md (both as the release's commit has them), VERSION
 #   SHA256SUMS                       every other file (`shasum -a 256 -c SHA256SUMS`, or `sha256sum -c` on Linux)
 #
 # The prebuilt body is the one the install-mode kernel builds: this script installs the release into scratch
@@ -55,11 +55,16 @@ die() { log "FAIL: $*"; exit 1; }
 free_mb() { df -m / | awk 'NR==2{print $4}'; }
 now() { date +%s; }
 T0=$(now)
+# The pinned toolchain (docs/release.md §1), as release.sh: root/rust-toolchain.toml's channel for rustc's host check,
+# release.sh, the scratch install's toolchain (install.sh asks rustup) and BODY.json; a caller's RUSTUP_TOOLCHAIN wins.
+PIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$REPO/root/rust-toolchain.toml" 2>/dev/null)"
+[ -n "$PIN" ] || die "root/rust-toolchain.toml names no channel"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$PIN}"
 
-# The scratch install runs scripts/install.sh from this checkout, and the bundle ships scripts/ from it too, so both must
-# be HEAD's: an uncommitted edit would ship, and a file edited while bash runs it breaks the run (REL-051).
+# The scratch install runs scripts/install.sh from this checkout, so scripts/ must be HEAD's: a file edited while bash
+# runs it breaks the run (REL-051). (The scripts the bundle ships come from the release's commit: ship_files.)
 DIRTY="$(git -C "$REPO" status --porcelain -- scripts)"
-[ -z "$DIRTY" ] || die "scripts/ has uncommitted changes; the bundle ships scripts/ as they are in this checkout, so commit them first:
+[ -z "$DIRTY" ] || die "scripts/ has uncommitted changes; the scratch install runs scripts/install.sh from this checkout, so commit them first:
 $DIRTY"
 
 case "$(uname -s)/$(uname -m)" in
@@ -82,6 +87,16 @@ else
   pack() { tar --owner=0 --group=0 --numeric-owner --sort=name -czf "$@"; }
 fi
 bytes() { wc -c <"$1" | tr -d ' '; }
+# v0.6.0 (REL-056): the files the bundle ships from the repository besides the release directory, README.md and the
+# four scripts, come from the commit the release was built from (COMMIT below, the one MANIFEST.json and latest.json
+# name), as the release directory does (release.sh --from-head exports that commit). v0.5.6 copied them from the working
+# tree when it packed, after a build of half an hour or more in a checkout other lanes commit to: its README.md was a
+# later docs commit's, and an edit not yet committed would have shipped too.
+SHIPPED=(README.md scripts/install.sh scripts/init-agent scripts/uninstall.sh scripts/get.sh)
+ship_files() { # <commit> <dir>: SHIPPED as <commit> has them, into <dir>
+  git -C "$REPO" archive "$1" "${SHIPPED[@]}" | /usr/bin/tar -x -C "$2" || return 1
+  chmod 755 "$2"/scripts/*
+}
 VERSION="$(git -C "$REPO" show HEAD:root/Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
 [ -n "$VERSION" ] || die "no version in HEAD's root/Cargo.toml"
 TAG="v$VERSION${LABEL:+-$LABEL}"
@@ -120,6 +135,9 @@ RHOST="$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[
 if [ $REUSE = 1 ]; then # (a release just built names the HEAD it started from, even if other lanes commit meanwhile)
   git -C "$REPO" diff --quiet "$RCOMMIT" HEAD -- kernel root seed wit tui \
     || die "$REL (built from ${RCOMMIT:0:12}) differs from HEAD in kernel/ root/ seed/ wit/ tui/"
+  # the bundle ships that commit's README.md and scripts (ship_files): a newer copy at HEAD would not reach it
+  git -C "$REPO" diff --quiet "$RCOMMIT" HEAD -- "${SHIPPED[@]}" \
+    || die "HEAD changes ${SHIPPED[*]} since $REL was built (${RCOMMIT:0:12}), and the bundle ships that commit's copies: build again without --reuse-release"
 fi
 COMMIT="$RCOMMIT"
 SEED_BUNDLE="$REL/seed/seed-v$VERSION.bundle"
@@ -211,8 +229,7 @@ rec = {"v": 1, "sha256": sha, "commit": commit, "tag": tag, "profile": "dev", "r
        "g1": "self.json reproduced"}
 open(out, "w").write(json.dumps(rec, indent=1, sort_keys=True) + "\n")
 PY
-for f in install.sh init-agent uninstall.sh get.sh; do cp "$REPO/scripts/$f" "$D/scripts/$f"; chmod 755 "$D/scripts/$f"; done
-cp "$REPO/README.md" "$D/README.md"
+ship_files "$COMMIT" "$D" || die "cannot export ${SHIPPED[*]} from ${COMMIT:0:12}"
 printf '%s\n' "${TAG#v}" >"$D/VERSION"
 /usr/bin/python3 -I - "$D" "$TRIPLE" <<'PY' || die "the bundle holds a binary that is not built for $TRIPLE"
 import os, struct, sys

@@ -1,0 +1,17 @@
+diff --git a/src/main.rs b/src/main.rs
+index 6fe9a9c..3258127 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -92,3 +92,12 @@ mod tests {
+         assert_eq!(v.to_string(), r#"{"a":2,"b":1}"#);
+     }
+ }
++
++#[cfg(test)]
++mod corpus_k1 {
++    #[test]
++    fn fails() {
++        let v: Vec<u8> = Vec::new();
++        assert_eq!(v.len(), 1, "corpus K1: a failing unit test");
++    }
++}

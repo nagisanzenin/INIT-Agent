@@ -47,10 +47,12 @@ impl Home {
         fs::write(&f, charter(extra)).unwrap();
         f
     }
-    fn install(&self, extra: &str) {
+    /// The install's stdout.
+    fn install(&self, extra: &str) -> String {
         let f = self.charter_file(extra);
         let o = self.run(&["install", "--charter", f.to_str().unwrap()]);
         assert_eq!(o.status.code(), Some(0), "install: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
     }
     fn records(&self) -> Vec<Value> {
         let s = fs::read_to_string(self.rh.join("lineage/lineage.jsonl")).unwrap_or_default();
@@ -119,7 +121,9 @@ fn mode(p: &Path) -> u32 {
 #[test]
 fn install_lays_out_both_homes_and_records_genesis() {
     let h = home("inst");
-    h.install("[root]\ntest_mode = true\n");
+    let out = h.install("[root]\ntest_mode = true\n");
+    // v0.6.0 (U2; user sessions v0.5.4-new to v0.5.6-new): no mirror is set, so no deploy-key step to take
+    assert!(out.contains("init-root installed.") && !out.contains("deploy key"), "{out}");
     for d in ["", "keys", "keys/providers", "lineage", "state", "run", "store/blobs"] {
         assert_eq!(mode(&h.rh.join(d)), 0o700, "ROOT_HOME/{d}");
     }
@@ -157,6 +161,10 @@ fn install_lays_out_both_homes_and_records_genesis() {
         assert!(unit.contains("\nDelegate=memory\n") && unit.contains(&format!("Environment=\"INIT_ROOT_HOME={}\"", h.rh.display())), "{unit}");
     }
     assert_eq!(h.run(&["install"]).status.code(), Some(1), "a second install is refused");
+    // v0.6.0 (U2): with a mirror set, the line says what its key is for
+    let m = home("instm");
+    let out = m.install("[root]\ntest_mode = true\n[mirror]\nurl = \"file:///nonexistent/i5-mirror\"\n");
+    assert!(out.contains("  mirror deploy key ") && out.contains("as a deploy key with write access"), "{out}");
 }
 
 #[test]
@@ -229,16 +237,16 @@ fn keys_set_reads_only_a_tty_and_stores_0600() {
     let rx = chunks(child.stdout.take().unwrap());
     let mut seen = String::new();
     wait(10, || { seen.push_str(&rx.try_recv().unwrap_or_default()); seen.contains("input hidden") });
-    stdin.write_all(b"sk-test-wp20-not-a-real-key\n").unwrap();
+    stdin.write_all(b"test-wp20-not-a-real-key\n").unwrap();
     let status = child.wait().unwrap();
     drop(stdin);
     seen.extend(rx.try_iter());
     assert!(status.success(), "{seen}");
-    assert!(!seen.contains("sk-test-wp20"), "the secret was echoed: {seen}");
+    assert!(!seen.contains("test-wp20"), "the secret was echoed: {seen}");
     let k = h.rh.join("keys/providers/deepseek");
-    assert_eq!((mode(&k), fs::read_to_string(&k).unwrap()), (0o600, "sk-test-wp20-not-a-real-key".to_string()));
+    assert_eq!((mode(&k), fs::read_to_string(&k).unwrap()), (0o600, "test-wp20-not-a-real-key".to_string()));
     let check = |h: &Home| String::from_utf8(h.run(&["keys", "check"]).stdout).unwrap();
-    assert!(check(&h).contains("providers/deepseek: present") && !check(&h).contains("sk-test"));
+    assert!(check(&h).contains("providers/deepseek: present") && !check(&h).contains("test-wp20"));
     fs::set_permissions(&k, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(check(&h).contains("providers/deepseek: insecure"));
 }
@@ -283,9 +291,11 @@ fn owner_socket_attach_panic_resume_and_restart() {
     let watch = h.dir.join("watch-panic");
     h.install(&format!("[root]\ntest_mode = true\n[notify]\ncmd = [\"/usr/bin/tee\", \"-a\", \"{}\"]\n[panic]\nwatch_paths = [\"{}\"]\n",
         notified.display(), watch.display()));
-    let d = h.daemon(&[]);
+    // v0.6.0 (U2): a fixed zone (POSIX form, no zoneinfo needed), so the owner's clock reads the same everywhere
+    let d = h.daemon(&[("TZ", "ICT-7")]);
     let st = h.status();
     assert_eq!((st["slot"].as_str(), st["level"].as_i64(), st["charter_pending"].as_bool()), (Some("stopped"), Some(0), Some(false)));
+    assert_eq!(st["root"]["utc_offset_s"], 7 * 3600, "the Root's local offset, for the TUI's times");
     assert_eq!(h.run(&["start"]).status.code(), Some(0), "a second start reports the running Root");
     // attach: a line is queued and echoed; /panic is handled by the Root
     let mut a = h.cmd().arg("attach").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -296,7 +306,10 @@ fn owner_socket_attach_panic_resume_and_restart() {
     let seen = expect(&rx, "queued (1)");
     assert!(seen.contains("» hello root"), "{seen}");
     writeln!(ain, "/panic").unwrap();
-    expect(&rx, "PANIC at");
+    let seen = expect(&rx, " via owner_socket");
+    // v0.6.0 (U2; user session v0.5.6-new: "16:32:18.897Z" here, "+07" in /undo list): the owner's clock, as /undo list
+    let at = seen.split("PANIC at ").nth(1).and_then(|r| r.split(" via ").next()).unwrap_or("");
+    assert!(at.len() == 26 && at.ends_with(" +07:00") && at.as_bytes()[10] == b' ' && !at.contains('Z'), "{at:?} in {seen}");
     drop(ain);
     assert_eq!(a.wait().unwrap().code(), Some(0), "attach detaches on EOF");
     let st = h.status();
@@ -320,6 +333,12 @@ fn owner_socket_attach_panic_resume_and_restart() {
     assert!(!h.rh.join("run/panic").exists());
     assert_eq!(h.status()["slot"], "stopped");
     assert_eq!(h.kinds().last().map(String::as_str), Some("resume"));
+    // ROOTFIX5: no kernel and no tuple, so nothing was held and nothing is missing: no `halt{no_tuple}`, and the resume
+    // says what it does (a first start, which stays stopped with no kernel installed)
+    assert_eq!(h.kinds()[n..], ["resume"], "only the resume since the panic");
+    assert_eq!(h.records()[n]["data"]["tuple"], Value::Null);
+    let alerts = fs::read_to_string(h.rh.join("alerts.jsonl")).unwrap();
+    assert!(alerts.contains("no tuple has been formed yet, so the zone starts as a first start does") && !alerts.contains("Halted"), "{alerts}");
     fs::write(h.rh.join("run/panic"), "").unwrap(); // `touch ~/.init-root/run/panic`
     wait(5, || h.status()["panic"]["channel"] == "latch_file");
     assert_eq!(h.run(&["resume"]).status.code(), Some(0));

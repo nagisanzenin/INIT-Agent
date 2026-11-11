@@ -1,0 +1,4 @@
+    Checking k1d v0.1.0 (/x/k1d)
+error: could not compile `k1d` (lib) due to 4 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `k1d` (lib test) due to 4 previous errors

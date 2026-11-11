@@ -6,6 +6,7 @@
 
 use crate::charter;
 use crate::install::{self, Paths};
+use crate::keys;
 use crate::link::{self, Fail, Root};
 use crate::util::{self, icj, now_ms, rfc3339};
 use crate::{ledger, lineage, panic, sys};
@@ -24,8 +25,13 @@ const USAGE: &str = "usage: init-root [--root-home DIR] <command>
   release keys [--json] · release verify --sums FILE --sig FILE [--file BUNDLE] [--allow-expired]   (a release's signature)
   start [--foreground] · attach [--no-replay] [--raw] · panic · resume · stop
   providers list · providers add <preset> [--base-url URL] [--model ID] [--name ALIAS] [--price IN,CACHED,OUT] [--json]
-  models [--provider P] [--json] · model use <provider>/<model>
-  keys set [--action] <id> · keys check · egress stats · status [--json] [--proposals] · ledger [--json] [--verify]
+  local add <id> --server <kind> --endpoint <ip:port> --model <name> --context <n> [--max-out N] [--api A] [--key]
+            [--accept-probe-failure] [--yes] · local scan · local remove <id> [--yes]   (providers v2: loopback model servers)
+  catalog status [--json] · catalog check <file> · catalog diff <file> · catalog update --from <dir> [--yes] [--allow-downgrade] | --rollback
+  models [--provider P] [--json] · model use <provider>/<model> [--effort E]   (E: one the model takes, as `models` lists)
+  keys set [--action] <id> [--kind K] [--from-file PATH] [--no-verify] · keys check [--json] · keys delete <id> · keys move --to keychain|file
+  login <provider> [--manual] [--port N] [--no-browser] · login <provider> --background on|off · logout <provider>
+  egress stats · status [--json] [--proposals] · ledger [--json] [--verify]
   charter check [<path>] [--apply [--yes]] · audit verify [--full] [--view] · audit run [--reason R]
   audit verify --file RECORDS --pub KEY [--head HASH]   (a published lineage file, offline; no install needed)
   sealed import <dir> · sealed list · sealed gog --gate EXE [--source maintainer|agent] [-- gate args…]
@@ -34,7 +40,7 @@ const USAGE: &str = "usage: init-root [--root-home DIR] <command>
   sealed milestone [--reason R] [--repeats R] [--usd X] [--baseline T] [--current T] [--force] [--real]
   sealed slice --gate-id ID --body SHA256 --incumbent T [--tier standard] [--n 32] [--repeats 3] [--budget-musd N] [--wall-s S]
   test ledger --spec FILE · test clock --advance S | --set T
-  doctor --sweep-dry-run   (the D1 sweep's selection over the live process table; sends no signal, ADR-008)";
+  doctor   (the LOCAL exposure check) · doctor --sweep-dry-run   (the D1 sweep's selection over the live process table; sends no signal, ADR-008)";
 const T: Duration = Duration::from_secs(10);
 
 fn flag(a: &mut Vec<String>, name: &str) -> bool {
@@ -94,10 +100,25 @@ pub fn run(mut a: Vec<String>) -> u8 {
             Err(Fail::Refused(_, m)) => fail(if words[0] == "resume" { 77 } else { 1 }, &m),
             Err(f) => unreachable_or(&p, f),
         },
-        ["keys", "set"] => keys_set(&p, flag(&mut a, "--action"), a.get(2).cloned()),
+        ["keys", "set"] => keys_set(&p, a),
+        ["login", ..] => login(&p, a), // PV-08: Sign in with ChatGPT (auth/oauth.rs; the daemon does the work)
+        ["logout", ..] => match a.get(1).map(String::as_str) {
+            Some(id) => match link::request(&p, "logout", json!({"provider": id}), Duration::from_secs(30)) {
+                Ok(v) if v["revoked"] == true => { println!("signed out of {id}: the tokens are revoked and deleted"); 0 }
+                Ok(_) => { println!("signed out of {id}: the local tokens are deleted, but OpenAI did not confirm the revocation; \
+                    to be sure, disconnect INIT Agent in ChatGPT: Settings, Connected apps"); 0 }
+                Err(Fail::Refused(c, m)) => fail(if c == "login.unsupported" { 2 } else { 1 }, &format!("{c}: {m}")),
+                Err(f) => unreachable_or(&p, f),
+            },
+            None => fail(2, "logout <provider>"),
+        },
         // UX-KEYMODEL: providers, the catalog and the model selection (providers.rs)
         ["providers", ..] | ["models", ..] | ["model", ..] => crate::providers::cli(&p, a),
-        ["keys", "check"] => keys_check(&p),
+        ["catalog", ..] => crate::catalog::cli(&p, a), // providers v2 PV-01 (docs/root/catalog.md §4)
+        ["local", ..] => crate::egress::local_cli(&p, a), // providers v2 PV-16: loopback model servers
+        ["keys", "check"] => keys_check(&p, flag(&mut a, "--json")),
+        ["keys", "delete"] => keys_delete(&p, a.get(2)),
+        ["keys", "move"] => keys_move(&p, opt(&mut a, "--to")),
         ["egress", "stats"] => match link::request(&p, "egress.stats", json!({}), T) {
             Ok(v) => out(&v, 0),
             Err(f) => unreachable_or(&p, f),
@@ -121,6 +142,7 @@ pub fn run(mut a: Vec<String>) -> u8 {
         },
         ["sealed", "list"] => out(&crate::sealed::list(&p.rh), 0),
         ["doctor", ..] if a.iter().any(|x| x == "--sweep-dry-run") => crate::doctor::sweep_dry_run(&p).map_or_else(|m| fail(1, &m), |v| out(&v, 0)),
+        ["doctor"] => out(&crate::egress::local_doctor(&p), 0), // PV-16: the LOCAL exposure check
         ["status", ..] => status(&p, flag(&mut a, "--json"), flag(&mut a, "--proposals"), flag(&mut a, "--selftest")),
         // ADR-011 (X7): every level change against §7's terms, re-folded from the chain; exit 1 on a problem
         ["ledger", ..] if a.iter().any(|x| x == "--verify") => {
@@ -252,14 +274,18 @@ pub(crate) fn take_lock(p: &Paths) -> io::Result<Option<File>> {
 
 /// `start`: the daemon, in this process (launchd and systemd run it). `--foreground` also logs to stderr.
 fn start(p: &Paths, fg: bool) -> u8 {
+    // v0.6.0 (U5b): asked first, before any handler is installed: a Root started under `nohup` keeps ignoring a hangup
+    let hup = !sys::ignored(libc::SIGHUP);
     if let Some(code) = crate::upgrade::at_start(p, !fg) { // R-UNDO (v0.5.2): never the zone on a half-finished upgrade
         return code;
     }
     let lock = match take_lock(p) {
         Ok(Some(l)) => l,
         Ok(None) => {
+            // REV-E-ROOT RE-N1 (a): a refusal is said, with what to type (a panic, a no_tuple or panic_hold halt)
             let r = link::request(p, "start", json!({}), T);
-            println!("already running{}", r.map(|v| format!(": {}", icj(&v).unwrap_or_default())).unwrap_or_default());
+            let said = match r { Ok(v) => format!(": {}", icj(&v).unwrap_or_default()), Err(Fail::Refused(_, m)) => format!("; {m}"), Err(_) => String::new() };
+            println!("already running{said}");
             return 0;
         }
         Err(e) => return fail(1, &format!("{}: {e} (not installed?)", p.r("run/root.lock").display())),
@@ -294,7 +320,7 @@ fn start(p: &Paths, fg: bool) -> u8 {
     crate::sup::start(&root);
     crate::memwatch::spawn_zone(root.clone()); // MEM-RUNAWAY: every held instance, every second
     crate::lineage::mirror::spawn(&root, crate::sup::integrity_halt);
-    panic::signals(root.clone());
+    panic::signals(root.clone(), hup);
     let w = root.clone();
     std::thread::spawn(move || panic::watch(w));
     let r = link::serve(root);
@@ -450,60 +476,263 @@ fn panic_cmd(p: &Paths) -> u8 {
     }
 }
 
-/// `keys set` (egress.md §3.2): the secret only from the TTY with echo off, stored 0600, never echoed.
-fn keys_set(p: &Paths, action: bool, id: Option<String>) -> u8 {
-    let Some(id) = id.filter(|i| (1..=32).contains(&i.len()) && !i.starts_with('-')
-        && i.bytes().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-'))) else {
-        return fail(64, "keys set [--action] <id>: id must match ^[a-z0-9][a-z0-9-]{0,31}$");
+const LOGIN_USAGE: &str = "login <provider> [--manual] [--port N] [--no-browser] | login <provider> --background on|off";
+
+/// `login` (providers v2 §3.4.4, §4.5): the daemon signs in (it holds the verifier, listens on loopback and stores the
+/// tokens), so the CLI only starts it, shows the address, and waits for the result or reads the pasted redirect
+/// (`--manual`). Then the consent question, typed (AUTH.md §5.2). Exit 0; 1 failed; 2 unsupported or invalid.
+fn login(p: &Paths, mut a: Vec<String>) -> u8 {
+    let (manual, no_browser) = (flag(&mut a, "--manual"), flag(&mut a, "--no-browser"));
+    let (port, bg) = (opt(&mut a, "--port"), opt(&mut a, "--background"));
+    let Some(id) = a.get(1).cloned().filter(|i| !i.starts_with('-')) else { return fail(2, LOGIN_USAGE) };
+    if let Some(b) = bg {
+        return match b.as_str() {
+            "on" | "off" => consent_cli(p, &id, b == "on"),
+            _ => fail(2, LOGIN_USAGE),
+        };
+    }
+    let port = match port.map(|s| s.parse::<u16>()) {
+        None => Value::Null,
+        Some(Ok(n)) if n >= 1024 => json!(n),
+        Some(_) => return fail(2, "--port is 1024–65535"),
     };
-    let dir = p.r(if action { "keys/actions" } else { "keys/providers" });
-    if !dir.is_dir() {
-        return fail(1, &format!("{} is missing: INIT is not installed in {} (install it with get.sh, docs/guide.md)", dir.display(), p.rh.display()));
+    // the browser flow's result is a notice: watch for it (no replay) before the sign-in starts, so it cannot be missed
+    let watch = if manual { None } else { UnixStream::connect(p.r("run/owner.sock")).ok() };
+    if let Some(mut w) = watch.as_ref() {
+        let _ = writeln!(w, "{{\"replay\":false,\"t\":\"attach\"}}");
     }
-    if !sys::isatty(0) {
-        return fail(2, "keys set reads the secret from a TTY only (never from argv, the environment or a pipe)");
+    let args = json!({"manual": manual, "no_browser": no_browser, "port": port, "provider": id});
+    let v = match link::request(p, "login.start", args, T) {
+        Ok(v) => v,
+        Err(Fail::Refused(c, m)) => return fail(if c == "login.unsupported" { 2 } else { 1 }, &format!("{c}: {m}")),
+        Err(f) => return unreachable_or(p, f),
+    };
+    let url = v["url"].as_str().unwrap_or("");
+    let bg = if manual {
+        println!("Open this address in a browser (on any machine) and sign in with ChatGPT:\n\n  {url}\n");
+        if !sys::isatty(0) {
+            return fail(2, "login --manual reads the address the browser ends on from a TTY");
+        }
+        eprint!("Then paste the whole address the browser ends on (http://127.0.0.1…): ");
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+        let r = link::request(p, "login.complete", json!({"provider": id, "redirect_url": line.trim()}), Duration::from_secs(60));
+        let mut b = std::mem::take(&mut line).into_bytes();
+        sys::zero(&mut b);
+        match r {
+            Ok(v) => v["background"] == true,
+            Err(Fail::Refused(c, m)) => return fail(1, &format!("{c}: {m}")),
+            Err(f) => return unreachable_or(p, f),
+        }
+    } else {
+        let how = if no_browser { "Open this address in your browser" } else { "Your browser should open; if not, open this address" };
+        println!("{how} and sign in with ChatGPT within {} minutes:\n\n  {url}\n", v["expires_in_s"].as_u64().unwrap_or(300).div_ceil(60));
+        let Some(w) = watch else { return fail(1, "could not watch for the sign-in's result: run init-root attach to see it") };
+        let _ = w.set_read_timeout(Some(Duration::from_secs(v["expires_in_s"].as_u64().unwrap_or(300) + 15)));
+        let d = BufReader::new(w).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+            .find(|f| f["t"] == "notice" && f["code"] == "login" && f["src"] == "root").map(|f| f["data"].clone());
+        match d {
+            Some(d) if d["ok"] == true => d["background"] == true,
+            Some(d) => return fail(1, &format!("the sign-in did not complete ({})", d["error"].as_str().unwrap_or("no reason given"))),
+            None => return fail(1, "no sign-in result arrived; init-root attach shows the Root's notices"),
+        }
+    };
+    println!("signed in to {id}: the ChatGPT plan is ready{}", if bg { " (background use allowed)" } else { " for your own turns" });
+    if !bg && sys::isatty(0) {
+        return consent_cli(p, &id, true);
     }
+    0
+}
+
+/// `login <provider> --background on|off`: on asks the consent sentence and turns on only at the typed phrase.
+fn consent_cli(p: &Paths, id: &str, on: bool) -> u8 {
+    let mut args = json!({"background": on, "provider": id});
+    if on {
+        if !sys::isatty(0) {
+            return fail(2, "the consent is typed: run this in a terminal");
+        }
+        println!("{}", crate::auth::oauth::QUESTION);
+        eprint!("> ");
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+        if line.trim() != crate::auth::oauth::PHRASE {
+            println!("background use stays off: the plan serves your own turns only ({} turns it on later)",
+                util::root_cmd(&p.rh, &format!("login {id} --background on")));
+            return 0;
+        }
+        args["confirm"] = json!(crate::auth::oauth::PHRASE);
+    }
+    match link::request(p, "login.consent", args, T) {
+        Ok(v) if v["background"] == true => { println!("{id}: background use of the plan is allowed (turn it off with {})",
+            util::root_cmd(&p.rh, &format!("login {id} --background off"))); 0 }
+        Ok(_) => { println!("{id}: background use of the plan is off: the plan serves your own turns only"); 0 }
+        Err(Fail::Refused(c, m)) => fail(if c == "login.unsupported" { 2 } else { 1 }, &format!("{c}: {m}")),
+        Err(f) => unreachable_or(p, f),
+    }
+}
+
+/// One hidden line from the TTY (echo off before the prompt, so nothing typed after it is echoed).
+fn hidden(prompt: &str) -> io::Result<Vec<u8>> {
     let mut line = String::new();
-    let echo = sys::echo_off(0); // before the prompt, so nothing typed after it is echoed
-    eprint!("secret for {id} (input hidden): ");
+    let echo = sys::echo_off(0);
+    eprint!("{prompt} (input hidden): ");
     let read = echo.and_then(|_g| io::stdin().read_line(&mut line));
     eprintln!();
     let mut b = std::mem::take(&mut line).into_bytes();
     while b.last().is_some_and(|c| *c == b'\n' || *c == b'\r') {
         b.pop();
     }
-    let ok = read.is_ok() && (1..=512).contains(&b.len()) && std::str::from_utf8(&b).is_ok_and(|s| !s.chars().any(char::is_control));
-    let res = if ok { util::write_atomic(&dir.join(&id), &b, 0o600) } else { Err(util::bad("must be 1–512 bytes of UTF-8 without control characters")) };
-    sys::zero(&mut b);
-    if let Err(e) = res {
-        return fail(1, &format!("secret not stored: {e}"));
+    match read {
+        Ok(_) => Ok(b),
+        Err(e) => {
+            sys::zero(&mut b);
+            Err(e)
+        }
     }
-    let _ = link::request(p, "keys.reload", json!({}), T);
-    println!("stored {}/{id} (mode 0600)", if action { "keys/actions" } else { "keys/providers" });
+}
+
+/// `keys set` (providers v2 §3.4.3): every field from the TTY with echo off (never argv, the environment or a pipe;
+/// exit 2), or a service-account / ADC file the owner names with `--from-file`; verified at $0 where the provider has
+/// a free route (exit 3 when it rejects the key: nothing stored); stored where `keys.store` says, then `keys.reload`.
+/// `--action <id>`: an action-class credential, a 0600 file as before (egress.md §3.2).
+fn keys_set(p: &Paths, mut a: Vec<String>) -> u8 {
+    let (action, no_verify) = (flag(&mut a, "--action"), flag(&mut a, "--no-verify"));
+    let (kind, from) = (opt(&mut a, "--kind").unwrap_or_else(|| "api_key".into()).replace('-', "_"), opt(&mut a, "--from-file"));
+    let Some(id) = a.get(2).cloned().filter(|i| (1..=32).contains(&i.len()) && !i.starts_with('-')
+        && i.bytes().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))) else {
+        return fail(64, "keys set [--action] <id> [--kind api_key|aws|azure-client|google-sa|google-adc] [--from-file PATH] [--no-verify]: \
+            id must match ^[a-z0-9][a-z0-9_-]{0,31}$");
+    };
+    let dir = p.r(if action { "keys/actions" } else { "keys/providers" });
+    if !dir.is_dir() {
+        return fail(1, &format!("{} is missing: INIT is not installed in {} (install it with get.sh, docs/guide.md)", dir.display(), p.rh.display()));
+    }
+    let names: &[&str] = match kind.as_str() {
+        "api_key" => &["key"],
+        "aws" => &["access_key_id", "secret_access_key", "session_token"],
+        "azure_client" => &["tenant", "client_id", "client_secret"],
+        "google_sa" | "google_adc" if from.is_some() => &[],
+        "google_sa" | "google_adc" => return fail(2, &format!("--kind {} reads the key file: --from-file PATH", kind.replace('_', "-"))),
+        k => return fail(2, &format!("unknown --kind {k}: api_key, aws, azure-client, google-sa or google-adc")),
+    };
+    if action && (kind != "api_key" || from.is_some()) {
+        return fail(2, "an action credential is one secret: keys set --action <id>");
+    }
+    if !names.is_empty() && !sys::isatty(0) {
+        return fail(2, "keys set reads the secret from a TTY only (never from argv, the environment or a pipe)");
+    }
+    let mut fields = serde_json::Map::new();
+    if let Some(f) = &from {
+        match fs::read_to_string(f) {
+            Ok(t) => drop(fields.insert("json".into(), Value::String(t))),
+            Err(e) => return fail(2, &format!("{f}: {e}")),
+        }
+    }
+    for n in names {
+        let prompt = if action || kind == "api_key" { format!("secret for {id}") } else { format!("{n} for {id}{}", if *n == "session_token" { " (Enter: none)" } else { "" }) };
+        match hidden(&prompt) {
+            Ok(b) if b.is_empty() && *n == "session_token" => {}
+            Ok(b) => drop(fields.insert((*n).into(), Value::String(String::from_utf8(b).unwrap_or_default()))),
+            Err(e) => return fail(1, &format!("secret not stored: {e}")),
+        }
+    }
+    let mut fields = Value::Object(fields);
+    if action {
+        let mut b = fields["key"].as_str().unwrap_or("").as_bytes().to_vec();
+        keys::zero_strings(&mut fields);
+        let res = keys::check("api_key", &b, false).map_err(|(_, m)| util::bad(m)).and_then(|()| util::write_atomic(&dir.join(&id), &b, 0o600));
+        sys::zero(&mut b);
+        return match res {
+            Ok(()) => { println!("stored keys/actions/{id} (mode 0600)"); 0 }
+            Err(e) => fail(1, &format!("secret not stored: {e}")),
+        };
+    }
+    let ch = match charter::load(&p.r("state/charter.active.toml"), &p.ctx()) {
+        Ok(l) => l.ch,
+        Err(f) => return fail(1, &format!("no active charter: {}", f.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))),
+    };
+    let r = keys::encode(&kind, &mut fields, ch.root.test_mode)
+        .and_then(|s| crate::providers::store_key(p, &ch, &id, &kind, &s, !no_verify));
+    match r {
+        Ok((stored_in, verified, fallback)) => {
+            if let Some(why) = fallback {
+                eprintln!("init-root: keys.store asks for the keychain, but {why}; the key went to a 0600 file");
+            }
+            let _ = link::request(p, "keys.reload", json!({}), T);
+            let at = if stored_in == "file" { format!("keys/providers/{id} (mode 0600)") } else { "the keychain".into() };
+            println!("stored {id} in {at}; verified: {verified}");
+            if from.is_some() {
+                println!("{} is still on disk: delete it yourself if INIT should be its only holder", from.as_deref().unwrap_or(""));
+            }
+            0
+        }
+        Err(("keys.rejected", m)) => fail(3, &m),
+        Err((c, m)) => fail(if c == "keys.store" || c == "root.mode" { 1 } else { 2 }, &format!("{c}: {m}")),
+    }
+}
+
+/// The store a CLI command works on: the active charter's `keys.store` (default `auto`) and test mode.
+fn store(p: &Paths) -> keys::Store {
+    let ch = charter::load(&p.r("state/charter.active.toml"), &p.ctx()).map(|l| l.ch).ok();
+    let test_mode = ch.as_ref().is_some_and(|c| c.root.test_mode);
+    keys::Store::open(&p.rh, ch.as_ref().map_or(keys::STORES[0], |c| c.keys.store.as_str()), test_mode)
+}
+
+/// `keys check [--json]`: per item, its state (present, missing, insecure, refused, locked) and where it is; every
+/// charter provider and action credential too. Never a secret.
+fn keys_check(p: &Paths, json_out: bool) -> u8 {
+    let st = store(p);
+    let mut rows: std::collections::BTreeMap<String, (String, String)> = std::collections::BTreeMap::new();
+    for (id, e) in st.list().unwrap_or_default() {
+        let kind = if id.kind == "oauth" { "oauth" } else { "providers" }; // PV-08: a sign-in's tokens
+        rows.insert(format!("{kind}/{}", id.provider), (st.state(&id).into(), e.backend));
+    }
+    let mut ids = vec!["deepseek".to_string()];
+    if let Ok(l) = charter::load(&p.r("state/charter.active.toml"), &p.ctx()) {
+        for c in l.ch.actions.values().filter_map(|c| c.get("providers")?.as_table()) {
+            ids.extend(c.keys().cloned());
+        }
+    }
+    for pid in ids {
+        let item = if pid == crate::auth::oauth::PROVIDER { keys::ItemId { kind: "oauth", provider: pid.clone() } } else { keys::ItemId::api(&pid) };
+        rows.entry(format!("{}/{pid}", if item.kind == "oauth" { "oauth" } else { "providers" })).or_insert_with(|| (st.state(&item).into(), "file".into()));
+    }
+    for e in fs::read_dir(p.r("keys/actions")).into_iter().flatten().flatten() {
+        let ok = util::read_secret(&e.path()).is_ok_and(|mut b| { let n = b.len(); sys::zero(&mut b); (1..=512).contains(&n) });
+        rows.insert(format!("actions/{}", e.file_name().to_string_lossy()), (if ok { "present" } else { "insecure" }.into(), "file".into()));
+    }
+    if json_out {
+        let v: Vec<Value> = rows.iter().map(|(k, (s, b))| json!({"item": k, "state": s, "stored_in": b})).collect();
+        return out(&json!(v), 0);
+    }
+    rows.iter().for_each(|(k, (s, b))| println!("{k}: {s}{}", if b == "file" { String::new() } else { format!(" ({b})") }));
     0
 }
 
-/// `keys check`: present / insecure / missing for each key file and each charter provider; never a secret.
-fn keys_check(p: &Paths) -> u8 {
-    let mut ids: std::collections::BTreeSet<String> = ["providers/deepseek".to_string()].into();
-    if let Ok(l) = charter::load(&p.r("state/charter.active.toml"), &p.ctx()) {
-        for c in l.ch.actions.values().filter_map(|c| c.get("providers")?.as_table()) {
-            ids.extend(c.keys().map(|k| format!("providers/{k}")));
+/// `keys delete <provider>`: the item goes from wherever it is (keychain and v0.5 file), then `keys.reload`.
+fn keys_delete(p: &Paths, id: Option<&String>) -> u8 {
+    let Some(id) = id.filter(|i| crate::providers::provider_id_ok(i)) else { return fail(64, "keys delete <provider>") };
+    match store(p).delete(&keys::ItemId::api(id)) {
+        Ok(gone) => {
+            let _ = link::request(p, "keys.reload", json!({}), T);
+            println!("{}", if gone { format!("deleted the key for {id}") } else { format!("no key was stored for {id}") });
+            0
         }
+        Err(e) => fail(1, &format!("not deleted: {e}")),
     }
-    for d in ["providers", "actions"] {
-        let names = fs::read_dir(p.r(&format!("keys/{d}"))).into_iter().flatten().flatten();
-        ids.extend(names.map(|e| format!("{d}/{}", e.file_name().to_string_lossy())));
+}
+
+/// `keys move --to keychain|file`: every item, read back equal before its old copy is deleted, then `keys.reload`.
+fn keys_move(p: &Paths, to: Option<String>) -> u8 {
+    let Some(to) = to.filter(|t| t == "keychain" || t == "file") else { return fail(64, "keys move --to keychain|file") };
+    match store(p).move_to(&to) {
+        Ok(moved) => {
+            let _ = link::request(p, "keys.reload", json!({}), T);
+            println!("moved {} item(s) to the {to} store{}", moved.len(), if to == "keychain" { "; set keys.store = \"keychain\" in the charter so new keys go there too" } else { "" });
+            0
+        }
+        Err(e) => fail(1, &format!("keys move stopped: {e}")),
     }
-    for id in ids {
-        let state = match fs::symlink_metadata(p.r(&format!("keys/{id}"))) {
-            Err(_) => "missing",
-            Ok(_) if util::read_secret(&p.r(&format!("keys/{id}"))).is_ok_and(|mut b| { let n = b.len(); sys::zero(&mut b); (1..=512).contains(&n) }) => "present",
-            Ok(_) => "insecure",
-        };
-        println!("{id}: {state}");
-    }
-    0
 }
 
 /// Status from the files when no Root answers (`slot: "down"`).
@@ -536,11 +765,18 @@ fn status(p: &Paths, json_out: bool, proposals: bool, selftest: bool) -> u8 {
         println!("panic {} · charter {}{}", if v["panic"].is_null() { "none".into() } else { icj(&v["panic"]).unwrap_or_default() },
             s("charter_sha256"), if v["charter_pending"] == true { " (charter.toml has unapplied edits)" } else { "" });
         let k = &v["kernel"];
-        println!("tuples {} · kernel {} · now {}", icj(&v["tuples"]).unwrap_or_default(),
+        // v0.6.0 (user sessions v0.5.6): the bodies of the running and LKG tuples, as the TUI shows them (`body …`)
+        let body = |k: &str| v["body_sha"][k].as_str().filter(|b| !b.is_empty()).map_or_else(|| "none".into(), |b| b.chars().take(12).collect::<String>());
+        println!("tuples {} · body current {} · lkg {} · kernel {} · now {}", icj(&v["tuples"]).unwrap_or_default(), body("current"), body("lkg"),
             if k.is_null() { "not running".into() } else { format!("pid {} ({})", k["pid"], s("slot")) },
             v["root"]["now"].as_str().map_or_else(|| rfc3339(now_ms()), String::from));
         if let Some(line) = access_line(&v["access"], &p.r("charter.toml"), &p.agent_cmd("")) {
             println!("{line}");
+        }
+        let e = &v["effort"]; // v0.6.0: an ignored `[model] effort` line (providers::kernel_effort)
+        if let Some(c) = e["configured"].as_str() {
+            println!("effort: the line effort = {c:?} in {} is ignored; the kernel runs {} · to fix it: {}", e["file"].as_str().unwrap_or(""),
+                e["runs"].as_str().unwrap_or("with no effort set"), e["fix"].as_str().unwrap_or(""));
         }
         let ev = &v["evolution"]; // from install.json (install::evolution)
         let tiers = ev["tiers"].as_array().map(|t| t.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("+")).unwrap_or_default();

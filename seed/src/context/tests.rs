@@ -110,12 +110,16 @@ fn small_target() -> Target {
     Target {
         provider: "mock".into(),
         api: Api::ChatCompletions,
+        dialect: crate::provider::dialect::Dialect::Chat(&crate::provider::dialect::DEEPSEEK),
+        edit_rule: crate::model::EditRule::Free,
         model: "mock-frontier-1".into(),
-        effort: "high".into(),
+        effort: Some("high".into()),
         context_window: 64_000,
         max_tokens: 4_096,
         images: false,
         profile: CacheProfile::deepseek("mock", 64_000, 4_096),
+        replay: crate::model::Replay::MandatoryWithTools,
+        extra: String::new(),
     }
 }
 
@@ -487,6 +491,34 @@ fn t_ctx_2_golden_head() {
         let home = TempHome::new("golden");
         let (ctx, _) = new_ctx(&home, target.clone(), no_summarizer());
         assert_eq!(ctx.head_hash(), h);
+    }
+}
+
+/// v0.6.0 (the reasoning effort per model): DeepSeek's request bytes at the default effort stay today's. For the
+/// default, `init-root model use` writes no `effort` line, so boot.json carries `effort: null` (None here); an owner who
+/// names the default gets `"high"` (Some(High)). Both go through `models::target`, as boot does, and render T-CTX-2's
+/// recorded head request byte for byte, whose SHA-256 (and deepseek-v4-pro's) is pinned as it was on main 7cfc8573,
+/// before effort could be chosen. A non-default effort does change the bytes, so the pin can fail.
+#[test]
+fn deepseek_default_effort_request_bytes_are_unchanged() {
+    use crate::model::Effort;
+    use crate::provider::models::{lookup, target};
+    let head = test_head();
+    let golden = std::fs::read(testdata().join("golden").join("head-request-deepseek-flash.json")).unwrap();
+    let hex = |b: &[u8]| crate::sha256::hex(&crate::sha256::digest(b));
+    assert_eq!(hex(&golden), "534aa683b1ed72559237e1d978575276df6a2a86d85bbb791ebc864c69ecc741");
+    let request = |model: &str, effort: Option<Effort>| {
+        let t = target(lookup("deepseek", model).unwrap(), effort);
+        let fields = render::head_fields(&head, &t).unwrap();
+        let sys = icj::to_vec(&render::system_message(&head)).unwrap();
+        render::assemble(&fields, t.max_tokens, &[&sys]).unwrap()
+    };
+    for effort in [None, Some(Effort::High)] {
+        assert_eq!(request("deepseek-flash", effort), golden, "{effort:?}");
+        assert_eq!(hex(&request("deepseek-v4-pro", effort)), "b29c196ad9561dd5d94074f5eb135c9e4c7950264e1c9fe118a21facc545b1a5", "{effort:?}");
+    }
+    for other in [Effort::Low, Effort::Max] {
+        assert_ne!(request("deepseek-flash", Some(other)), golden, "{other:?} is not the default's bytes");
     }
 }
 
@@ -2251,12 +2283,101 @@ fn native_api_context_requests_and_head_hashes() {
     }
 }
 
+/// CDX-30/CDX-31 (providers-v2 §8): the Messages and Responses requests of the running body come
+/// from the per-message byte cache (log-context §6 rank 7), equal the adapter's whole-request
+/// `build` (`render::native_request`) byte for byte, and grow append-only within an epoch, as
+/// T-CTX-4 checks for Chat. After `/new`, Responses' `prompt_cache_key` is the new session's id.
+#[test]
+fn cdx_30_31_native_requests_cached_equal_adapter_append_only() {
+    for (provider, model, list) in [("anthropic", "claude-opus-5-5", "messages"), ("openai", "gpt-6.1-sol", "input")] {
+        let home = TempHome::new(&format!("cdx30-{provider}"));
+        let mut rng = Rng(0x5eed);
+        let target = crate::provider::models::target(crate::provider::models::lookup(provider, model).unwrap(), None);
+        let (mut ctx, _) = new_ctx(&home, target.clone(), no_summarizer());
+        ctx.boundary_append(owner_in(&mut rng, "start")).unwrap();
+        let mut prev: Option<Vec<u8>> = None;
+        for i in 0..40 {
+            let req = ctx.next_request(&mut Sig, 4096).unwrap();
+            assert!(req.rebuilt.is_none());
+            assert_eq!(ctx.render_uncached(&req.messages, 4096).unwrap(), req.body, "{provider} step {i}: cached != full");
+            let reference = render::native_request(&ctx.head, &target, &home.path, SID, &req.messages, 4096).unwrap();
+            assert_eq!(
+                String::from_utf8(reference).unwrap(),
+                String::from_utf8(req.body.clone()).unwrap(),
+                "{provider} step {i}: not the adapter's bytes"
+            );
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            let items = icj::to_vec(&v[list]).unwrap();
+            if let Some(p) = &prev {
+                assert!(items.starts_with(&p[..p.len() - 1]), "{provider} step {i}: not append-only");
+            }
+            prev = Some(items);
+            let n = rng.below(3);
+            let calls: Vec<(String, Value)> = (0..n).map(|j| (format!("toolu_{i}_{j}"), bash(&rng.text(20)))).collect();
+            let native = match target.api {
+                Api::Messages => json!({"signature": format!("sig-{i}"), "thinking": "", "type": "thinking"}),
+                _ => json!({"encrypted_content": format!("enc-{i}"), "id": format!("rs_{i}"), "summary": [], "type": "reasoning"}),
+            };
+            let mut content = vec![Block::Thinking { provider: provider.into(), model: model.into(), text: String::new(), native: Some(native) }];
+            if n == 0 {
+                content.push(Block::text(rng.text(30)));
+            }
+            for (id, input) in &calls {
+                content.push(Block::ToolUse {
+                    call_id: id.clone(),
+                    name: "bash".into(),
+                    input: input.as_object().unwrap().clone(),
+                    raw_arguments: Some(serde_json::to_string_pretty(input).unwrap()),
+                });
+            }
+            let started: Vec<CallStart> = calls
+                .iter()
+                .map(|(id, _)| CallStart { call_id: id.clone(), name: "bash".into(), idempotency_key: None })
+                .collect();
+            ctx.on_response(
+                AssistantIn {
+                    content,
+                    provider: provider.into(),
+                    api: target.api.as_str().into(),
+                    model: model.into(),
+                    response_id: Some(format!("resp-{i}")),
+                    stop_reason: if n == 0 { "end_turn" } else { "tool_use" }.into(),
+                    stop_details: None,
+                    usage: UsageEv { input_tokens: 10, cache_read_tokens: 900, cache_write_tokens: 0, output_tokens: 20, reasoning_tokens: None, native: None },
+                    wall_ms: Some(900),
+                    ttft_ms: Some(200),
+                },
+                &started,
+            )
+            .unwrap();
+            let mut b = BoundaryIn {
+                results: calls.iter().map(|(id, _)| res(id, "bash", &rng.text(40))).collect(),
+                ..Default::default()
+            };
+            if n == 0 || rng.below(3) == 0 {
+                b.steers.push(OwnerIn { input_id: rng.hex16(), text: rng.text(20), channel: None });
+            }
+            if rng.below(5) == 0 {
+                b.notices.push(NoticeIn { id: rng.hex16(), kind: "lkg".into(), data: json!({}), text: "[init:notice] You are LKG.".into() });
+            }
+            ctx.boundary_append(b).unwrap();
+        }
+        let sid = ctx.new_session().unwrap();
+        ctx.boundary_append(owner_in(&mut rng, "again")).unwrap();
+        let v: Value = serde_json::from_slice(&ctx.next_request(&mut Sig, 4096).unwrap().body).unwrap();
+        if target.api == Api::Responses {
+            assert_eq!(v["prompt_cache_key"], sid.as_str(), "the new session's key");
+        }
+    }
+}
+
 #[test]
 fn generic_chat_context_omits_deepseek_specific_fields() {
     let home = TempHome::new("generic-chat");
     let mut target = Target::mock();
     target.provider = "local".into();
     target.model = "custom-model".into();
+    target.dialect = crate::provider::dialect::Dialect::Chat(&crate::provider::dialect::GENERIC);
     let (mut ctx, _) = new_ctx(&home, target, no_summarizer());
     ctx.boundary_append(owner_in(&mut Rng(1), "Hello")).unwrap();
     let req = ctx.next_request(&mut Sig, 256).unwrap();
@@ -2265,5 +2386,203 @@ fn generic_chat_context_omits_deepseek_specific_fields() {
     assert!(v.get("thinking").is_none());
     assert!(v.get("reasoning_effort").is_none());
     assert!(v["messages"].is_array());
+    // The standard usage request, as the adapter's own `build` sends it (before v0.6 the running
+    // body left it out, so such servers reported no usage and the Root booked estimates).
+    assert_eq!(v["stream_options"], json!({"include_usage": true}));
     assert_eq!(req.head_hash, hash::prefix_hash("local", Api::ChatCompletions, &v).unwrap());
+}
+
+/// PAUSEFIX: the owner's pause (`[init:paused]`, loop.md §3.5.1) as the last message is not pending
+/// work, also after a restart with `boot`, `reload` and notice events after it; the owner's next
+/// message (or a steer) ends it. Before v0.6.0 a restart resumed the paused task on its own.
+#[test]
+fn paused_note_is_not_pending_work_across_a_restart() {
+    let paused = crate::r#loop::PAUSED_NOTE;
+    assert!(paused.starts_with(PAUSED_TAG));
+    let home = TempHome::new("pausefix");
+    let mut rng = Rng(41);
+    let (mut ctx, _) = new_ctx(&home, Target::mock(), no_summarizer());
+    ctx.boundary_append(owner_in(&mut rng, "Run the tests.")).unwrap();
+    let req = ctx.next_request(&mut Sig, 8192).unwrap();
+    respond(&mut ctx, &req, &[("c1", "bash", bash("make test"))], "", 250_000);
+    // The owner's Esc: the aborted result, then the note (loop.rs `end_aborted`).
+    ctx.boundary_append(BoundaryIn {
+        results: vec![err_res("c1", "error: aborted: not executed (owner abort)")],
+        harness_text: Some(paused.to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!ctx.has_pending_work(), "paused note last: no turn");
+    // Restart: the next body appends its boot event, a reload and a kernel notice.
+    drop(ctx);
+    let (mut ctx, rep) = reopen_ctx(&home, Target::mock(), no_summarizer());
+    ctx.append_boot(boot_ev("[init:boot] Cold start. Continuing session."), &rep)
+        .unwrap();
+    ctx.boundary_append(BoundaryIn {
+        reload: vec![ReloadIn {
+            tier: "T1".into(),
+            ok: true,
+            components: vec!["ext/pty".into()],
+            head: None,
+            error: None,
+            text: "[ext reload] generation 2".into(),
+        }],
+        notices: vec![NoticeIn {
+            id: "n-pausefix".into(),
+            kind: "info".into(),
+            data: json!({}),
+            text: "[init:notice] test".into(),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!ctx.has_pending_work(), "paused note, then body-written events: still no turn");
+    // The owner's next message ends the pause.
+    ctx.boundary_append(owner_in(&mut rng, "go on")).unwrap();
+    assert!(ctx.has_pending_work(), "an owner message after the pause: a turn");
+    // A steer after a pause ends it too.
+    let req = ctx.next_request(&mut Sig, 8192).unwrap();
+    respond(&mut ctx, &req, &[], "", 250_000);
+    ctx.boundary_append(BoundaryIn {
+        harness_text: Some(paused.to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!ctx.has_pending_work());
+    ctx.boundary_append(BoundaryIn {
+        steers: vec![OwnerIn {
+            input_id: rng.hex16(),
+            text: "also lint".into(),
+            channel: None,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(ctx.has_pending_work(), "a steer after the pause: a turn");
+}
+
+/// PAUSEFIX, unchanged cases: an unpaused interrupted turn still resumes at boot (an owner message
+/// with no reply; tool calls with no result, repaired at reopen), and another harness note (the
+/// cut-off note) still counts as pending work.
+#[test]
+fn unpaused_interruptions_stay_pending_work() {
+    let home = TempHome::new("pausefix-unpaused");
+    let mut rng = Rng(42);
+    let (mut ctx, _) = new_ctx(&home, Target::mock(), no_summarizer());
+    ctx.boundary_append(owner_in(&mut rng, "Run the tests.")).unwrap();
+    // A crash before the reply: the owner's message is the leaf.
+    drop(ctx);
+    let (mut ctx, rep) = reopen_ctx(&home, Target::mock(), no_summarizer());
+    ctx.append_boot(boot_ev("[init:boot] You restarted after a crash."), &rep)
+        .unwrap();
+    assert!(ctx.has_pending_work(), "owner message with no reply: a turn");
+    // A crash while a tool ran: the call has no result until the reopen repairs it.
+    let req = ctx.next_request(&mut Sig, 8192).unwrap();
+    respond(&mut ctx, &req, &[("c1", "bash", bash("make test"))], "", 250_000);
+    drop(ctx);
+    let (mut ctx, rep) = reopen_ctx(&home, Target::mock(), no_summarizer());
+    assert_eq!(rep.interrupted, 1);
+    ctx.append_boot(boot_ev("[init:boot] You restarted after a crash."), &rep)
+        .unwrap();
+    assert!(ctx.has_pending_work(), "tool call with no result: a turn");
+    // A harness note that is not the pause (the cut-off note) is pending work, as before.
+    let req = ctx.next_request(&mut Sig, 8192).unwrap();
+    respond(&mut ctx, &req, &[], "half an answ", 250_000);
+    assert!(!ctx.has_pending_work());
+    ctx.boundary_append(BoundaryIn {
+        harness_text: Some("[init:cutoff] Your previous reply was cut off at the output limit (max_tokens=8192). Continue from where it stopped.".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(ctx.has_pending_work(), "the cut-off note: a turn");
+}
+
+/// PAUSEFIX: a turn the body ended itself with a turn-ending `error` (and showed the owner) is not
+/// pending work at boot, whether it failed at the owner's line or after a result set; the owner's
+/// next message ends it. `aborted_in_retry` (a stop or EOF in mid-retry) and other errors do not
+/// end a turn: those turns still resume.
+#[test]
+fn turn_ending_errors_are_not_pending_work() {
+    fn err(where_: &str, code: &str) -> ErrorEv {
+        ErrorEv {
+            where_: where_.into(),
+            code: code.into(),
+            message: "x".into(),
+            data: None,
+        }
+    }
+    let ending = [
+        ("provider", "provider"),
+        ("provider", "budget"),
+        ("provider", "context_overflow"),
+        ("provider", "refusal"),
+        ("loop", "length_guard"),
+        ("context", "context_overflow"),
+        ("context", "render"),
+    ];
+    for (i, (w, c)) in ending.iter().enumerate() {
+        let home = TempHome::new(&format!("pausefix-err{i}"));
+        let mut rng = Rng(50 + i as u64);
+        let (mut ctx, _) = new_ctx(&home, Target::mock(), no_summarizer());
+        ctx.boundary_append(owner_in(&mut rng, "Run the tests.")).unwrap();
+        // Failed at the owner's line.
+        ctx.boundary_append(BoundaryIn {
+            errors: vec![err(w, c)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!ctx.has_pending_work(), "{w}/{c} after the owner's line");
+        drop(ctx);
+        let (mut ctx, rep) = reopen_ctx(&home, Target::mock(), no_summarizer());
+        ctx.append_boot(boot_ev("[init:boot] Cold start. Continuing session."), &rep)
+            .unwrap();
+        assert!(!ctx.has_pending_work(), "{w}/{c}, then a boot event");
+        ctx.boundary_append(owner_in(&mut rng, "again")).unwrap();
+        assert!(ctx.has_pending_work(), "{w}/{c}, then an owner message");
+        // Failed after a result set (a refusal's refused results, a later request's failure).
+        let req = ctx.next_request(&mut Sig, 8192).unwrap();
+        respond(&mut ctx, &req, &[("c1", "bash", bash("make test"))], "", 250_000);
+        ctx.boundary_append(BoundaryIn {
+            results: vec![res("c1", "bash", "ok")],
+            errors: vec![err(w, c)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!ctx.has_pending_work(), "{w}/{c} after a result set");
+    }
+    // Not turn endings: still pending.
+    // Every other code the body logs (REV-K K-N4), the stream warnings included (K-N5).
+    let others = [
+        ("provider", "aborted_in_retry"),
+        ("provider", "head_hash_mismatch"),
+        ("provider", "anthropic_binding_controls_rejected"),
+        ("provider", "anthropic_strip_thinking"),
+        ("provider", "deepseek_empty_reasoning_foreign_turns"),
+        ("provider", "deepseek_flatten_foreign_turns"),
+        ("provider", "gemini_skip_thought_signature"),
+        ("provider", "thinking_dropped"),
+        ("provider", "thinking_dropped_other_model"),
+        ("provider", "unknown_finish_reason"),
+        ("context", "branch_in_tool_round"),
+        ("context", "rebuild_thrash"),
+        ("context", "summary_failed"),
+        ("context", "summary_invalid"),
+        ("context", "summary_inflated"),
+        ("log", "corrupt_line"),
+        ("boot", "constitution_mismatch"),
+        ("boot", "root_status_missing"),
+        ("boot", "boot_json_field"),
+    ];
+    for (i, (w, c)) in others.iter().enumerate() {
+        let home = TempHome::new(&format!("pausefix-noerr{i}"));
+        let mut rng = Rng(60 + i as u64);
+        let (mut ctx, _) = new_ctx(&home, Target::mock(), no_summarizer());
+        ctx.boundary_append(owner_in(&mut rng, "Run the tests.")).unwrap();
+        ctx.boundary_append(BoundaryIn {
+            errors: vec![err(w, c)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(ctx.has_pending_work(), "{w}/{c} does not end the turn");
+    }
 }

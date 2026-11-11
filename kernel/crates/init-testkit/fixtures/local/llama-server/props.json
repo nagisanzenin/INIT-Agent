@@ -1,0 +1,1 @@
+{"build_info":"b0-mock","chat_template":"{{ messages }}","default_generation_settings":{"n_ctx":4096,"params":{}},"modalities":{"vision":false},"model_path":"/models/qwen3.6-35b-a3b-q4_k_m.gguf","total_slots":1}

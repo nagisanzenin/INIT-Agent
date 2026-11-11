@@ -85,6 +85,8 @@ pub struct Root {
     pub extend: crate::extend::Extend,
     /// ADR-011 A0 (L2b): what this daemon's `root_start` recorded, set once at start (boundary.rs).
     pub boundary: OnceLock<crate::boundary::Start>,
+    /// Providers v2 (PV-01): the active model catalog and its published view (docs/root/catalog.md).
+    pub catalog: crate::catalog::Shared,
 }
 
 impl Root {
@@ -109,7 +111,9 @@ impl Root {
         let extra = active.as_ref().map(|l| l.ch.sandbox.extra_read.clone()).unwrap_or_default();
         let info: Value = std::fs::read_to_string(p.r("install.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let lin = Lineage::open(&p.rh, Some(p.i("root/lineage.jsonl")));
-        let records = lineage::records(&p.rh).unwrap_or_default();
+        let lineage_res = lineage::records(&p.rh);
+        let lineage_read = lineage_res.is_ok();
+        let records = lineage_res.unwrap_or_default();
         let test_chain = records.first().is_some_and(|g| g["data"]["test"] == true);
         let why = [
             active.as_ref().err().map(|f| format!("active charter: {}", f.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))),
@@ -123,12 +127,13 @@ impl Root {
         let queued = std::fs::read_to_string(p.r("state/owner-queue.jsonl")).map(|s| s.lines().count()).unwrap_or(0);
         let st = St { slot: halt.map_or(Slot::Stopped, |reason| Slot::Halted { reason, retry_at: None }), mode: "normal", charter: active.ok(),
             pending, level: Level::fold(&records), queued, started: now_ms() };
-        let access = Mutex::new(crate::access::load(&p));
+        let access = Mutex::new(crate::access::load(&p, &records, lineage_read));
+        let (catalog, catalog_why) = crate::catalog::Shared::load(&p.rh);
         let root = Arc::new(Root { benchmark, p, st: Mutex::new(st), lin: Mutex::new(lin.ok().filter(|_| halt != Some("lineage"))),
             clients: Mutex::new(Vec::new()), ring: Mutex::default(), replay: (r.0 as usize, r.1 as usize), hits: Mutex::default(),
             egress: OnceLock::new(), info, zone: Default::default(), sup: Default::default(), access,
-            sentinel: Default::default(), extend: Default::default(), boundary: OnceLock::new() });
-        records.iter().for_each(|r| lock(&root.sup.ptrs).apply(r));
+            sentinel: Default::default(), extend: Default::default(), boundary: OnceLock::new(), catalog });
+        *lock(&root.sup.ptrs) = crate::ptr::Core::fold(&records); // the pointer core, from Root records (ptr.rs)
         records.iter().for_each(|r| root.extend.apply(r));
         match halt {
             Some(reason) => {
@@ -141,6 +146,9 @@ impl Root {
                 crate::zone::cold_start(&root);
                 panic::cold_start(&root, &records);
             }
+        }
+        if let Some(w) = catalog_why {
+            root.alert("catalog_invalid", &format!("[root] {w}"));
         }
         if pending {
             root.alert("charter_pending", &format!("[root] charter.toml differs from the active charter (its edits are not in effect yet); \
@@ -166,8 +174,18 @@ impl Root {
         rec
     }
 
-    /// The append under a lineage lock the caller holds (panic and resume keep their records together).
+    /// The append under a lineage lock the caller holds (panic and resume keep their records together). A Root record
+    /// that moves a pointer passes the pointer core first (ptr.rs `admit`; refused: `root.pointer`), under that lock.
     pub fn append_locked(&self, lg: &mut Option<Lineage>, by: &str, kind: &str, data: Value) -> io::Result<Value> {
+        if by == "root" && let Err(m) = lock(&self.sup.ptrs).admit(kind, &data) {
+            util::log(&self.p.rh, "error", &format!("root.pointer: {kind} refused: {m}"));
+            return Err(util::bad(format!("root.pointer: {m}")));
+        }
+        self.append_unchecked(lg, by, kind, data)
+    }
+
+    /// The append itself, and the folds. Only `append_locked` and test ledgers (`test.append`) call it.
+    pub(crate) fn append_unchecked(&self, lg: &mut Option<Lineage>, by: &str, kind: &str, data: Value) -> io::Result<Value> {
         let rec = lg.as_mut().ok_or_else(|| util::bad("the lineage is unavailable"))?.append(by, kind, data)?;
         lock(&self.st).level.apply(&rec);
         lock(&self.sup.ptrs).apply(&rec);
@@ -202,7 +220,7 @@ impl Root {
     }
 
     pub fn publish(&self) {
-        {
+        let owner = {
             let st = lock(&self.st);
             let digest = st.charter.as_ref().map(|l| l.digest.as_str());
             let panicked = matches!(st.slot, Slot::Panicked { .. });
@@ -214,7 +232,11 @@ impl Root {
             if let Err(e) = install::publish(&self.p, st.charter.as_ref(), &st.level, &sv) {
                 util::log(&self.p.rh, "error", &format!("publish view: {e}"));
             }
-        }
+            let cat = self.catalog.get();
+            st.charter.as_ref().map(|l| (crate::egress::owner_prices(&l.ch, &cat.cat), l.ch.catalog.accept_unverified.clone(), crate::egress::view_rows(&l.ch, &cat.cat)))
+                .unwrap_or_default()
+        };
+        self.catalog.publish(&self.p.i("root"), &owner.0, &owner.1, &owner.2); // INIT_HOME/root/catalog.json, when it changed
         if let Some(e) = self.egress.get() {
             e.publish();
         }
@@ -248,6 +270,11 @@ impl Root {
     /// A Root notice with a `code` (SBX-009: `access`, `snapshot`), so a client can react without parsing text.
     pub fn notice_code(&self, level: &str, code: &str, text: &str) {
         self.out(&json!({"code": code, "level": level, "t": "notice", "text": text, "ts": rfc3339(now_ms())}), "root");
+    }
+
+    /// A Root notice with a `code` and structured `data` (PV-08: `login`, which KT's TUI reads).
+    pub fn notice_data(&self, level: &str, code: &str, text: &str, data: Value) {
+        self.out(&json!({"code": code, "data": data, "level": level, "t": "notice", "text": text, "ts": rfc3339(now_ms())}), "root");
     }
 
     /// A notice per `ceiling_hit` record, at most one per ceiling a minute; no `alerts.jsonl`, no `notify.cmd`.
@@ -303,34 +330,52 @@ impl Root {
     }
 
     pub fn status(&self) -> Value {
-        let head = lock(&self.lin).as_ref().and_then(|l| l.head.clone());
+        // ROOTFIX5 (REV-H-LATCH): the slot is read with the head, under the lineage lock (lin, then st, as `panic()` and
+        // `resume()` take them). `panic()` sets `Panicked` under that lock and holds it until its latch and its record are
+        // written, so a status never shows a panic a Root death could still lose. Before, the slot was read later under
+        // `st` alone, and a status already past this line could report `panicked` before the latch's fsync had ended
+        let (head, slot) = { let lg = lock(&self.lin); let st = lock(&self.st); (lg.as_ref().and_then(|l| l.head.clone()), st.slot.clone()) };
+        let _ = crate::lineage::env_fault("root.status.after_head"); // test builds: a status parked here (tests/e2.rs)
         // v0.5.3 (REL-052 §7.5 finding 3): where a panic resume rolls back to, by the resume's own pick (panic.rs
         // `resume`: `ledger::anchor`, then `tuple::rollback`'s order), so `/panic`'s warning names what it drops. Each
         // lock is taken and released alone: the anchor reads `st`, and elsewhere `ptrs` is taken while `st` is held
         let want = ledger::anchor(self);
         let ptrs = lock(&self.sup.ptrs).clone();
         let resume = crate::tuple::rollback_target(&ptrs, want).map(|(pointer, tuple)| json!({"pointer": pointer, "tuple": tuple}));
+        // v0.6.0 (user sessions v0.5.6: "four different IDs"; the footer's body stale after a kept change): each pointer's
+        // body source sha, the commit the status bar and the gate panel show as `body …`
+        let body = |id: &Option<String>| id.as_ref().and_then(|i| crate::tuple::load(&self.p.rh, i)).map_or(Value::Null, |t| t["body"]["sha"].clone());
+        let body_sha = json!({"audited": body(&ptrs.audited), "current": body(&ptrs.current), "lkg": body(&ptrs.lkg)});
         let st = lock(&self.st);
         let ch = st.charter.as_ref().map(|l| &l.ch);
         let max = ch.map(|c| c.autonomy.max_level);
         let money = |s: Option<&String>| s.and_then(|s| charter::musd(s));
-        json!({"v": 1, "slot": st.slot.name(), "mode": st.mode,
-            "halted": if let Slot::Halted { reason, .. } = &st.slot { json!(reason) } else { Value::Null },
-            "panic": if let Slot::Panicked { at, channel } = &st.slot { json!({"at": rfc3339(*at), "channel": channel}) } else { Value::Null },
+        let k = self.sup.kernel();
+        let mut v = json!({"v": 1, "slot": slot.name(), "mode": st.mode,
+            "halted": if let Slot::Halted { reason, .. } = &slot { json!(reason) } else { Value::Null },
+            "panic": if let Slot::Panicked { at, channel } = &slot { json!({"at": rfc3339(*at), "channel": channel}) } else { Value::Null },
             "level": st.level.level, "cap": max.map(ledger::cap), "max_level": max, "supported_max_level": ledger::SUPPORTED_MAX_LEVEL,
             "charter_sha256": st.charter.as_ref().map(|l| &l.digest), "charter_pending": st.pending,
             // ROOT-MSG (v0.5.1): the charter's money values are references, tracked and shown, never caps (egress
             // `money.enforced`); the block says so, so no client shows them as a cap
             "ceilings": {"day_musd": money(ch.map(|c| &c.money.day_usd)), "enforced": false, "policy": "observe",
                 "total_musd": money(ch.map(|c| &c.money.total_usd))},
-            "tuples": ptrs.json(), "resume": resume, "last_audit": null, "instances": self.zone.list(),
-            "kernel": self.sup.kernel().map(|k| json!({"instance": k.inst, "pid": k.pid, "ready": k.ready.load(std::sync::atomic::Ordering::SeqCst),
+            "tuples": ptrs.json(), "body_sha": body_sha, "last_rollback": ptrs.rollback, "resume": resume, "last_audit": null,
+            "instances": self.zone.list(),
+            "kernel": k.as_ref().map(|k| json!({"instance": k.inst, "pid": k.pid, "ready": k.ready.load(std::sync::atomic::Ordering::SeqCst),
                 "reason": k.plan.reason, "boot_seq": self.sup.boot_seq()})),
             "sweep": if cfg!(feature = "live-sweep") { "d1" } else { "held_only" },
             "mirror": crate::lineage::mirror::status(),
             "queued": st.queued, "lineage": {"hash": head.as_ref().map(|h| &h.hash), "seq": head.as_ref().map(|h| h.seq)},
+            // v0.6.0 (U2): the Root's local offset from UTC (s), so the owner's client shows times as `/undo list` does
             "root": {"epoch": st.epoch(), "now": rfc3339(now_ms()), "pid": std::process::id(), "started_at": rfc3339(st.started),
-                "test_mode": ch.is_some_and(|c| c.root.test_mode), "version": install::VERSION}})
+                "utc_offset_s": crate::sys::utc_offset_s(now_ms().div_euclid(1000)),
+                "test_mode": ch.is_some_and(|c| c.root.test_mode), "version": install::VERSION}});
+        // v0.6.0: only while the kernel runs the model's default over an ignored `[model] effort` line (sup.rs `Kctl`)
+        if let Some(e) = k.and_then(|k| k.effort.clone()) {
+            v["effort"] = e;
+        }
+        v
     }
 
     /// `status` with the SBX-009 `access` block (AccessView); computed without `st` held.
@@ -405,6 +450,11 @@ impl Root {
             (true, "workspace.set") => Some(crate::access::workspace_set(self, &v["args"])),
             (true, "full.set") => Some(crate::access::full_set(self, &v["args"])),
             (true, "undo") => Some(crate::access::undo(self, &v["args"])),
+            // PV-08: Sign in with ChatGPT (auth/oauth.rs); `login.consent` asks with `root.confirm`
+            (true, "login.start") => Some(crate::auth::oauth::login_start(self, &v["args"])),
+            (true, "login.complete") => Some(crate::auth::oauth::login_complete(self, &v["args"])),
+            (true, "login.consent") => Some(crate::auth::oauth::consent(self, &v["args"])),
+            (true, "logout") => Some(crate::auth::oauth::logout(self, &v["args"])),
             _ => None,
         };
         if let Some(r) = a3 {
@@ -425,6 +475,13 @@ impl Root {
                     let slot = lock(&self.st).slot.clone();
                     match (&slot, v["cmd"] == "start") {
                         (Slot::Panicked { .. }, true) => Err(("root.mode", format!("INIT is in panic, so start does nothing. {}", panic::resume_hint(&self.p)))),
+                        // REV-E-ROOT RE-N1 (a): a start would run the tuple the halt's rollback was leaving (after a panic, the one
+                        // the owner panicked from); only /resume retries that rollback, as the owner's choice
+                        // REV-F-ROOT RF-N7: over `no_tuple`, the only ways out that exist
+                        (Slot::Halted { reason: "no_tuple", .. }, true) => Err(("root.mode", format!("INIT is Halted{{no_tuple}}, which \
+                            start does not clear. {}", crate::sup::no_tuple_ways(self)))),
+                        (Slot::Halted { reason: "panic_hold", .. }, true) => Err(("root.mode", format!("INIT is Halted{{panic_hold}}, \
+                            which start does not clear: type /resume in init-agent (or run {}) to try the rollback again", self.p.cmd("resume")))),
                         (s, start) => {
                             self.sup.send(if start { Ev::Start(Plan::plain("cold")) } else { Ev::Stop });
                             Ok(json!({"slot": s.name()}))
@@ -436,6 +493,11 @@ impl Root {
                 "providers.list" => crate::providers::list_req(self),
                 "providers.add" => crate::providers::add_req(self, &v["args"]),
                 "model.use" => crate::providers::use_req(self, &v["args"]),
+                "catalog.status" => crate::catalog::status_req(self), // providers v2 PV-01 (docs/root/catalog.md §4)
+                "models.list" => crate::models::list_req(self), // providers v2 PV-17 (§4.4)
+                "model.select" => crate::models::select_req(self, &v["args"]),
+                "catalog.apply" => crate::catalog::apply_req(self, &v["args"]),
+                "catalog.approve" => crate::catalog::approve_req(self, &v["args"]), // PV-04: price decreases (§3.2.6)
                 "keys.reload" => Ok(self.egress.get().map_or_else(|| json!({"reloaded": false}), |e| e.reload_keys())),
                 "egress.stats" => self.egress.get().map(|e| e.ceilings()).ok_or(("root.mode", "the egress is not running".into())),
                 "lineage.tail" => crate::lineage::owner_view::tail(self, &v["args"]), // TUI-OBSERVE (read-only)
@@ -477,10 +539,14 @@ impl Root {
         Ok(())
     }
 
-    /// Owner lines (§4.2): `/panic` first, then the Root's own lines; everything else is queued for the kernel.
+    /// Owner lines (§4.2): `/panic` first, then the line guard, then the Root's own lines; everything else is queued
+    /// for the kernel.
     fn line(self: &Arc<Self>, text: &str) {
-        crate::goal::resumed(self); // TUI-PICKER: the owner wrote: a goal waiting on them runs again
         let t = text.trim();
+        if t != "/panic" && self.held_back(t) {
+            return;
+        }
+        crate::goal::resumed(self); // TUI-PICKER: the owner wrote: a goal waiting on them runs again
         let rootish = matches!(lock(&self.st).slot, Slot::Panicked { .. } | Slot::Halted { .. } | Slot::Stopped);
         match t {
             "/panic" => drop(panic::panic(self, "owner_socket")),
@@ -494,11 +560,12 @@ impl Root {
                 self.sup.send(Ev::Stop);
                 self.notice("info", "[root] stopping the agent (the Root keeps running); type /resume to start it again");
             }
-            "/root help" | "/root" => self.notice("info", "[root] /panic · /resume · /root status · /root ledger · /root stop · /root help · /workspace · /full on|off · /undo [list|<id>] · /rollback [sha|cap|settled] · /grants · /grant <id> · /deny <id> · /release <cap> · /twin [refreeze] · /goal [\"<intent>\" …|pause|resume|stop|continue|accept|reject|adopt <id>]"),
+            "/root help" | "/root" => self.notice("info", "[root] /panic · /resume · /root status · /root ledger · /root stop · /root help · /workspace · /full on|off · /undo [list|<id>] · /rollback [sha|cap|settled|lkg|twin] · /grants · /grant <id> · /deny <id> · /release <cap> · /twin [refreeze] · /goal [\"<intent>\" …|pause|resume|stop|continue|accept|reject|adopt <id>]"),
             _ if crate::sentinel::owner_text(self, t) => {} // X3: `/rollback` (H3)
             _ if crate::goal::line(self, t) => {} // ADR-013: `/goal …` (only the owner sets a goal)
             _ if crate::grant::line(self, t) => {} // X7: `/grants`, `/grant`, `/deny`, `/release` (ADR-011 §7.4, §6.3)
             _ if crate::twin::owner_text(self, t) => {} // X9: `/twin`, `/twin refreeze` (ADR-011 Evaluation plan)
+            _ if crate::models::line(self, t) => {} // providers v2 PV-17: `/model`, `/providers`, `/login`, `/logout`
             _ if crate::access::line(self, t) => {}
             // The kernel link carries this line inside `owner.in{qid, frame}`; past ~1 MiB that frame
             // would overflow FRAME_MAX, the link would drop and the queued line would crash-loop the
@@ -509,6 +576,27 @@ impl Root {
             ),
             _ => self.enqueue(json!({"t": "line", "text": text})),
         }
+    }
+
+    /// The line guard (providers v2 §3.4.3, keys/guard.rs): a `/key` line, or a line that holds a stored secret or looks
+    /// like a credential, is not queued, echoed, relayed or logged; the notice never quotes it.
+    fn held_back(&self, t: &str) -> bool {
+        if t == "/key" || t.starts_with("/key ") {
+            self.notice("warn", &format!("[root] a key never travels in a line: type /key in init-agent (a hidden prompt), or run {} \
+                in a terminal (nothing was sent)", util::root_cmd(&self.p.rh, "keys set <provider>")));
+            return true;
+        }
+        if t.contains(crate::auth::oauth::CALLBACK) && t.contains("code=") {
+            // PV-08: a pasted sign-in redirect holds an authorization code
+            self.notice("warn", &format!("[root] That looked like a sign-in address, so it was not sent to the agent. Use /login <provider>, \
+                or {} in a terminal.", util::root_cmd(&self.p.rh, "login <provider> --manual")));
+            return true;
+        }
+        if !(self.egress.get().is_some_and(|e| e.holds_secret(t.as_bytes())) || crate::keys::guard::shaped(t)) {
+            return false;
+        }
+        self.notice("warn", "[root] That looked like a credential, so it was not sent to the agent. Use /key <provider>.");
+        true
     }
 
     /// `owner.in{qid, frame}` to a ready kernel (§3.15); false when none runs. The `qid` and the line are
@@ -604,7 +692,8 @@ impl Root {
             if v.get("cmd").is_some() {
                 let mut v = v;
                 let a = if v["cmd"] == "keys.set" && v["v"] == 1 {
-                    // UX-KEYMODEL: the secret is taken out of the request and zeroed; nothing of it is logged
+                    // UX-KEYMODEL, PV-06: the credential is taken out of the request and zeroed; nothing of it is logged,
+                    // relayed, queued or put in the ring
                     let r = crate::providers::keys_set_req(&self, &mut v);
                     let mut raw = std::mem::take(&mut buf).into_bytes();
                     sys::zero(&mut raw);
@@ -613,7 +702,14 @@ impl Root {
                         Err((code, m)) => json!({"error": {"code": code, "details": [], "message": m}, "id": v["id"], "ok": false, "v": 1}),
                     }
                 } else {
-                    self.request(&v)
+                    let r = self.request(&v);
+                    if v["cmd"] == "login.complete" {
+                        // PV-08: the pasted redirect carries the authorization code; nothing of it is kept
+                        let mut raw = std::mem::take(&mut buf).into_bytes();
+                        sys::zero(&mut raw);
+                        crate::keys::zero_strings(&mut v);
+                    }
+                    r
                 };
                 let r = icj(&a).unwrap_or_default() + "\n";
                 if w.write_all(r.as_bytes()).is_err() {
@@ -653,7 +749,7 @@ fn queued_text(slot: &Slot, n: usize) -> String {
 /// STEER (§4.2): the `owner.in` frame for a client `interrupt` or `retract`. `then` is kept only when it is
 /// `"continue"` (interrupt-and-steer); a `retract` needs an integer `seq` (the kernel echo's). None: nothing
 /// to forward (the frame is ignored; the connection stays up).
-fn control_frame(v: &Value) -> Option<Value> {
+pub(crate) fn control_frame(v: &Value) -> Option<Value> {
     match v["t"].as_str()? {
         "interrupt" if v["then"] == "continue" => Some(json!({"t": "interrupt", "then": "continue"})),
         "interrupt" => Some(json!({"t": "interrupt"})),
@@ -664,7 +760,7 @@ fn control_frame(v: &Value) -> Option<Value> {
 
 /// A ring line (ICJ): `frame` with `rseq` and `src`, overwriting any the sender set. None for a frame that
 /// is not an object or not ICJ.
-fn stamp(frame: &Value, src: &str, rseq: u64) -> Option<String> {
+pub(crate) fn stamp(frame: &Value, src: &str, rseq: u64) -> Option<String> {
     let mut f = frame.as_object()?.clone();
     f.insert("rseq".into(), json!(rseq));
     f.insert("src".into(), json!(src));

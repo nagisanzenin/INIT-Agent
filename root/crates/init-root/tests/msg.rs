@@ -26,8 +26,8 @@ fn crate_dir() -> PathBuf {
 }
 
 /// The subcommands of `init-root` (cli.rs USAGE): `init-root <one of these>` is a command someone could type.
-const SUBCOMMANDS: [&str; 21] = ["install", "toolchain", "upgrade", "start", "attach", "panic", "resume", "stop", "providers", "models",
-    "model", "keys", "egress", "status", "ledger", "charter", "audit", "sealed", "test", "doctor", "exec-clean"];
+const SUBCOMMANDS: [&str; 22] = ["install", "toolchain", "upgrade", "start", "attach", "panic", "resume", "stop", "providers", "models",
+    "model", "keys", "egress", "status", "ledger", "charter", "audit", "sealed", "test", "doctor", "exec-clean", "local"];
 
 /// Strings that name the program without telling anyone to type it: (file, the exact text around the name).
 const NAMES_THE_PROGRAM: [(&str, &str); 3] = [
@@ -325,6 +325,15 @@ mod live {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            // ROOTFIX2: SIGTERM, the Root's orderly exit (sup.rs `leave`: it ends holding the lineage lock, so no record is left
+            // half-written), then a hard kill only if it has not ended within 15 s
+            if self.0.try_wait().is_ok_and(|s| s.is_none()) { // still running and not reaped: the pid is ours
+                let _ = unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+            }
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(15) && self.0.try_wait().is_ok_and(|s| s.is_none()) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let _ = self.0.kill(); // our own child, by its handle
             let _ = self.0.wait();
         }
@@ -415,7 +424,9 @@ mod live {
         writeln!(a, "{}", json!({"t": "line", "text": "hello"})).unwrap();
         assert_eq!(next("[root] INIT is stopped"), "[root] INIT is stopped (panic); your message is queued (1) and goes to the agent after /resume");
         writeln!(a, "{}", json!({"t": "line", "text": "/resume"})).unwrap();
-        next("[root] resumed after panic");
+        // ROOTFIX5: this home has no kernel and no tuple, so the resume is a first start, not `Halted{no_tuple}`
+        assert_eq!(next("[root] resumed after panic"),
+            "[root] resumed after panic at level L0; no tuple has been formed yet, so the zone starts as a first start does");
         // and the CLI form the panic message prints
         assert_eq!(h.run(&["panic"]).status.code(), Some(0));
         assert_eq!(h.run(&["resume"]).status.code(), Some(0));

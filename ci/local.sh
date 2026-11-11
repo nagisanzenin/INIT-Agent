@@ -18,6 +18,14 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 kernel_target="${KERNEL_TARGET_DIR:-$repo/kernel/target}"
 root_target="${ROOT_TARGET_DIR:-$repo/root/target}"
 seed_target="${SEED_TARGET_DIR:-$repo/seed/target}"
+# The pinned toolchain (docs/release.md §1): root/, kernel/ and tui/ carry rust-toolchain.toml, which rustup reads in
+# those workspaces; seed/ has none (the body builds with the install's recorded toolchain), so the seed and ext steps
+# would take rustup's default. Every step gets the pin; a caller's RUSTUP_TOOLCHAIN wins.
+pin="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$repo/root/rust-toolchain.toml" 2>/dev/null)"
+[ -n "$pin" ] || { echo "root/rust-toolchain.toml names no channel" >&2; exit 1; }
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$pin}"
+# Tests that would SKIP for want of an input this script provides fail instead under CI (PANICHOLD: rsafe's lifeline e2e).
+export INIT_CI_TIER="${INIT_CI_TIER:-fast}"
 
 failed=()
 step() { # name, dir, target dir, command...
@@ -38,6 +46,15 @@ if [ ! -d "$repo/vendor" ]; then
   exit 1
 fi
 
+echo "==> toolchain pin ($(rustc -V))"
+for ws in kernel tui; do
+  if [ "$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$repo/$ws/rust-toolchain.toml" 2>/dev/null)" = "$pin" ]; then
+    echo "ok: $ws/rust-toolchain.toml pins $pin"
+  else
+    failed+=("toolchain pin drift: $ws/rust-toolchain.toml")
+  fi
+done
+
 echo "==> wit copy drift (gate.g1.wit_copy_drift)"
 if cmp "$repo/wit/init-ext/v1/init-ext.wit" "$repo/seed/wit/init-ext/v1/init-ext.wit"; then
   echo "ok: wit copy identical"
@@ -57,6 +74,15 @@ for copy in "$repo/seed/src/boot/CONSTITUTION.md" "$repo/seed/src/context/testda
   fi
 done
 
+# The gate's control corpus (scripts/gate-corpus.sh) applies each candidate to the shipped seed; one that no longer
+# applies gates an unchanged tree (REV-D K-3). No cargo.
+echo "==> gate corpus candidates apply to the seed"
+if python3 -I "$repo/scripts/gate-corpus-check.py"; then
+  echo "ok: gate corpus candidates apply"
+else
+  failed+=("gate corpus: a candidate does not apply to the seed")
+fi
+
 step "kernel build" "$repo/kernel" "$kernel_target" cargo build --offline
 # The kernel's acceptance tests (WP15) run the seed's init-body and the Root's init-root: build both first, so a fresh
 # checkout (or a fresh Linux container) passes without leftovers from an earlier run.
@@ -66,15 +92,37 @@ step "seed build" "$repo/seed" "$seed_target" cargo build --offline
 # a 30 s watchdog, which waited on the target dir's lock while a bundle build ran beside CI (REL-053).
 step "kernel test" "$repo/kernel" "$kernel_target" env INITCTL_BIN="$kernel_target/debug/initctl" WP15_BODY_BIN="$seed_target/debug/init-body" \
   WP15_ROOT_BIN="$root_target/debug/init-root" cargo test --offline --no-fail-fast
+# PANICHOLD (macOS): rsafe's `panic_ends_an_in_flight_call_through_its_lifeline` runs the seed's own unit-test binary as a
+# held body instance and panics it (INIT_SEED_TEST_BIN). Its path comes from cargo's JSON (the test executable of the
+# init-body bin target), never a glob on target/; no path fails the step, and the test fails under CI without it.
+seed_bin=()
+if [ "$(uname -s)" = Darwin ]; then
+  echo "==> seed unit-test binary (for the Root's lifeline e2e)"
+  seed_test_bin="$(cd "$repo/seed" && CARGO_TARGET_DIR="$seed_target" cargo test --offline --no-run --bin init-body --message-format=json \
+    | python3 -c 'import json, sys
+ms = [json.loads(l) for l in sys.stdin if l.startswith("{")]
+sys.stderr.write("".join(m["message"].get("rendered") or "" for m in ms if m.get("reason") == "compiler-message"))
+print(next((m["executable"] for m in ms if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "init-body"
+    and m["profile"]["test"] and m.get("executable")), ""))')"
+  if [ -n "$seed_test_bin" ] && [ -x "$seed_test_bin" ]; then
+    echo "ok: seed unit-test binary: $seed_test_bin"
+    seed_bin=(INIT_SEED_TEST_BIN="$seed_test_bin")
+  else
+    echo "FAILED: seed unit-test binary (no executable in cargo's output)" >&2
+    failed+=("seed unit-test binary")
+  fi
+fi
 step "root test" "$repo/root" "$root_target" cargo test --offline --no-fail-fast
 # The Root's integration tests are gated on `test-fixtures` (fake clock, test ledgers; root/root.md §3.16).
 # The egress tests use the kernel workspace's init-mockllm as their loopback upstream (WP22).
 mock="$kernel_target/debug/init-mockllm"
 if [ -x "$mock" ]; then
-  step "root test (test-fixtures)" "$repo/root" "${ROOT_FX_TARGET_DIR:-$root_target}" env INIT_MOCKLLM_BIN="$mock" cargo test --offline --no-fail-fast -p init-root --features test-fixtures
+  step "root test (test-fixtures)" "$repo/root" "${ROOT_FX_TARGET_DIR:-$root_target}" env INIT_MOCKLLM_BIN="$mock" ${seed_bin[@]+"${seed_bin[@]}"} \
+    cargo test --offline --no-fail-fast -p init-root --features test-fixtures
 else
   echo "note: $mock is missing; the init-mockllm egress test looks for another build or skips"
-  step "root test (test-fixtures)" "$repo/root" "${ROOT_FX_TARGET_DIR:-$root_target}" cargo test --offline --no-fail-fast -p init-root --features test-fixtures
+  step "root test (test-fixtures)" "$repo/root" "${ROOT_FX_TARGET_DIR:-$root_target}" env ${seed_bin[@]+"${seed_bin[@]}"} \
+    cargo test --offline --no-fail-fast -p init-root --features test-fixtures
 fi
 # LINUX: the native zone qualification, never skipped on Linux (an incapable host fails it): bwrap >= 0.13.0 mount and
 # seccomp confinement with a real compiler run (cc1), the sealed profile, pidfd STOP/KILL, and the memory watchdog
@@ -90,7 +138,11 @@ if [ "$(uname -s)" = Linux ]; then
   fi
 fi
 # The seed's provider and boot tests drive init-mockllm when it is built (else they skip, and say so).
-step "seed test" "$repo/seed" "$seed_target" env INIT_MOCKLLM_BIN="$mock" cargo test --offline --no-fail-fast
+# INIT_CI_TIER=full also asserts the body tests' latency and cost bounds (INIT_SEED_PERF_BOUNDS=1, SEEDFIX); the fast
+# tier only prints those figures. G0 clears the environment, so the switch never refuses a self-change.
+seed_perf=()
+[ "${INIT_CI_TIER:-fast}" = full ] && seed_perf=(INIT_SEED_PERF_BOUNDS=1)
+step "seed test" "$repo/seed" "$seed_target" env INIT_MOCKLLM_BIN="$mock" ${seed_perf[@]+"${seed_perf[@]}"} cargo test --offline --no-fail-fast
 step "ext build (wasm32-wasip2)" "$repo/seed/ext" "$seed_target" cargo build --offline --target wasm32-wasip2
 step "ext test (host)" "$repo/seed/ext" "$seed_target" cargo test --offline --no-fail-fast
 # The seed passes its own G0 (G0-SEED, $0): the seed cut into a body checkout as install packaging cuts it

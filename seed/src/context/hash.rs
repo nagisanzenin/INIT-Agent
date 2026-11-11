@@ -56,7 +56,7 @@ fn leading_run<'a>(items: Option<&'a Value>, roles: &[&str]) -> Vec<&'a Value> {
 /// The `head_object` of a request body, by wire format. `provider` is the proxy path id.
 /// A missing `tools` (never sent by INIT) hashes as `null`.
 pub fn head_object(provider: &str, api: Api, body: &Value) -> Value {
-    let (system, param_keys): (Value, &[&str]) = match api {
+    let (system, params) = match api {
         Api::ChatCompletions => {
             let sys: Vec<Value> = leading_run(body.get("messages"), &["system"])
                 .into_iter()
@@ -64,12 +64,12 @@ pub fn head_object(provider: &str, api: Api, body: &Value) -> Value {
                 .collect();
             (
                 Value::Array(sys),
-                &["reasoning_effort", "thinking", "tool_choice", "user_id"],
+                params(body, &["reasoning_effort", "thinking", "tool_choice", "user_id"]),
             )
         }
         Api::Messages => (
             body.get("system").cloned().unwrap_or(Value::Null),
-            &["output_config", "speed", "thinking", "tool_choice"],
+            params(body, &["output_config", "speed", "thinking", "tool_choice"]),
         ),
         Api::Responses => {
             let items: Vec<Value> = leading_run(body.get("input"), &["developer", "system"])
@@ -78,15 +78,27 @@ pub fn head_object(provider: &str, api: Api, body: &Value) -> Value {
                 .collect();
             (
                 json!({"instructions": body.get("instructions").cloned().unwrap_or(Value::Null), "items": items}),
-                &["prompt_cache_options", "reasoning", "text", "tool_choice"],
+                params(body, &["prompt_cache_options", "reasoning", "text", "tool_choice"]),
             )
+        }
+        // The model is in the URL; the output limit (`generationConfig.maxOutputTokens`, which a
+        // compaction fork changes) is not prefix content, its thinking config is.
+        Api::GeminiGenerate => {
+            let mut p = Map::new();
+            if let Some(t) = body.pointer("/generationConfig/thinkingConfig") {
+                p.insert("thinkingConfig".into(), t.clone());
+            }
+            if let Some(t) = body.get("toolConfig") {
+                p.insert("toolConfig".into(), t.clone());
+            }
+            (body.get("systemInstruction").cloned().unwrap_or(Value::Null), Value::Object(p))
         }
     };
     json!({
         "v": 1,
         "provider": provider,
         "model": body.get("model").cloned().unwrap_or(Value::Null),
-        "params": params(body, param_keys),
+        "params": params,
         "system": strip_cache_markers(&system),
         "tools": strip_cache_markers(body.get("tools").unwrap_or(&Value::Null)),
     })

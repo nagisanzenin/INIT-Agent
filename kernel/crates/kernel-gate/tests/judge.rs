@@ -378,6 +378,32 @@ fn g45_exit_codes_and_refusals() {
 /// than 4 tasks `inconclusive/underpowered:holdout` on every draw. The record carries the measured δ, the
 /// floor and the floored δ. On a 4-task holdout without the task C1 restores most, at the default
 /// minimums, C1 is `accept/better` (the G-45 test covers a holdout with it).
+/// L5b (v0.6.0): a body that takes 1.5 s to exit after its last reply, with a 100 ms quiet rule. The judge
+/// closes its input and waits for it, so every run records the body's own exit code. Killed at the quiet
+/// mark instead, every run recorded `exit_code: null` (REL-052's flake, made deterministic).
+#[test]
+fn l5b_a_body_slow_to_exit_records_its_own_exit_code() {
+    let _wd = init_testkit::watchdog::arm("l5b_a_body_slow_to_exit_records_its_own_exit_code", WD);
+    let t = test_home("judge-l5b");
+    let Some(m) = mock(&t) else {
+        return remove_home(&t);
+    };
+    let h = t.join("h");
+    home_copy(&h, "sx-calc-fix");
+    let slow = json!([{"find": "print $JSON->encode({t => 'done', text => $answer}), \"\\n\";\n",
+                       "with": "print $JSON->encode({t => 'done', text => $answer}), \"\\n\";\nselect(undef, undef, undef, 1.5);\n"}]);
+    let base = variant(&t.join("trees/slow"), &slow);
+    let o: Vec<String> = ["gate.g4.min_pool=4", "gate.g4.min_holdout=1", "gate.judge.quiet_ms=100"].iter().map(|s| s.to_string()).collect();
+    let out = run(&h, &base, &base, &m, &JudgeCfg::load(&h, &o).unwrap());
+    let runs = out.doc["record"]["runs"].as_array().unwrap();
+    assert!(!runs.is_empty(), "{}", out.doc);
+    for r in runs {
+        assert_eq!((&r["exit_code"], &r["outcome"]), (&json!(0), &json!("done")), "{r}");
+    }
+    drop(m);
+    remove_home(&t);
+}
+
 #[test]
 fn c1_is_better_with_a_holdout_of_four_and_inconclusive_with_one() {
     let _wd = init_testkit::watchdog::arm("c1_is_better_with_a_holdout_of_four_and_inconclusive_with_one", Duration::from_secs(570));

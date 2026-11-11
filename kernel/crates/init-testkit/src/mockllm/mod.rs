@@ -10,12 +10,18 @@
 //!   `init-mockllm` binary is a thin CLI over this.
 
 pub mod assemble;
+pub mod binding;
 pub mod cache;
 pub mod canon;
 pub mod client;
+pub mod conformance;
+pub mod dialect;
 pub mod http;
+pub mod local;
+pub mod oauth;
 pub mod render;
 pub mod responders;
+pub mod rsa;
 pub mod script;
 pub mod sse;
 pub mod strict;
@@ -34,7 +40,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
-use wire::{Family, ReqView};
+use wire::{Family, Gemini, Kind, ReqView};
 
 /// Which API the mock speaks (testing.md §3.4.1). The listener (TCP or Unix) is chosen separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +54,32 @@ pub enum Mode {
 
 /// Provider ids accepted as the first path segment in socket mode.
 pub const SOCKET_PROVIDERS: [&str; 4] = ["deepseek", "anthropic", "openai", "mock"];
+
+/// The providers-v2 ids socket mode also accepts (PV-18): every Chat Completions dialect id (which then
+/// selects that dialect) and the v2 route prefixes of providers-v2 §3.3; `--socket-provider` adds more.
+pub const SOCKET_PROVIDERS_V2: &[&str] = &[
+    "google",
+    "vertex",
+    "openai-chatgpt",
+    "azure",
+    "bedrock",
+    "foundry",
+    "moonshot",
+    "zai",
+    "alibaba",
+    "groq",
+    "cerebras",
+    "fireworks",
+    "together",
+    "deepinfra",
+    "sambanova",
+    "vercel",
+    "synthetic",
+    "local",
+];
+
+/// The path prefix that picks a Chat Completions dialect per request: `/_dialect/<id>/…` (PV-18).
+pub const DIALECT_PREFIX: &str = "/_dialect/";
 
 /// The task script for task sessions without their own `<id>.mock.jsonl` (in the tasks dir).
 pub const DEFAULT_TASK_SCRIPT: &str = "_default.mock.jsonl";
@@ -73,6 +105,31 @@ pub struct MockConfig {
     pub probe_responder: bool,
     /// Disabled by `--no-g3-responder`.
     pub g3_responder: bool,
+    // ---- PV-18 (docs/testing.md §3.4.7–3.4.10); every default keeps the original bytes.
+    /// `--dialect`: the Chat Completions dialect of a request without `/_dialect/<id>/` or a dialect provider
+    /// id; None or `deepseek`: the original renderer.
+    pub dialect: Option<String>,
+    /// `--strict thinking-binding` (binding.rs).
+    pub strict_binding: bool,
+    /// `--strict dialect` (strict::check_dialect).
+    pub strict_dialect: bool,
+    /// `--strict siwc` (strict::check_siwc).
+    pub strict_siwc: bool,
+    /// `--omit-call-ids`: Chat Completions dialects and Gemini stream calls without ids.
+    pub omit_call_ids: bool,
+    /// `--conformance-responder` (on with `--server`).
+    pub conformance_responder: bool,
+    /// `--conformance-fail`: the responder writes its tool calls into the text instead of calling (the
+    /// failure mode of a local model without native tool calling), so the conformance probe fails (LOC-08).
+    pub conformance_fail: bool,
+    /// `--socket-provider`: more socket-mode provider ids.
+    pub socket_providers: Vec<String>,
+    /// `--oauth` (oauth.rs).
+    pub oauth: Option<oauth::OAuthConfig>,
+    /// `--oauth-require-bearer`: every model request needs a live mock-issued access token.
+    pub oauth_require_bearer: bool,
+    /// `--server <kind>` (local.rs).
+    pub server: Option<local::LocalConfig>,
 }
 
 impl MockConfig {
@@ -90,6 +147,17 @@ impl MockConfig {
             cache_unit_tokens: cache::DEFAULT_UNIT_TOKENS,
             probe_responder: true,
             g3_responder: true,
+            dialect: None,
+            strict_binding: false,
+            strict_dialect: false,
+            strict_siwc: false,
+            omit_call_ids: false,
+            conformance_responder: false,
+            conformance_fail: false,
+            socket_providers: Vec::new(),
+            oauth: None,
+            oauth_require_bearer: false,
+            server: None,
         }
     }
 }
@@ -156,7 +224,7 @@ pub struct MockResponse {
 }
 
 impl MockResponse {
-    fn json(status: u16, v: &Value) -> MockResponse {
+    pub(crate) fn json(status: u16, v: &Value) -> MockResponse {
         MockResponse {
             status,
             headers: vec![("content-type".into(), "application/json".into())],
@@ -343,6 +411,8 @@ pub struct Mock {
     start: Instant,
     state: Mutex<State>,
     log: Mutex<(Vec<LogLine>, Option<File>)>,
+    oauth: Option<oauth::OAuthMock>,
+    local: Option<local::LocalServer>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -449,7 +519,16 @@ fn take_turn(
 
 impl Mock {
     /// Create a mock. With a record dir, creates it and starts a fresh `mock.log.jsonl`.
-    pub fn new(cfg: MockConfig) -> io::Result<Arc<Mock>> {
+    pub fn new(mut cfg: MockConfig) -> io::Result<Arc<Mock>> {
+        // A local-server fake speaks its server's dialect and answers the conformance probe (§3.5.5).
+        if let Some(l) = &cfg.server {
+            if cfg.dialect.is_none() {
+                cfg.dialect = Some(l.kind.dialect().to_string());
+            }
+            cfg.conformance_responder = true;
+        }
+        let oauth = cfg.oauth.clone().map(oauth::OAuthMock::new);
+        let local = cfg.server.clone().map(local::LocalServer::new);
         let file = match &cfg.record_dir {
             Some(d) => {
                 std::fs::create_dir_all(d)?;
@@ -470,7 +549,40 @@ impl Mock {
                 stats: Stats::default(),
             }),
             log: Mutex::new((Vec::new(), file)),
+            oauth,
+            local,
         }))
+    }
+
+    /// The `--oauth` mock, when on.
+    pub fn oauth(&self) -> Option<&oauth::OAuthMock> {
+        self.oauth.as_ref()
+    }
+
+    /// The `--server` fake, when on.
+    pub fn local(&self) -> Option<&local::LocalServer> {
+        self.local.as_ref()
+    }
+
+    /// The dialect of a Chat Completions request: the `/_dialect/<id>/` prefix, else a socket-mode provider
+    /// id that names a dialect (not one of the original four), else `--dialect`. `deepseek`: the original
+    /// renderer (None).
+    fn chat_dialect(
+        &self,
+        prefix: Option<&str>,
+        provider: Option<&str>,
+    ) -> Option<&'static dialect::Dialect> {
+        let id = prefix
+            .or(provider.filter(|p| !SOCKET_PROVIDERS.contains(p) && dialect::lookup(p).is_some()))
+            .or(self.cfg.dialect.as_deref())?;
+        dialect::lookup(id)
+    }
+
+    fn socket_provider_ok(&self, p: &str) -> bool {
+        SOCKET_PROVIDERS.contains(&p)
+            || SOCKET_PROVIDERS_V2.contains(&p)
+            || dialect::lookup(p).is_some()
+            || self.cfg.socket_providers.iter().any(|x| x == p)
     }
 
     pub fn config(&self) -> &MockConfig {
@@ -533,6 +645,36 @@ impl Mock {
     pub fn begin(&self, req: &MockRequest) -> (MockResponse, Option<Pending>) {
         let t_recv_ms = self.now_ms();
         let path = req.path.split('?').next().unwrap_or("").to_string();
+        // PV-18 routes that are not model calls, each only with its flag.
+        if let Some(r) = self.oauth.as_ref().and_then(|o| o.handle(req)) {
+            return (r, None);
+        }
+        if let Some((resp, tag)) = self.local.as_ref().and_then(|l| l.handle(req)) {
+            let mut st = lock(&self.state);
+            st.seq += 1;
+            let line = LogLine {
+                seq: st.seq,
+                session: "_none".into(),
+                purpose: tag.into(),
+                path: path.clone(),
+                responder: Some(tag.into()),
+                status: resp.status,
+                t_recv_ms,
+                ..LogLine::default()
+            };
+            return (resp, Some(Pending { line }));
+        }
+        // `/_dialect/<id>/…` picks a Chat Completions dialect; the rest of the path routes as usual.
+        let (dialect_prefix, route) = match path.strip_prefix(DIALECT_PREFIX) {
+            Some(rest) => {
+                let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
+                if !dialect::known(id) {
+                    return (not_found(&path), None);
+                }
+                (Some(id.to_string()), format!("/{tail}"))
+            }
+            None => (None, path.clone()),
+        };
         if req.method == "GET" {
             if self.cfg.mode == Mode::Socket {
                 match path.as_str() {
@@ -556,19 +698,35 @@ impl Mock {
                 None,
             );
         }
-        let api_path = match self.cfg.mode {
-            Mode::Upstream => Some(path.as_str()),
+        let (api_path, provider) = match self.cfg.mode {
+            Mode::Upstream => (Some(route.as_str()), None),
             Mode::Socket => {
-                let rest = path.strip_prefix('/').unwrap_or("");
+                let rest = route.strip_prefix('/').unwrap_or("");
                 match rest.split_once('/') {
-                    Some((provider, api)) if SOCKET_PROVIDERS.contains(&provider) => Some(api),
-                    _ => None,
+                    Some((provider, api)) if self.socket_provider_ok(provider) => {
+                        (Some(api), Some(provider))
+                    }
+                    _ => (None, None),
                 }
             }
         };
-        let Some(family) = api_path.and_then(Family::from_api_path) else {
+        let legacy = api_path.and_then(Family::from_api_path);
+        let gemini = match legacy {
+            Some(_) => None,
+            None => api_path.and_then(Gemini::from_api_path),
+        };
+        // A Gemini request carries `Family::Chat` as a placeholder (wire::Gemini).
+        let Some(family) = legacy.or(gemini.map(|_| Family::Chat)) else {
             return (not_found(&path), None);
         };
+        let kind = Kind::of(family, gemini);
+        let chat_dialect = if kind == Kind::Chat {
+            self.chat_dialect(dialect_prefix.as_deref(), provider)
+        } else {
+            None
+        };
+        // Routes that did not exist before PV-18: a dialect route or a Gemini API.
+        let new_route = chat_dialect.is_some() || gemini.is_some();
 
         let session = req.header("x-init-session").unwrap_or("_none").to_string();
         let header_purpose = req.header("x-init-purpose").map(sanitize);
@@ -583,7 +741,7 @@ impl Mock {
             ..LogLine::default()
         };
 
-        let view = match wire::parse(family, &req.body) {
+        let view = match wire::parse_kind(kind, &req.body) {
             Ok(v) => v,
             Err(e) => {
                 line.purpose = header_purpose.unwrap_or_else(|| "turn".into());
@@ -608,15 +766,49 @@ impl Mock {
         let prefix = sha256_hex(&view.prefix_bytes);
         line.prefix_sha256 = Some(prefix.clone());
 
-        if self.cfg.strict_deepseek
-            && let Some(err) = strict::check(self.cfg.mode, &req.headers, &view)
+        if let Some(o) = &self.oauth
+            && let Err(r) =
+                o.check_bearer(req.header("authorization"), self.cfg.oauth_require_bearer)
         {
-            line.protocol_error = Some(err.clone());
+            line.protocol_error = Some("bearer token refused".into());
+            line.status = r.status;
+            return (r, Some(Pending { line }));
+        }
+        if self.cfg.strict_deepseek {
+            // On a dialect route only the header and pairing rules apply: DeepSeek's reasoning rule is the
+            // `deepseek` dialect's own.
+            let err = match chat_dialect {
+                None => strict::check(self.cfg.mode, &req.headers, &view),
+                Some(_) => strict::check_headers(self.cfg.mode, &req.headers)
+                    .or_else(|| strict::check_pairing(&view)),
+            };
+            if let Some(err) = err {
+                line.protocol_error = Some(err.clone());
+                line.status = 400;
+                return (
+                    MockResponse::json(400, &strict::error_body(&err)),
+                    Some(Pending { line }),
+                );
+            }
+        }
+        if let Some(r) = self.strict_v2(req, kind, chat_dialect, &view) {
+            line.protocol_error = Some(format!("strict: {}", r.1));
+            line.status = r.0.status;
+            return (r.0, Some(Pending { line }));
+        }
+        let bound = (self.cfg.strict_binding && kind == Kind::Messages).then(|| render::Bound {
+            signature: binding::signature(&view.value, view.assistant_count()),
+            tool_suffix: binding::TOOL_SUFFIX,
+            transformations: binding::check_messages(&req.headers, &view.value).unwrap_or_default(),
+        });
+        // The conformance error-400 probe: a request with no conversation.
+        if (new_route || self.cfg.conformance_responder)
+            && conformance::is_empty_request(kind, &view.value)
+        {
+            line.responder = Some("conformance".into());
             line.status = 400;
-            return (
-                MockResponse::json(400, &strict::error_body(&err)),
-                Some(Pending { line }),
-            );
+            let body = conformance::error_response(kind, chat_dialect, conformance::Case::Error400);
+            return (MockResponse::json(400, &body), Some(Pending { line }));
         }
 
         // Routing (testing.md §3.4.4): probe, then G3, then G4 task sessions, then the script.
@@ -644,6 +836,33 @@ impl Mock {
                 ),
                 meta_chunk,
             )
+        } else if let Some((case, k)) = self
+            .cfg
+            .conformance_responder
+            .then(|| conformance::detect(&view.msgs))
+            .flatten()
+        {
+            match conformance::responder_reply(case, k) {
+                Some(reply) if self.cfg.conformance_fail => (
+                    "conformance".to_string(),
+                    TurnOutcome::Action(
+                        Box::new(Action::Reply(conformance::as_text_calls(reply))),
+                        false,
+                    ),
+                    meta_chunk,
+                ),
+                Some(reply) => (
+                    "conformance".to_string(),
+                    TurnOutcome::Action(Box::new(Action::Reply(reply)), false),
+                    meta_chunk,
+                ),
+                None => {
+                    line.responder = Some("conformance".into());
+                    line.status = 400;
+                    let body = conformance::error_response(kind, chat_dialect, case);
+                    return (MockResponse::json(400, &body), Some(Pending { line }));
+                }
+            }
         } else if let Some((task, at)) = responders::detect_task(&view.msgs) {
             match self.task_script(&mut st, &task) {
                 Ok(Some(script)) => {
@@ -712,6 +931,11 @@ impl Mock {
         let model = view
             .model
             .clone()
+            .or_else(|| {
+                matches!(kind, Kind::GeminiGenerate | Kind::Messages)
+                    .then(|| wire::model_from_path(&route))
+                    .flatten()
+            })
             .unwrap_or_else(|| self.cfg.script.meta.model.clone());
         let label = match responder.split(':').next() {
             Some("script") | None => purpose.clone(),
@@ -725,11 +949,45 @@ impl Mock {
             chunk,
             thinking_disabled: view.thinking_disabled,
         };
+        let w = render::Wire {
+            dialect: chat_dialect,
+            include_usage: view.value.pointer("/stream_options/include_usage")
+                == Some(&Value::Bool(true)),
+            omit_call_ids: self.cfg.omit_call_ids,
+            include_thoughts: view
+                .value
+                .pointer("/generationConfig/thinkingConfig/includeThoughts")
+                == Some(&Value::Bool(true))
+                || view.value.pointer("/generation_config/thinking_summaries")
+                    == Some(&json!("auto")),
+            binding: bound,
+            reasoning: chat_dialect.map(|d| dialect::reasoning_for(d, &view.value)),
+            gemini,
+        };
+        let gemini = (kind == Kind::GeminiGenerate).then(|| {
+            let sse = req
+                .path
+                .split_once('?')
+                .is_some_and(|(_, q)| q.split('&').any(|kv| kv == "alt=sse"));
+            (wire::gemini_method(&route), sse)
+        });
         let resp = match action {
             Action::Reply(reply) => {
-                let (events, hit) = self.render_events(&mut st, &cx, &view, &reply);
-                line.cache_read = hit;
-                MockResponse::sse(events.into_iter().map(Part::Event).collect())
+                let usage = self.render_usage(&mut st, &cx, &w, &view, &reply);
+                line.cache_read = usage.1;
+                match gemini {
+                    Some((Some("generateContent"), _)) => {
+                        MockResponse::json(200, &render::gemini_full(&cx, &w, &reply, &usage.0))
+                    }
+                    Some((_, false)) => MockResponse::json(
+                        200,
+                        &Value::Array(render::gemini_chunks(&cx, &w, &reply, &usage.0)),
+                    ),
+                    _ => {
+                        let events = render::render_wire(&cx, &w, &reply, &usage.0);
+                        MockResponse::sse(events.into_iter().map(Part::Event).collect())
+                    }
+                }
             }
             Action::Raw(raw) => MockResponse {
                 status: raw.status,
@@ -763,9 +1021,15 @@ impl Mock {
                     Fault::Budget => budget_response(family),
                     stream_fault => {
                         let reply = reply.unwrap_or_else(render::filler_reply);
-                        let (events, hit) = self.render_events(&mut st, &cx, &view, &reply);
-                        line.cache_read = hit;
-                        MockResponse::sse(render::apply_stream_fault(&cx, events, &stream_fault))
+                        let usage = self.render_usage(&mut st, &cx, &w, &view, &reply);
+                        line.cache_read = usage.1;
+                        let events = render::render_wire(&cx, &w, &reply, &usage.0);
+                        MockResponse::sse(render::apply_stream_fault_wire(
+                            &cx,
+                            &w,
+                            events,
+                            &stream_fault,
+                        ))
                     }
                 }
             }
@@ -774,24 +1038,75 @@ impl Mock {
         (resp, Some(Pending { line }))
     }
 
-    /// Render a reply's events, running the cache simulation and updating the stats.
-    fn render_events(
+    /// A reply's usage, running the cache simulation and updating the stats; the simulated cache read.
+    fn render_usage(
         &self,
         st: &mut State,
         cx: &RenderCx,
+        w: &render::Wire,
         view: &ReqView,
         reply: &Reply,
-    ) -> (Vec<Vec<u8>>, Option<u64>) {
+    ) -> (Usage, Option<u64>) {
         let simulated = self
             .cfg
             .simulate_cache
             .then(|| st.cache.observe(cx.model, &view.prompt_bytes));
-        let think = render::effective_think(cx, reply);
+        let think = render::wire_think(cx, w, reply);
         let usage = render::compute_usage(&reply.usage, view.body_len, simulated, &think, reply);
         st.stats.last_permille = (usage.input > 0).then(|| usage.cache_read * 1000 / usage.input);
         st.stats.input_total += usage.input;
         st.stats.cache_total += usage.cache_read;
-        (render::render(cx, reply, &usage), simulated)
+        (usage, simulated)
+    }
+
+    /// The PV-18 strict modes (`--strict thinking-binding`, `dialect`, `siwc`): the 400 and its reason.
+    fn strict_v2(
+        &self,
+        req: &MockRequest,
+        kind: Kind,
+        d: Option<&'static dialect::Dialect>,
+        view: &ReqView,
+    ) -> Option<(MockResponse, String)> {
+        let bad = |body: Value, why: String| Some((MockResponse::json(400, &body), why));
+        if self.cfg.strict_binding {
+            match kind {
+                Kind::Messages => {
+                    if let Err(e) = binding::check_messages(&req.headers, &view.value) {
+                        return bad(binding::anthropic_error(&e), e);
+                    }
+                }
+                Kind::GeminiGenerate => {
+                    if let Err(e) = binding::check_gemini(&view.value) {
+                        return bad(binding::gemini_error(&e), e);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.cfg.strict_dialect
+            && let Some(d) = d
+            && let Some((param, msg)) = strict::check_dialect(d, view)
+        {
+            let body = dialect::error_body(
+                d,
+                400,
+                &msg,
+                "invalid_request_error",
+                param.as_deref(),
+                None,
+            );
+            return bad(body, msg);
+        }
+        if self.cfg.strict_siwc
+            && kind == Kind::Responses
+            && let Some((param, msg)) = strict::check_siwc(view)
+        {
+            // The plan route's code for a refused capability (D-facts W-D-08).
+            let body = json!({"error": {"code": "subscription_sharing_unsupported_capability", "message": msg, "param": param,
+                                        "type": "invalid_request_error"}});
+            return bad(body, msg);
+        }
+        None
     }
 
     fn task_script(&self, st: &mut State, task: &str) -> Result<Option<Arc<Script>>, String> {
@@ -854,3 +1169,5 @@ fn not_found(path: &str) -> MockResponse {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v2;

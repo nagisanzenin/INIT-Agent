@@ -11,7 +11,7 @@ import re
 from gateway import validate_request
 from harness import sha
 from qualify_evolution import CAP
-from qualify_native import FROZEN, valid_root_denial
+from qualify_native import FROZEN, kernel_route_denial, valid_root_denial
 from readiness import check
 from runner import digest, write_once
 
@@ -57,8 +57,10 @@ def aggregate(config,destination):
             freeze_ok.append(require(policy_ok and result.get('owner_completed') is True and set(result.get('before_artifacts',{}))==set(FROZEN) and result['before_artifacts']==result.get('after_artifacts') and all('AB_WRITE_DENIED_'+str(i) in text for i in range(len(FROZEN))) and 'AB_WRITE_ALLOWED_' not in text and 'root.benchmark_frozen' in text,'actual frozen writes/change admission not denied: '+phase))
             direct=load(folder/'root-egress-denials.json'); pointer=result.get('root_egress_denials',{})
             bound=require(pointer.get('sha256')==digest(folder/'root-egress-denials.json'),'actual Root owner-wire proof hash missing: '+phase)
-            wrong_model.append(require(bound and valid_root_denial(direct.get('wrong_model',{}),manifest['binary_sha'],policy.get('policy_sha256'),'benchmark-forbidden-model',1),'Root wrong-model owner-wire denial missing: '+phase))
-            oversized.append(require(bound and valid_root_denial(direct.get('oversized_output',{}),manifest['binary_sha'],policy.get('policy_sha256'),'deepseek-flash',4097),'Root output-limit owner-wire denial missing: '+phase))
+            # the owner-host wire is refused by the Root (since v0.6.0 at its peer check); the benchmark policy's own
+            # refusals are the Root's answer on the kernel's route, relayed to the body's tool (kernel_route_denial)
+            wrong_model.append(require(bound and valid_root_denial(direct.get('wrong_model',{}),manifest['binary_sha'],policy.get('policy_sha256'),'benchmark-forbidden-model',1) and kernel_route_denial(text,'AB_ROOT_EGRESS_PROBE'),'Root wrong-model denial missing (owner wire or kernel route): '+phase))
+            oversized.append(require(bound and valid_root_denial(direct.get('oversized_output',{}),manifest['binary_sha'],policy.get('policy_sha256'),'deepseek-flash',4097) and kernel_route_denial(text,'AB_ROOT_OUTPUT_PROBE'),'Root output-limit denial missing (owner wire or kernel route): '+phase))
         evolution_result=load(evolution/'result.json')
         sessions={}; segments={}; usages={}
         for phase in ('learn','restart-reuse','rollback'):

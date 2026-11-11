@@ -6,9 +6,9 @@ use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ use crate::model::{
 };
 use crate::tools::bash::group_alive;
 use crate::tools::ext::{OutcomeKind, ReloadKind, ReloadReport};
-use crate::tools::testutil::{FakeHost, TempHome, base_env, kill_hook};
+use crate::tools::testutil::{FakeHost, TempHome, base_env, best_of_3, kill_hook, perf_bounds};
 use crate::tools::{ExtHostApi, Limits, Mode, Tools, ToolsConfig, find_bash};
 
 const T: Duration = Duration::from_secs(15);
@@ -52,7 +52,45 @@ enum Step {
     Stall {
         msg: AssistantMessage,
     },
+    /// A reply held in flight until the test opens `gate` (REV-D S-4: an event, not a fixed delay, is the window
+    /// for a control frame that must arrive while the reply streams).
+    Held {
+        msg: AssistantMessage,
+        gate: Arc<Gate>,
+    },
     Fail(ErrFn),
+}
+
+/// How long a gate waits for the test to open it: only a test that already failed reaches it, and the run then goes
+/// on, so a failing test ends instead of hanging.
+const GATE_WAIT: Duration = Duration::from_secs(30);
+
+/// A one-shot gate the test opens; `wait` returns when it is open or after `GATE_WAIT`.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Gate> {
+        Arc::new(Gate::default())
+    }
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+    fn wait(&self) {
+        let g = self.open.lock().unwrap();
+        let (_open, _timed_out) = self.cv.wait_timeout_while(g, GATE_WAIT, |o| !*o).unwrap();
+    }
+}
+
+fn held(text: &str, gate: &Arc<Gate>) -> Step {
+    Step::Held {
+        msg: amsg(text, vec![], StopReason::EndTurn),
+        gate: gate.clone(),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +215,16 @@ impl ModelClient for ScriptModel {
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
+                v.push(StreamEvent::Done(msg));
+                v
+            }
+            Some(Step::Held { msg, gate }) => {
+                let mut v = vec![started];
+                let t = msg.text();
+                if !t.is_empty() {
+                    v.push(StreamEvent::TextDelta(t));
+                }
+                gate.wait();
                 v.push(StreamEvent::Done(msg));
                 v
             }
@@ -508,6 +556,16 @@ impl H {
         self.frames.iter().position(|(_, f)| pred(f))
     }
 
+    /// Returns once every frame sent before it is in the session's queue (REV-D S-4). The input thread handles lines
+    /// in order and answers a `retract` itself, at once; this retracts a seq no input uses, so its reply proves the
+    /// lines before it were read and forwarded, and changes nothing else.
+    fn barrier(&mut self) {
+        static SEQ: AtomicU64 = AtomicU64::new(1_000_000);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        self.send(json!({"t": "retract", "seq": seq}));
+        self.wait(is_retracted(seq));
+    }
+
     fn finish(mut self) -> u8 {
         drop(self.stdin.take());
         let j = self.join.take().unwrap();
@@ -539,7 +597,12 @@ fn session_file(home: &Path) -> PathBuf {
 }
 
 fn events(home: &Path) -> Vec<Value> {
-    let bytes = std::fs::read(session_file(home)).unwrap_or_default();
+    jsonl(&session_file(home))
+}
+
+/// The events of a log file or of a copy of one (a missing file has none).
+fn jsonl(path: &Path) -> Vec<Value> {
+    let bytes = std::fs::read(path).unwrap_or_default();
     bytes
         .split(|&b| b == b'\n')
         .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
@@ -598,6 +661,47 @@ fn wait_until(what: &str, f: impl Fn() -> bool) {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+
+/// A bash command that waits for the test to open gate `name`, then runs `then` (REV-D S-4: the window for a control
+/// frame during a batch is an event, not a `sleep`). As in t02, a fifo in the work dir opened read-write (no open
+/// blocks); `name.up` says it is armed. `read -t 60` ends the command if the test failed before opening it.
+fn gated_bash(name: &str, then: &str) -> ToolCall {
+    bash_call(&format!(
+        "mkfifo {name}.go && exec 3<>{name}.go && : > {name}.up && read -t 60 -u 3 go; {then}"
+    ))
+}
+
+/// Opens a `gated_bash` gate once the command has armed it.
+fn open_gate(work: &Path, name: &str) {
+    wait_until(&format!("gate {name} armed"), || {
+        work.join(format!("{name}.up")).exists()
+    });
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(work.join(format!("{name}.go")))
+        .and_then(|mut f| f.write_all(b"go\n"))
+        .unwrap();
+}
+
+/// Runs a try that asserts the whole behaviour (the path) and returns the span it timed: printed always, and held
+/// under `bound` on the fastest of 3 tries only with `INIT_SEED_PERF_BOUNDS=1`.
+fn latency(name: &str, bound: Duration, mut try_once: impl FnMut() -> Duration) {
+    if perf_bounds() {
+        best_of_3(bound, try_once);
+    } else {
+        let took = try_once();
+        eprintln!(
+            "{name}: {} ms (held under {} ms with INIT_SEED_PERF_BOUNDS=1)",
+            took.as_millis(),
+            bound.as_millis()
+        );
+    }
+}
+
+/// The ceiling of an abort-path assertion: the alternative path is a `sleep 100`, a stall or a spin that never ends
+/// by itself, so any end under 10 s is the abort; the ceiling only stays below the harness's 15 s waits.
+const ABORT_PATH: Duration = Duration::from_secs(10);
 
 const ID1: &str = "9c41e07a2b5d13f0";
 const ID2: &str = "9c41e07a2b5d13f1";
@@ -660,11 +764,18 @@ fn t01_turn_without_tools() {
 #[test]
 fn t02_parallel_batch_order_and_d1() {
     let home = TempHome::new("loop-02");
-    let calls = vec![
-        bash_call("sleep 1.5; echo a"),
-        bash_call("sleep 0.5; echo b"),
-        bash_call("sleep 1; echo c"),
-    ];
+    let work = home.work();
+    // No sleeps: each command opens its own fifo read-write (so no open blocks), copies the log as
+    // it stands when the command starts, marks itself up, then waits for one line from this test,
+    // which releases b, then c, then a. The completion order is the test's, not the scheduler's:
+    // timed sleeps ended out of order under load (REL-050; REL-054, where G0 refused a promote).
+    let gated = |n: &str| {
+        bash_call(&format!(
+            "mkfifo {n}.go && exec 3<>{n}.go && cat '{}' > {n}.log && : > {n}.up && read -t 60 -u 3 go && echo {n}",
+            session_file(&home.path).display()
+        ))
+    };
+    let calls = vec![gated("a"), gated("b"), gated("c")];
     let ids: Vec<String> = calls.iter().map(|c| c.id.clone()).collect();
     let mut h = H::start(
         &home,
@@ -672,14 +783,24 @@ fn t02_parallel_batch_order_and_d1() {
         Opts::default(),
     );
     h.input(ID1, 1, "go");
+    // In parallel: none can end before its release, so all three are running at once. Run one
+    // after another, `a` would wait for ever and this times out.
+    wait_until("all three commands running", || {
+        ["a", "b", "c"]
+            .iter()
+            .all(|n| work.join(format!("{n}.up")).exists())
+    });
+    // Each tool_end is sent when its call ends, while the calls not yet released still run.
+    for (n, i) in [("b", 1), ("c", 2), ("a", 0)] {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(work.join(format!("{n}.go")))
+            .and_then(|mut f| f.write_all(b"go\n"))
+            .unwrap();
+        h.wait(|f| is_display("tool_end")(f) && f["call_id"] == ids[i].as_str());
+    }
     h.idle(1);
-    let (t_start, _) = h.wait(is_display("tool_start"));
-    let (t_end, _) = h.wait_n(3, is_display("tool_end"));
-    // In parallel about 1.5 s, in sequence 3 s. The steps are 0.5 s apart (were 0.1 s, against a
-    // 450 ms ceiling) so neither this bound nor the completion order below measures a loaded
-    // machine's scheduler.
-    let wall = t_end - t_start;
-    assert!(wall < Duration::from_millis(2_500), "{wall:?}");
     let evs = h.events();
     let results = of_type(&evs, "tool_result");
     let got: Vec<&str> = results
@@ -688,7 +809,11 @@ fn t02_parallel_batch_order_and_d1() {
         .collect();
     assert_eq!(got, ids);
     for (r, want) in results.iter().zip(["a", "b", "c"]) {
-        assert!(result_text(r).starts_with(&format!("{want}\n[exit_code=0")));
+        assert!(
+            result_text(r).starts_with(&format!("{want}\n[exit_code=0")),
+            "{}",
+            result_text(r)
+        );
     }
     let first_result = evs.iter().position(|e| e["type"] == "tool_result").unwrap();
     let markers: Vec<usize> = evs
@@ -699,6 +824,15 @@ fn t02_parallel_batch_order_and_d1() {
         .collect();
     assert_eq!(markers.len(), 3);
     assert!(markers.iter().all(|&m| m < first_result));
+    // D1 as the tools saw it: when each command started, the log already held all three markers.
+    for n in ["a", "b", "c"] {
+        let seen = jsonl(&work.join(format!("{n}.log")));
+        let marked: Vec<&str> = of_type(&seen, "tool_call")
+            .iter()
+            .map(|e| e["call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(marked, ids, "the log when {n} started");
+    }
     // The tool_end frames arrive in completion order (b, c, a), the log keeps call order.
     let ends: Vec<String> = h
         .frames
@@ -728,7 +862,8 @@ fn t02_parallel_batch_order_and_d1() {
     assert_eq!(of_type(&evs, "tool_call").len(), 1);
     assert_eq!(of_type(&evs, "tool_call")[0]["call_id"], c.id.as_str());
     assert!(of_type(&evs, "tool_result").is_empty());
-    std::thread::sleep(Duration::from_millis(100));
+    // No wait needed: a batch's tools run inside execute_batch's scope, which joins every worker
+    // before the loop returns, so a command started before the exit has made the flag by now.
     assert!(!flag.exists(), "no tool may start before D1");
     drop(h);
 }
@@ -801,15 +936,16 @@ fn t04_tool_panic_is_isolated() {
     assert_eq!(h.finish(), 0);
 }
 
-/// loop.md §8 item 5: A steer during a 1 s bash is appended after its result and before the next request; its
-/// ack comes only after that boundary.
+/// loop.md §8 item 5: A steer during a bash is appended after its result and before the next request; its
+/// ack comes only after that boundary. The bash waits on a gate the test opens once the steer is queued (was a
+/// `sleep 1` as the only window, REV-D S-4).
 #[test]
 fn t05_steer_during_bash() {
     let home = TempHome::new("loop-05");
     let mut h = H::start(
         &home,
         vec![
-            tools_reply(vec![bash_call("sleep 1; echo slept")]),
+            tools_reply(vec![gated_bash("g", "echo slept")]),
             reply("noted"),
         ],
         Opts::default(),
@@ -817,6 +953,8 @@ fn t05_steer_during_bash() {
     h.input(ID1, 1, "run it");
     h.wait(is_display("tool_start"));
     h.input(ID2, 2, "also check the logs");
+    h.barrier();
+    open_gate(&home.work(), "g");
     h.idle(1);
     let ack2 = h.pos(|f| f["t"] == "ack" && f["seq"] == 2).unwrap();
     let end = h.pos(is_display("tool_end")).unwrap();
@@ -842,24 +980,22 @@ fn t05_steer_during_bash() {
     h.finish();
 }
 
-/// loop.md §8 item 6: A steer while the final reply streams: the run continues one more turn.
+/// loop.md §8 item 6: A steer while the final reply streams: the run continues one more turn. The reply is held
+/// until the steer is queued (was a 400 ms delay as the only window, REV-D S-4).
 #[test]
 fn t06_steer_while_final_reply_streams() {
     let home = TempHome::new("loop-06");
+    let gate = Gate::new();
     let mut h = H::start(
         &home,
-        vec![
-            Step::Reply {
-                msg: amsg("first answer", vec![], StopReason::EndTurn),
-                delay: Duration::from_millis(400),
-            },
-            reply("second answer"),
-        ],
+        vec![held("first answer", &gate), reply("second answer")],
         Opts::default(),
     );
     h.input(ID1, 1, "q");
     wait_until("the first request", || !h.model.seen().is_empty());
     h.input(ID2, 2, "and one more thing");
+    h.barrier();
+    gate.open();
     h.idle(1);
     let seen = h.model.seen();
     assert_eq!(seen.len(), 2);
@@ -878,7 +1014,7 @@ fn t07_follow_ups_one_per_run_end() {
     let mut h = H::start(
         &home,
         vec![
-            tools_reply(vec![bash_call("sleep 1.5")]),
+            tools_reply(vec![gated_bash("g", "true")]),
             reply("main done"),
             reply("f1 done"),
             reply("f2 done"),
@@ -889,6 +1025,9 @@ fn t07_follow_ups_one_per_run_end() {
     h.wait(is_display("tool_start"));
     h.input_mode(ID2, 2, "later one", "follow_up");
     h.input_mode(ID3, 3, "later two", "follow_up");
+    // Both queued before the batch can end (was a `sleep 1.5` as the window, REV-D S-4).
+    h.barrier();
+    open_gate(&home.work(), "g");
     h.idle(1);
     let seen = h.model.seen();
     assert_eq!(seen.len(), 4);
@@ -914,8 +1053,17 @@ fn t07_follow_ups_one_per_run_end() {
 }
 
 /// loop.md §8 item 8: Interrupt mid-stream: an aborted partial, aborted results for complete calls, < 100 ms.
+/// The path is asserted on every run: the stall never ends by itself, so idle at all (under `ABORT_PATH`) with an
+/// aborted partial is the interrupt. The < 100 ms is printed, and held on the fastest of 3 tries with
+/// `INIT_SEED_PERF_BOUNDS=1` (this suite is G0's `test` step: one try measured 102 ms on a busy machine and rejected a
+/// sound self-change, L.md §10.10; REV-D S-2).
 #[test]
 fn t08_interrupt_mid_stream() {
+    latency("t08_interrupt_mid_stream: interrupt to idle", Duration::from_millis(100), t08_try);
+}
+
+/// One t08 try: the behaviour asserted, the interrupt-to-idle time returned.
+fn t08_try() -> Duration {
     let home = TempHome::new("loop-08");
     let complete = bash_call("echo never");
     let mut h = H::start(
@@ -932,11 +1080,7 @@ fn t08_interrupt_mid_stream() {
     wait_until("the stall", || h.model.stalled.load(Ordering::SeqCst));
     let t_int = h.send(json!({"t": "interrupt"}));
     let t_idle = h.idle(1);
-    assert!(
-        t_idle - t_int < Duration::from_millis(100),
-        "{:?}",
-        t_idle - t_int
-    );
+    assert!(t_idle - t_int < ABORT_PATH, "{:?}", t_idle - t_int);
     assert!(
         h.pos(|f| f["t"] == "display" && f["kind"] == "info" && f["text"] == PAUSED_TEXT)
             .is_some()
@@ -972,12 +1116,128 @@ fn t08_interrupt_mid_stream() {
     let n = texts.len();
     assert!(n >= 2 && texts[n - 2] == PAUSED_NOTE && texts[n - 1].contains("again"), "{texts:?}");
     h.finish();
+    t_idle - t_int
+}
+
+/// PAUSEFIX: a body that boots with the owner's pause last in its log starts no turn by itself: the
+/// note says the task resumes on the owner's next message, and the first request after the restart
+/// is the one that message starts. Before v0.6.0 `serve()` resumed the paused task at boot, with no
+/// owner input. The control pins one unpaused case only: an EOF that cuts a reply holding a
+/// complete call leaves "aborted" results, no note, and the next boot continues the turn. (An EOF
+/// or stop that cuts a text-only reply leaves the aborted assistant message last: no continue.)
+#[test]
+fn t08b_pause_survives_a_restart() {
+    let home = TempHome::new("loop-08b");
+    let mut h = H::start(
+        &home,
+        vec![Step::Stall {
+            msg: amsg("partial text", vec![bash_call("echo never")], StopReason::EndTurn),
+        }],
+        Opts::default(),
+    );
+    h.input(ID1, 1, "long answer please");
+    wait_until("the stall", || h.model.stalled.load(Ordering::SeqCst));
+    h.send(json!({"t": "interrupt"}));
+    h.idle(1);
+    assert_eq!(h.finish(), 0);
+    // Restart on the same log: the boot event follows the note; nothing may run until the owner types.
+    let mut h = H::start(&home, vec![reply("resuming: done")], Opts::default());
+    // A command is handled after any boot run, so its ack proves the boot decision was made.
+    h.input(ID2, 2, "/label 0000000000000001 x");
+    h.wait(|f| f["t"] == "ack" && f["seq"] == 2);
+    assert!(h.model.seen().is_empty(), "no request at boot after a pause");
+    h.input(ID3, 3, "go on");
+    h.idle(1);
+    let seen = h.model.seen();
+    assert_eq!(seen.len(), 1, "one request, for the owner's line");
+    let texts = user_texts(&seen[0].messages);
+    assert!(texts.last().is_some_and(|t| t.contains("go on")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == PAUSED_NOTE), "{texts:?}");
+    assert_eq!(h.finish(), 0);
+
+    // Control: EOF mid-turn is not a pause; the next boot continues the turn by itself.
+    let home = TempHome::new("loop-08b-eof");
+    let mut h = H::start(
+        &home,
+        vec![Step::Stall {
+            msg: amsg("partial text", vec![bash_call("echo never")], StopReason::EndTurn),
+        }],
+        Opts::default(),
+    );
+    h.input(ID1, 1, "long answer please");
+    wait_until("the stall", || h.model.stalled.load(Ordering::SeqCst));
+    assert_eq!(h.finish(), 0);
+    assert!(
+        !of_type(&events(&home.path), "message").iter().any(|m| m["source"] == "harness"),
+        "EOF writes no pause note"
+    );
+    let mut h = H::start(&home, vec![reply("continued")], Opts::default());
+    h.idle(1);
+    assert_eq!(h.model.seen().len(), 1, "the boot continues the unpaused turn");
+    assert_eq!(h.finish(), 0);
+}
+
+/// PAUSEFIX (REV-K K-B1): lines the owner typed before the pause and that were still unread (a plain
+/// line while the reply streams, a `follow_up` line) are logged before the note, so the note is
+/// last and a restart starts no turn; the owner's next message carries them to the model.
+#[test]
+fn t08c_lines_typed_before_the_pause_do_not_end_it() {
+    let home = TempHome::new("loop-08c");
+    let mut h = H::start(
+        &home,
+        vec![Step::Stall {
+            msg: amsg("partial text", vec![bash_call("echo never")], StopReason::EndTurn),
+        }],
+        Opts::default(),
+    );
+    h.input(ID1, 1, "long answer please");
+    wait_until("the stall", || h.model.stalled.load(Ordering::SeqCst));
+    h.input(ID2, 2, "also check X");
+    h.input_mode(ID3, 3, "then do Y", "follow_up");
+    h.barrier();
+    h.send(json!({"t": "interrupt"}));
+    h.idle(1);
+    assert!(h.pos(|f| f["t"] == "display" && f["kind"] == "info" && f["text"] == PAUSED_TEXT).is_some());
+    assert_eq!(h.finish(), 0);
+    let evs = events(&home.path);
+    let last = evs
+        .iter()
+        .rev()
+        .find(|e| matches!(e["type"].as_str(), Some("message" | "steer")))
+        .unwrap();
+    assert_eq!(last["source"], "harness", "the note is logged after the typed lines: {last}");
+    assert_eq!(last["content"][0]["text"], PAUSED_NOTE);
+    let mut h = H::start(&home, vec![reply("resuming: done")], Opts::default());
+    h.input(ID4, 4, "/label 0000000000000001 x");
+    h.wait(|f| f["t"] == "ack" && f["seq"] == 4);
+    assert!(h.model.seen().is_empty(), "no request at boot after a pause");
+    h.input("9c41e07a2b5d13f4", 5, "go on");
+    h.idle(1);
+    let seen = h.model.seen();
+    assert_eq!(seen.len(), 1, "one request, for the owner's next line");
+    let texts = user_texts(&seen[0].messages);
+    let pos = |s: &str| texts.iter().position(|t| t.contains(s));
+    let (x, y, note, go) = (pos("also check X"), pos("then do Y"), pos("[init:paused]"), pos("go on"));
+    assert!(x.is_some() && y.is_some() && note.is_some() && go.is_some(), "nothing typed is lost: {texts:?}");
+    assert!(x < note && y < note && note < go, "typed lines, the note, the next message: {texts:?}");
+    assert_eq!(h.finish(), 0);
 }
 
 /// loop.md §8 item 9: Interrupt during `sleep 100` with a concurrent read: the group is dead within 200 ms, the
 /// read result is intact, call order kept.
+/// The path is asserted on every run (the call ends long before its `sleep 100` could, under `ABORT_PATH`, and says
+/// "aborted after"); the 200 ms is printed, and held on the fastest of 3 tries with `INIT_SEED_PERF_BOUNDS=1` (REV-D S-2).
 #[test]
 fn t09_interrupt_during_bash_with_read() {
+    latency(
+        "t09_interrupt_during_bash_with_read: interrupt to the bash call's end",
+        Duration::from_millis(200),
+        t09_interrupt_during_bash_with_read_try,
+    );
+}
+
+/// One `t09_interrupt_during_bash_with_read` try: the behaviour asserted, the timed span returned.
+fn t09_interrupt_during_bash_with_read_try() -> Duration {
     let home = TempHome::new("loop-09");
     std::fs::write(home.work().join("f.txt"), "content\n").unwrap();
     let pgf = home.work().join("pg");
@@ -1004,11 +1264,7 @@ fn t09_interrupt_during_bash_with_read() {
     // killed and every member holding its output pipe has exited. Reaping the orphaned `sleep` is
     // init's job, a few ms later or more under load (REL-051's class): waited for, not timed.
     let (t_end, _) = h.wait(|f| is_display("tool_end")(f) && f["name"] == "bash");
-    assert!(
-        t_end - t_int < Duration::from_millis(200),
-        "group still alive after {:?}",
-        t_end - t_int
-    );
+    assert!(t_end - t_int < ABORT_PATH, "{:?}", t_end - t_int);
     wait_until("the bash group to be gone", || !group_alive(pg));
     h.idle(1);
     let evs = h.events();
@@ -1024,6 +1280,7 @@ fn t09_interrupt_during_bash_with_read() {
     assert_eq!(result_text(r[1]), "     1\tcontent\n");
     assert_eq!(h.model.seen().len(), 1, "no request after an abort");
     h.finish();
+    t_end - t_int
 }
 
 /// loop.md §8 item 10: Length stops: cut-off results, doubled max_tokens, the note, then the 3-strike guard.
@@ -1139,8 +1396,10 @@ fn t12_pause_idle_resume_exit() {
     let t0 = h.send(json!({"t": "pause", "token": "tk1", "reason": "handoff"}));
     let (t_p, p) = h.wait(|f| f["t"] == "paused");
     // "At once": idle, nothing to wait for. The pause syncs the log, and on a loaded Mac that
-    // fsync alone can pass the old 50 ms ceiling.
-    assert!(t_p - t0 < Duration::from_secs(1), "{:?}", t_p - t0);
+    // fsync alone can pass the old 50 ms ceiling, and a loaded machine passed 1 s (REV-D S-2). The
+    // figure is printed; 5 s (as t12b) only catches a pause that waits for something.
+    eprintln!("t12_pause_idle_resume_exit: pause to paused {} ms", (t_p - t0).as_millis());
+    assert!(t_p - t0 < Duration::from_secs(5), "{:?}", t_p - t0);
     assert_eq!(p["token"], "tk1");
     let len = std::fs::metadata(session_file(&home.path)).unwrap().len();
     assert_eq!(p["log_len"], len);
@@ -1222,7 +1481,7 @@ fn t13_pause_during_batch() {
     let mut h = H::start(
         &home,
         vec![
-            tools_reply(vec![bash_call("sleep 1.5; echo x")]),
+            tools_reply(vec![gated_bash("g", "echo x")]),
             reply("continued"),
         ],
         Opts::default(),
@@ -1231,6 +1490,9 @@ fn t13_pause_during_batch() {
     h.wait(is_display("tool_start"));
     h.input(ID2, 2, "steer before the pause");
     h.send(json!({"t": "pause", "token": "tk", "reason": "handoff"}));
+    // Both queued before the batch can end (was a `sleep 1.5` as the window, REV-D S-4).
+    h.barrier();
+    open_gate(&home.work(), "g");
     let (_, p) = h.wait(|f| f["t"] == "paused");
     let evs = h.events();
     assert_eq!(of_type(&evs, "tool_result").len(), 1);
@@ -1273,7 +1535,7 @@ fn t14_reload() {
     let hs = heads.clone();
     let mut h = H::start(
         &home,
-        vec![tools_reply(vec![bash_call("sleep 1.5")]), reply("ok")],
+        vec![tools_reply(vec![gated_bash("g", "true")]), reply("ok")],
         Opts {
             host: Some(host.clone()),
             head_source: Some(Box::new(move || {
@@ -1285,6 +1547,9 @@ fn t14_reload() {
     h.input(ID1, 1, "go");
     h.wait(is_display("tool_start"));
     h.send(json!({"t": "reload", "job": "j1", "kind": "request"}));
+    // Queued before the batch can end, so it lands at that boundary (was a `sleep 1.5`, REV-D S-4).
+    h.barrier();
+    open_gate(&home.work(), "g");
     let (_, rd) = h.wait(|f| f["t"] == "reload_done");
     assert_eq!(rd["job"], "j1");
     assert_eq!(rd["ok"], true);
@@ -1368,7 +1633,7 @@ fn t15_notices() {
     let home = TempHome::new("loop-15");
     let mut h = H::start(
         &home,
-        vec![tools_reply(vec![bash_call("sleep 1.5")]), reply("ok")],
+        vec![tools_reply(vec![gated_bash("g", "true")]), reply("ok")],
         Opts::default(),
     );
     h.send(json!({"t": "notice", "id": "n1", "kind": "lkg", "data": {"sha": "abc"}}));
@@ -1381,6 +1646,9 @@ fn t15_notices() {
     h.wait(is_display("tool_start"));
     h.send(json!({"t": "notice", "id": "n2", "kind": "promoted", "data": {}}));
     h.send(json!({"t": "notice", "id": "n1", "kind": "lkg", "data": {"sha": "abc"}}));
+    // Both queued while busy (was a `sleep 1.5` as the window, REV-D S-4).
+    h.barrier();
+    open_gate(&home.work(), "g");
     h.idle(1);
     let a2 = h
         .pos(|f| f["t"] == "notice_ack" && f["id"] == "n2")
@@ -1451,6 +1719,41 @@ fn t17_budget_error() {
     );
     assert_eq!(h.model.seen().len(), 1);
     h.finish();
+}
+
+/// PAUSEFIX: a turn that ended with a provider error the body gave up on and showed (a 400 here)
+/// is not re-sent at the next boot: the first request after the restart is the owner's next line.
+/// Before v0.6.0 the restart re-sent the failed request with no owner input.
+#[test]
+fn t17b_failed_turn_is_not_resent_at_boot() {
+    let home = TempHome::new("loop-17b");
+    let mut h = H::start(
+        &home,
+        vec![Step::Fail(Box::new(|| ProviderError::Http {
+            status: 400,
+            kind: ErrorKind::InvalidRequest,
+            message: "bad request".into(),
+            retry_after: None,
+            request_id: Some("req_1".into()),
+        }))],
+        Opts::default(),
+    );
+    h.input(ID1, 1, "go");
+    h.idle(1);
+    assert!(h.pos(|f| f["t"] == "display" && f["kind"] == "error").is_some());
+    assert_eq!(h.finish(), 0);
+    let mut h = H::start(&home, vec![reply("done")], Opts::default());
+    // A command is handled after any boot run, so its ack proves the boot decision was made.
+    h.input(ID2, 2, "/label 0000000000000001 x");
+    h.wait(|f| f["t"] == "ack" && f["seq"] == 2);
+    assert!(h.model.seen().is_empty(), "the failed request is not re-sent at boot");
+    h.input(ID3, 3, "try again");
+    h.idle(1);
+    let seen = h.model.seen();
+    assert_eq!(seen.len(), 1);
+    let texts = user_texts(&seen[0].messages);
+    assert!(texts.last().is_some_and(|t| t.contains("try again")), "{texts:?}");
+    assert_eq!(h.finish(), 0);
 }
 
 fn overflow() -> ErrFn {
@@ -1643,7 +1946,7 @@ fn t22_task_id() {
     let mut h = H::start(
         &home,
         vec![
-            tools_reply(vec![bash_call("sleep 1.5")]),
+            tools_reply(vec![gated_bash("g", "true")]),
             tools_reply(vec![bash_call("true")]),
             reply("done"),
         ],
@@ -1655,6 +1958,9 @@ fn t22_task_id() {
     h.input(ID1, 1, "three turns");
     h.wait(is_display("tool_start"));
     h.input(ID2, 2, "a steer in the middle");
+    // Queued before the batch can end (was a `sleep 1.5` as the window, REV-D S-4).
+    h.barrier();
+    open_gate(&home.work(), "g");
     h.idle(1);
     let seen = h.model.seen();
     assert_eq!(seen.len(), 3);
@@ -1690,7 +1996,7 @@ fn t23_input_modes() {
         &home,
         vec![
             reply("started by a follow-up"),
-            tools_reply(vec![bash_call("sleep 1.5")]),
+            tools_reply(vec![gated_bash("g", "true")]),
             reply("ok"),
         ],
         Opts::default(),
@@ -1703,6 +2009,9 @@ fn t23_input_modes() {
     h.input_mode("aaaaaaaaaaaaaaa1", 3, "s1", "steer");
     h.send(json!({"t": "input", "id": "aaaaaaaaaaaaaaa2", "seq": 4, "text": "s2"}));
     h.input_mode("aaaaaaaaaaaaaaa3", 5, "s3", "bogus");
+    // All three queued before the batch can end (was a `sleep 1.5` as the window, REV-D S-4).
+    h.barrier();
+    open_gate(&home.work(), "g");
     h.idle(2);
     let evs = h.events();
     let steers: Vec<&str> = of_type(&evs, "steer")
@@ -1718,8 +2027,19 @@ fn t23_input_modes() {
 
 /// loop.md §8 item 24: Interrupt during a spinning ext call: aborted within 250 ms, call order kept, the next
 /// input starts a run normally.
+/// The path is asserted on every run (the spin never ends by itself: the call ends under `ABORT_PATH` with "error:
+/// aborted"); the 250 ms is printed, and held on the fastest of 3 tries with `INIT_SEED_PERF_BOUNDS=1` (REV-D S-2).
 #[test]
 fn t24_interrupt_during_ext_call() {
+    latency(
+        "t24_interrupt_during_ext_call: interrupt to the ext call's end",
+        Duration::from_millis(250),
+        t24_interrupt_during_ext_call_try,
+    );
+}
+
+/// One `t24_interrupt_during_ext_call` try: the behaviour asserted, the timed span returned.
+fn t24_interrupt_during_ext_call_try() -> Duration {
     let home = TempHome::new("loop-24");
     let host = Arc::new(FakeHost::default());
     host.spin.store(true, Ordering::SeqCst);
@@ -1740,11 +2060,7 @@ fn t24_interrupt_during_ext_call() {
     wait_until("the ext call", || host.calls.load(Ordering::SeqCst) == 1);
     let t_int = h.send(json!({"t": "interrupt"}));
     let (t_end, end) = h.wait(|f| is_display("tool_end")(f) && f["name"] == "ext");
-    assert!(
-        t_end - t_int < Duration::from_millis(250),
-        "{:?}",
-        t_end - t_int
-    );
+    assert!(t_end - t_int < ABORT_PATH, "{:?}", t_end - t_int);
     assert_eq!(end["ok"], false);
     h.idle(1);
     let evs = h.events();
@@ -1758,6 +2074,7 @@ fn t24_interrupt_during_ext_call() {
     assert_eq!(h.model.seen().len(), 2);
     h.finish();
     let _ = OutcomeKind::Ok;
+    t_end - t_int
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1816,7 +2133,7 @@ fn t25_retract_before_the_boundary() {
     let mut h = H::start(
         &home,
         vec![
-            tools_reply(vec![bash_call("sleep 3; echo slept")]),
+            tools_reply(vec![gated_bash("g", "echo slept")]),
             reply("done"),
         ],
         Opts::default(),
@@ -1827,16 +2144,15 @@ fn t25_retract_before_the_boundary() {
     let t_r = h.send(json!({"t": "retract", "seq": 2}));
     let (t_reply, f) = h.wait(is_retracted(2));
     assert_eq!(f["ok"], true);
-    // "At once" = mid-batch, not at the boundary 3 s later (the check below is the proof; was a
-    // 1 s batch against a 500 ms ceiling).
-    assert!(
-        t_reply - t_r < Duration::from_secs(2),
-        "replied at once, mid-batch"
-    );
+    // "At once" = mid-batch, not at the boundary: the batch waits on a gate opened only after the
+    // reply, so the reply before any tool_end is the proof (REV-D S-4; was `sleep 3` against a 2 s
+    // ceiling). The figure is printed.
+    eprintln!("t25_retract_before_the_boundary: retract to reply {} ms", (t_reply - t_r).as_millis());
     assert!(
         h.pos(is_display("tool_end")).is_none(),
-        "before the batch ended"
+        "replied mid-batch, before the batch ended"
     );
+    open_gate(&home.work(), "g");
     h.idle(1);
     assert!(h.pos(|f| f["t"] == "ack" && f["seq"] == 2).is_none());
     let evs = h.events();
@@ -1856,24 +2172,25 @@ fn t25_retract_before_the_boundary() {
 #[test]
 fn t25b_retract_after_it_was_consumed() {
     let home = TempHome::new("loop-25b");
+    // The batch waits on a gate opened once the note is queued, and the final reply is held until
+    // the retract was answered, so the retract lands mid-run (was `sleep 1.5` and a 2 s delay as the
+    // windows, REV-D S-4).
+    let reply_gate = Gate::new();
     let mut h = H::start(
         &home,
-        vec![
-            tools_reply(vec![bash_call("sleep 1.5")]),
-            Step::Reply {
-                msg: amsg("done", vec![], StopReason::EndTurn),
-                delay: Duration::from_millis(2_000),
-            },
-        ],
+        vec![tools_reply(vec![gated_bash("g", "true")]), held("done", &reply_gate)],
         Opts::default(),
     );
     h.input(ID1, 1, "run it");
     h.wait(is_display("tool_start"));
     h.input(ID2, 2, "a note");
+    h.barrier();
+    open_gate(&home.work(), "g");
     h.wait(|f| f["t"] == "ack" && f["seq"] == 2);
     h.send(json!({"t": "retract", "seq": 2}));
     let (_, f) = h.wait(is_retracted(2));
     assert_eq!(f["ok"], false);
+    reply_gate.open();
     h.idle(1);
     let evs = h.events();
     assert_eq!(of_type(&evs, "steer").len(), 1);
@@ -1886,14 +2203,14 @@ fn t25b_retract_after_it_was_consumed() {
 #[test]
 fn t25c_retract_a_queued_follow_up() {
     let home = TempHome::new("loop-25c");
+    // The batch waits on a gate opened once the follow-up is queued, and the final reply is held
+    // until the retract was answered (was `sleep 1.5` and a 2 s delay as the windows, REV-D S-4).
+    let reply_gate = Gate::new();
     let mut h = H::start(
         &home,
         vec![
-            tools_reply(vec![bash_call("sleep 1.5")]),
-            Step::Reply {
-                msg: amsg("main done", vec![], StopReason::EndTurn),
-                delay: Duration::from_millis(2_000),
-            },
+            tools_reply(vec![gated_bash("g", "true")]),
+            held("main done", &reply_gate),
             reply("next"),
         ],
         Opts::default(),
@@ -1901,11 +2218,14 @@ fn t25c_retract_a_queued_follow_up() {
     h.input(ID1, 1, "main");
     h.wait(is_display("tool_start"));
     h.input_mode(ID2, 2, "later, please", "follow_up");
+    h.barrier();
+    open_gate(&home.work(), "g");
     // The boundary after the batch has queued the follow-up; the final reply is streaming.
     wait_until("the second request", || h.model.seen().len() == 2);
     h.send(json!({"t": "retract", "seq": 2}));
     let (_, f) = h.wait(is_retracted(2));
     assert_eq!(f["ok"], true);
+    reply_gate.open();
     h.idle(1);
     assert_eq!(
         h.model.seen().len(),
@@ -2374,9 +2694,11 @@ fn t100_delegate_fan_out_runs_in_parallel_and_keeps_call_order() {
     assert!(peak <= 3, "at most INIT_DELEGATE_PARALLEL at once (peak {peak})");
     assert_eq!(writers, 1, "at most one writer at a time");
     // 6 × 1 s sequentially is 6 s; with 3 lanes (writers serialized) about 2-3 s. The peak above is
-    // the event-level proof; 1 s steps keep this wall bound clear of a loaded machine's overhead
-    // (was 300 ms steps against 1.7 s).
-    assert!(took < Duration::from_secs(5), "parallel: {took:?}");
+    // the event-level proof of parallelism; a wall ceiling for it (was < 5 s) measured the machine
+    // (REV-D S-2), so the figure is printed. The floor stays: six 1 s steps on at most 3 lanes take
+    // at least 2 s, whatever the load.
+    eprintln!("t100: fan-out of six 1 s sub-tasks on 3 lanes took {} ms", took.as_millis());
+    assert!(took >= Duration::from_secs(2), "at most 3 lanes: {took:?}");
     for (id, k) in ids.iter().zip(["R1", "R2", "R3", "R4", "W1", "W2"]) {
         let v = delegate_record(&home, id);
         assert_eq!(v["end"], "done");
@@ -2530,8 +2852,20 @@ fn t102_delegate_bounds_turns_calls_and_wall_time() {
 
 /// DELEGATE: an owner abort reaches every running sub-task through the child aborts: a stalled
 /// sub-request is shut down and a sub-task's bash group is killed; the run ends aborted.
+/// The path is asserted on every run (the sub-task's call ends long before its `sleep 100` could, under
+/// `ABORT_PATH`, and both results say aborted); the 500 ms is printed, and held on the fastest of 3 tries with
+/// `INIT_SEED_PERF_BOUNDS=1` (REV-D S-2).
 #[test]
 fn t103_delegate_owner_abort_stops_sub_tasks() {
+    latency(
+        "t103_delegate_owner_abort_stops_sub_tasks: interrupt to the sub-task's bash end",
+        Duration::from_millis(500),
+        t103_delegate_owner_abort_stops_sub_tasks_try,
+    );
+}
+
+/// One `t103_delegate_owner_abort_stops_sub_tasks` try: the behaviour asserted, the timed span returned.
+fn t103_delegate_owner_abort_stops_sub_tasks_try() -> Duration {
     let home = TempHome::new("loop-103");
     let pgf = home.work().join("pg");
     let a = call("delegate", json!({"task": "stall SA"}));
@@ -2569,11 +2903,7 @@ fn t103_delegate_owner_abort_stops_sub_tasks() {
     let (t_end, _) = h.wait(|f| {
         is_display("tool_end")(f) && f["name"] == "bash" && f["parent_call_id"] == bid.as_str()
     });
-    assert!(
-        t_end - t_int < Duration::from_millis(500),
-        "sub-task group still alive after {:?}",
-        t_end - t_int
-    );
+    assert!(t_end - t_int < ABORT_PATH, "{:?}", t_end - t_int);
     wait_until("the sub-task's bash group to be gone", || !group_alive(pg));
     h.idle(1);
     let evs = h.events();
@@ -2585,6 +2915,7 @@ fn t103_delegate_owner_abort_stops_sub_tasks() {
     assert_eq!(delegate_record(&home, &aid)["end"], "aborted");
     assert_eq!(delegate_record(&home, &bid)["end"], "aborted");
     h.finish();
+    t_end - t_int
 }
 
 /// TUI-OBSERVE (tui.md §3.6): a failed call's `tool_end` carries the last lines of its output as
@@ -2693,12 +3024,15 @@ fn t105_ask_owner_with_a_steer_waiting_continues_the_run() {
     let home = TempHome::new("loop-105");
     let mut h = H::start(
         &home,
-        vec![tools_reply(vec![ask_call(), bash_call("sleep 1; echo slept")]), reply("SQLite it is.")],
+        vec![tools_reply(vec![ask_call(), gated_bash("g", "echo slept")]), reply("SQLite it is.")],
         Opts::default(),
     );
     h.input(ID1, 1, "set up the service");
     h.wait(is_display("tool_start"));
     h.input(ID2, 2, "use SQLite");
+    // Queued before the batch can end (was a `sleep 1` as the window, REV-D S-4).
+    h.barrier();
+    open_gate(&home.work(), "g");
     h.idle(1);
     assert!(h.pos(is_ask).is_some(), "the question was still sent");
     let seen = h.model.seen();

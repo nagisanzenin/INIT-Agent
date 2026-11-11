@@ -1,6 +1,6 @@
 [package]
 name = "init-body"
-version = "0.5.6"
+version = "0.6.0"
 edition = "2024"
 publish = false
 
@@ -17,6 +17,11 @@ wasmtime = { version = "=48.0.6", default-features = false, features = [
     "pooling-allocator", "parallel-compilation", "incremental-cache", "demangle",
 ] }
 wasmtime-wasi = { version = "=48.0.6", default-features = false, features = ["p2"] }
+
+[dev-dependencies]
+# H15's CPU-time bound (ext_host/tests.rs; lane L, v0.6.0): rustix's safe `clock_gettime(ThreadCPUTime)`. rustix is
+# already in the tree (wasmtime, and cap-primitives with "time"), so this adds no crate and no feature.
+rustix = { version = "=1.1.5", default-features = false, features = ["time"] }
 
 [workspace]                      # the body is its own workspace, never a member of kernel/ (CONVENTIONS §2)
 exclude = ["ext"]                # the extension workspace (ext/authoring.md §3.3)

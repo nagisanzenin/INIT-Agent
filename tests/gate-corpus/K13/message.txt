@@ -1,0 +1,6 @@
+test: a test that depends on self.json (gate corpus K13)
+
+Why: the L5 control corpus needs a candidate that fails only the inner G0 of G3.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

@@ -205,6 +205,14 @@ pub fn request(root: &Arc<Root>, a: &Value) -> Result<Value, Err3> {
     if lock(&root.sup.swap).job.is_some() {
         return Err(("root.busy", "a kernel swap is in progress".into(), json!({"reason": "swap"})));
     }
+    // INV-12 (v0.6.0): one swap in flight, an owner upgrade's probe included (ptr.rs)
+    if let Some(u) = lock(&root.sup.ptrs).swap().and_then(|s| s.upgrade.clone()) {
+        return Err(("root.busy", format!("the owner upgrade {u} has not been committed"), json!({"reason": "upgrade"})));
+    }
+    // V10 (v0.6.0, lane E2): the owner's /rollback restarts the zone first; a candidate now would carry the undone body
+    if let Some(u) = lock(&root.sup.ptrs).undo().map(String::from) {
+        return Err(("root.busy", format!("the owner's /rollback to {u} restarts the zone first"), json!({"reason": "owner_rollback"})));
+    }
     let ik = a["init_kernel"].as_str().filter(|s| hex64(s)).ok_or_else(|| no("root.args", "init_kernel: the stored init-kernel's sha256"))?;
     let ic = match a["initctl"].as_str() {
         None | Some("") => "",
@@ -237,6 +245,11 @@ pub fn request(root: &Arc<Root>, a: &Value) -> Result<Value, Err3> {
         let built = a["source_sha"].as_str().filter(|v| v.len() <= 64 && v.bytes().all(|c| c.is_ascii_hexdigit())).unwrap_or("");
         let t = json!({"body": cur["body"], "ext": cur["ext"], "kernel": {"built_from": built, "init_kernel": ik, "initctl": ic, "source": "agent",
             "version": version}, "v": 1});
+        if cur["kernel"]["init_kernel"] == ik && cur["kernel"]["initctl"].as_str().unwrap_or("") == ic {
+            // INV-12 (v0.6.0, lane E2): the running kernel is no candidate (the same request again names current's tuple,
+            // which LKG may name too), as on the free path
+            return Err(no("root.args", "this kernel is already live"));
+        }
         (None, tuple::save(&root.p.rh, &t).map_err(|e| ("root.internal", format!("tuple: {e}"), Value::Null))?)
     };
     let gog = !free || a["measure"].as_array().is_some_and(|m| m.iter().any(|x| x == "gog"));
@@ -389,9 +402,12 @@ pub fn install(root: &Root, plan: &mut Plan) -> Result<(String, Option<Value>), 
         (true, None) => Err("the candidate tuple does not verify".to_string()),
         (true, Some(t)) => tuple::install_kernel(&root.p, &t).map(|()| t).map_err(|e| format!("install: {e}")),
     };
+    // v0.6.0 (lane E2): the `tuple` record moves `current`; when the pointer core refuses it (ptr.rs), the zone must not run
+    // the candidate's kernel under the old tuple, so the swap aborts as for a failed install
+    let r = r.and_then(|t| root.append("tuple", json!({"id": j.to, "tuple": t})).map(drop)
+        .ok_or_else(|| "the Root refused its tuple".to_string()));
     match r {
-        Ok(t) => {
-            root.append("tuple", json!({"id": j.to, "tuple": t}));
+        Ok(()) => {
             if let Some(x) = lock(&root.sup.swap).job.as_mut() {
                 x.stage = Stage::AwaitReady;
             }
@@ -544,7 +560,7 @@ mod tests {
         let b = Open { sha: "8".repeat(40), scope: "t0".into(), tuple: "tB".into(), ..Open::default() };
         let live = Ctx { current: Some("tK".into()), ..cx.clone() }; // the swap installed the candidate
         assert_eq!(e.plan(&live, &b).unwrap_err().0, "extend.budget", "no body group during probation");
-        e.ksettle(p.group);
+        e.ksettle(&live, p.group);
         let pb = e.plan(&live, &b).unwrap();
         e.commit(&live, &b, &pb, None);
         let acts = e.trigger(&Ctx { current: Some("tB".into()), ..live.clone() }, "H2", 2, 2, Pick::All, "rollback_all");

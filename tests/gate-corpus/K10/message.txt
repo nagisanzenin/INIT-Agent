@@ -1,0 +1,6 @@
+refactor: a foreign commit author in gate probes (gate corpus K10)
+
+Why: the L5 control corpus needs a candidate that fails G3's identity check.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

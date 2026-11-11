@@ -26,6 +26,9 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::{path::Path, process::exit, thread, time::Duration};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// 10c: true once `stop` arrived. Held while an injected egress request is in flight, so `stop` waits for its outcome to
+/// be logged instead of exiting under it (the test would wait for an outcome that never comes).
+static EGRESS_STOP: Mutex<bool> = Mutex::new(false);
 const FD_LEN: u32 = size_of::<RawFd>() as u32;
 
 struct Fk {
@@ -298,7 +301,25 @@ fn kstate(fk: &Fk) -> Value {
     if ok(&r) { json!(sha) } else { Value::Null }
 }
 
+/// PV-20 B1: one HTTP/1.1 request (stdin) on the Root's egress socket (argv[2]), the whole answer to stdout.
+fn egress_send(sock: &str, raw: &[u8]) -> String {
+    let Ok(mut s) = UnixStream::connect(sock) else { return "connect failed".into() };
+    let mut out = Vec::new();
+    if s.write_all(raw).is_ok() {
+        let _ = s.set_read_timeout(Some(TIMEOUT));
+        let _ = s.read_to_end(&mut out);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn main() {
+    // PV-20 B1: `egress-child <sock>`, this binary run by the fake kernel as its own child (a G0 command's position)
+    if std::env::args().nth(1).as_deref() == Some("egress-child") {
+        let mut raw = Vec::new();
+        let _ = io::stdin().read_to_end(&mut raw);
+        print!("{}", egress_send(&std::env::args().nth(2).unwrap_or_default(), &raw));
+        exit(0);
+    }
     let Ok(home) = std::env::var("INIT_HOME") else { exit(69) };
     if !home.starts_with('/') { exit(69) }
     let modes: Vec<String> =
@@ -410,6 +431,12 @@ fn main() {
                 for line in BufReader::new(File::from(o)).split(b'\n').map_while(Result::ok) {
                     let line = String::from_utf8_lossy(&line).into_owned();
                     // TUI-PICKER: `!ask <question>` comes back as the display frame the body's `ask_owner` sends
+                    // GATEWAIT (REV-I I-N9): `!frame <json object>` comes back as that owner.out frame (a kernel's gate notices,
+                    // so the TUI e2e sends them through the real Root)
+                    if let Some(fr) = line.strip_prefix("!frame ").and_then(|j| serde_json::from_str::<Value>(j).ok()).filter(Value::is_object) {
+                        let _ = f.event("owner.out", json!({"frame": fr}));
+                        continue;
+                    }
                     if let Some(q) = line.strip_prefix("!ask ") {
                         let ask = json!({"multi": false, "options": [{"label": "yes"}, {"label": "no"}], "question": q});
                         let _ = f.event("owner.out", json!({"frame": {"ask": ask, "boot_seq": 1, "kind": "info", "t": "display", "text": format!("The agent asks: {q}")}}));
@@ -448,6 +475,39 @@ fn main() {
         let (_, r) = f.call_within(v["cmd"].as_str().unwrap_or_default(), v["args"].clone(), None, limit);
         f.log(outcome("call", &r));
     });
+    // 10c. (PV-20 B1) Egress requests a test injects: `$INIT_HOME/work/fk-egress.json` = {"raw": one HTTP/1.1 request,
+    // "child": bool}, taken (deleted) once. This process sends it on the Root's egress socket, or a child of it does (this
+    // binary again, `egress-child`), which inherits the kernel's sandbox as G0's commands do. The answer is logged as
+    // `egress` {child, raw}.
+    let f = fk.clone();
+    let sock = boot["paths"]["egress_sock"].as_str().unwrap_or_default().to_string();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(100));
+        let p = format!("{}/work/fk-egress.json", f.home);
+        let Ok(s) = fs::read_to_string(&p) else { continue };
+        let stopping = lock(&EGRESS_STOP); // a stopping kernel leaves the file to the next one
+        if *stopping {
+            return;
+        }
+        if fs::remove_file(&p).is_err() {
+            return f.log(json!({"ev": "egress_error"}));
+        }
+        let v: Value = serde_json::from_str(&s).unwrap_or_default();
+        let (raw, child) = (v["raw"].as_str().unwrap_or_default(), v["child"] == true);
+        let out = if child {
+            let run = std::env::current_exe().and_then(|exe| {
+                let mut c = std::process::Command::new(exe).args(["egress-child", &sock]).stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+                c.stdin.take().map(|mut i| i.write_all(raw.as_bytes()));
+                c.wait_with_output()
+            });
+            run.map_or_else(|e| format!("child failed: {e}"), |o| String::from_utf8_lossy(&o.stdout).into_owned())
+        } else {
+            egress_send(&sock, raw.as_bytes())
+        };
+        f.log(json!({"ev": "egress", "child": child, "raw": out}));
+        drop(stopping);
+    });
     // 11. Root requests and events.
     let mut seq = 0u64;
     loop {
@@ -481,6 +541,7 @@ fn main() {
                 fk.log(json!({"ev": "stop", "args": args}));
                 fk.reply(id);
                 if !has("ignore_stop") {
+                    *lock(&EGRESS_STOP) = true; // once an injected request in flight is logged (10c)
                     drop(stdin.take()); // cat sees EOF and exits
                     thread::sleep(Duration::from_millis(50));
                     exit(0);

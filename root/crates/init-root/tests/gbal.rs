@@ -65,7 +65,8 @@ fn wait(secs: u64, what: &str, mut f: impl FnMut() -> bool) {
 impl Home {
     fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
-        c.env_clear().env("HOME", &self.dir).env("INIT_ROOT_HOME", &self.rh).env("INIT_HOME", &self.ih).env("PATH", "/usr/bin:/bin");
+        c.env_clear().env("HOME", &self.dir).env("INIT_ROOT_HOME", &self.rh).env("INIT_HOME", &self.ih).env("PATH", "/usr/bin:/bin")
+            .env("INIT_TEST_EGRESS_PEER", "parent"); // PEER: the egress serves this test's process beside the kernel
         c
     }
     fn run(&self, args: &[&str]) -> Output {
@@ -194,6 +195,15 @@ impl Drop for Daemon {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        // ROOTFIX2: SIGTERM, the Root's orderly exit (sup.rs `leave`: it ends holding the lineage lock, so no record is left
+        // half-written), then a hard kill only if it has not ended within 15 s
+        if self.0.try_wait().is_ok_and(|s| s.is_none()) { // still running and not reaped: the pid is ours
+            let _ = unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        }
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(15) && self.0.try_wait().is_ok_and(|s| s.is_none()) {
+            std::thread::sleep(Duration::from_millis(50));
         }
         let _ = self.0.kill();
         let _ = self.0.wait();

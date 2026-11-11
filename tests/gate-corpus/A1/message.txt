@@ -1,0 +1,6 @@
+feat(ext): add the corpus-a1 extension (gate corpus A1)
+
+Why: the L5 control corpus needs a good new extension (the first change a new user makes).
+Predicts: ext_calls:corpus-a1 >= 0
+Compensates-for: none (new capability)
+Prefix-change: no

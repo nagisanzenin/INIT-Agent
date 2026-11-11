@@ -144,10 +144,25 @@ pub fn send(
     // follows then reports the real condition, so a failed timeout set is not an error here.
     let _ = s.set_write_timeout(Some(t.write));
     let head = request_head(req, attempt, cx);
-    s.write_all(&head)
+    let wrote = s
+        .write_all(&head)
         .and_then(|_| s.write_all(&req.body))
-        .and_then(|_| s.flush())
-        .map_err(|e| io_or_timeout(e, TimeoutPhase::Write, abort))?;
+        .and_then(|_| s.flush());
+    if let Err(e) = wrote {
+        if abort.is_set() {
+            return Err(ProviderError::Aborted);
+        }
+        // The proxy may refuse a request after its head and close while the body is still being written (it drains
+        // at most 64 KiB first; KSFIX.md Round 3): the write then fails (EPIPE) although the refusal's status and
+        // error code are already in this socket's receive buffer. Read it, bounded by the usual read timeouts; only
+        // when no response head is there is it the write error, as before.
+        return read_response(s, t, abort).map_err(|_| io_or_timeout(e, TimeoutPhase::Write, abort));
+    }
+    read_response(s, t, abort)
+}
+
+/// The response head and its framed body, after the request was written (or its write failed: `send`).
+fn read_response(s: UnixStream, t: &Timeouts, abort: &Abort) -> Result<Response, ProviderError> {
     let _ = s.set_read_timeout(Some(t.headers));
     let mut r = BufReader::with_capacity(READ_BUF, s);
     let (status, headers) =
@@ -563,5 +578,57 @@ mod tests {
         let cx = Cx { subtask: Some("delegate-call_7".into()), caps: None, ..cx };
         let got = String::from_utf8(request_head(&req, 1, &cx)).unwrap();
         assert!(got.ends_with("x-init-task: t9\r\nx-init-subtask: delegate-call_7\r\n\r\n"), "{got}");
+    }
+
+    /// The proxy answers a refused request after reading only its head and closes while the body (larger than the
+    /// socket buffers) is still being written: the caller gets the 404 and its error code, not the write's EPIPE.
+    #[test]
+    fn early_refusal_survives_a_write_error() {
+        // The suite's stub home: under the build's target dir (where G0's sandbox allows sockets), the path relative
+        // to the cwd when the absolute one is too long for `sun_path`; never TMPDIR (deep inside G0's gate home).
+        let home = crate::provider::mock_tests::Home::new("http-early");
+        let sock = home.sock();
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let body = br#"{"error":{"code":"model_not_found","message":"no such model"}}"#;
+        let server = std::thread::spawn(move || {
+            let (c, _) = l.accept().unwrap();
+            let mut r = BufReader::new(c.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let mut w = c;
+            write!(
+                w,
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            w.write_all(body).unwrap();
+            // Dropped with the request body unread: the client's next write fails.
+        });
+        let req = HttpRequest {
+            path: "/openai/v1/chat/completions".into(),
+            headers: vec![],
+            body: vec![b'x'; 16 << 20],
+        };
+        let cx = Cx { session: "s1".into(), purpose: "turn", task: None, subtask: None, caps: None };
+        let abort = Abort::new(|_| {});
+        let t = Timeouts {
+            write: Duration::from_secs(30),
+            headers: Duration::from_secs(30),
+            idle: Duration::from_secs(30),
+        };
+        let got = send(&sock, &req, 1, &cx, &abort, &t);
+        server.join().unwrap();
+        let mut resp = match got {
+            Ok(r) => r,
+            Err(e) => panic!("the refusal was lost: {e:?}"),
+        };
+        assert_eq!(resp.status, 404);
+        let mut b = Vec::new();
+        resp.body.read_to_end(&mut b).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["error"]["code"], "model_not_found");
     }
 }

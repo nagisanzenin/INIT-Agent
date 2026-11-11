@@ -5,8 +5,9 @@
 //! request always yields the same bytes.
 
 use super::canon;
+use super::dialect::{Dialect, ReasoningOut, UsagePlacement, UsageShape};
 use super::script::{Fault, Reply, Stop, UsageSpec};
-use super::wire::Family;
+use super::wire::{Family, Gemini};
 use serde_json::{Value, json};
 
 /// Reasoning text the DeepSeek renderer emits when a turn has no `think` and the request did not
@@ -171,7 +172,49 @@ pub fn filler_reply() -> Reply {
 
 /// Turn a stream fault into parts. `events` is the full successful event list.
 pub fn apply_stream_fault(cx: &RenderCx, events: Vec<Vec<u8>>, fault: &Fault) -> Vec<Part> {
-    let body_events = events.len().saturating_sub(tail_len(cx.family));
+    fault_parts(events, tail_len(cx.family), fault, |error, k| {
+        stream_error_events(cx, error, k)
+    })
+}
+
+/// [`apply_stream_fault`] for a [`Wire`]: the dialect's terminal events and its mid-stream error.
+pub fn apply_stream_fault_wire(
+    cx: &RenderCx,
+    w: &Wire,
+    events: Vec<Vec<u8>>,
+    fault: &Fault,
+) -> Vec<Part> {
+    match (w.gemini, cx.family, w.dialect) {
+        // The chunk with finishReason and the final usage.
+        (Some(Gemini::Generate), ..) => fault_parts(events, 1, fault, |error, _| {
+            vec![data_event(
+                &json!({"error": {"code": 503, "message": format!("mock stream error: {error}"), "status": "UNAVAILABLE"}}),
+            )]
+        }),
+        // interaction.completed, then done.
+        (Some(Gemini::Interactions), ..) => fault_parts(events, 2, fault, |error, _| {
+            vec![named_event(
+                "error",
+                &json!({"error": {"code": error, "message": format!("mock stream error: {error}")}, "event_type": "error"}),
+            )]
+        }),
+        (None, Family::Chat, Some(d)) => {
+            let tail = 2 + usize::from(usage_chunk(d, w));
+            fault_parts(events, tail, fault, |error, _| {
+                dialect_stream_error(cx, d, error)
+            })
+        }
+        _ => apply_stream_fault(cx, events, fault),
+    }
+}
+
+fn fault_parts(
+    events: Vec<Vec<u8>>,
+    tail: usize,
+    fault: &Fault,
+    error_events: impl FnOnce(&str, usize) -> Vec<Vec<u8>>,
+) -> Vec<Part> {
+    let body_events = events.len().saturating_sub(tail);
     match fault {
         Fault::Cut { after_events } => {
             let k = (*after_events).min(events.len().saturating_sub(1));
@@ -199,7 +242,7 @@ pub fn apply_stream_fault(cx: &RenderCx, events: Vec<Vec<u8>>, fault: &Fault) ->
         } => {
             let k = (*after_events).min(body_events);
             let mut parts: Vec<Part> = events.into_iter().take(k).map(Part::Event).collect();
-            for e in stream_error_events(cx, error, k) {
+            for e in error_events(error, k) {
                 parts.push(Part::Event(e));
             }
             parts
@@ -347,17 +390,27 @@ fn render_chat(
 // ---------------------------------------------------------------- Anthropic Messages (stub)
 
 fn render_messages(cx: &RenderCx, reply: &Reply, u: &Usage) -> Vec<Vec<u8>> {
+    render_messages_with(cx, reply, u, None)
+}
+
+fn render_messages_with(
+    cx: &RenderCx,
+    reply: &Reply,
+    u: &Usage,
+    bound: Option<&Bound>,
+) -> Vec<Vec<u8>> {
     let mut ev = Vec::new();
     let uncached = u.input.saturating_sub(u.cache_read + u.cache_write);
-    ev.push(named_event(
-        "message_start",
-        &json!({"message": {
-            "content": [], "id": format!("msg_mock{}", cx.n), "model": cx.model, "role": "assistant",
-            "stop_reason": null, "stop_sequence": null, "type": "message",
-            "usage": {"cache_creation_input_tokens": u.cache_write, "cache_read_input_tokens": u.cache_read,
-                      "input_tokens": uncached, "output_tokens": 1}
-        }, "type": "message_start"}),
-    ));
+    let mut start = json!({"message": {
+        "content": [], "id": format!("msg_mock{}", cx.n), "model": cx.model, "role": "assistant",
+        "stop_reason": null, "stop_sequence": null, "type": "message",
+        "usage": {"cache_creation_input_tokens": u.cache_write, "cache_read_input_tokens": u.cache_read,
+                  "input_tokens": uncached, "output_tokens": 1}
+    }, "type": "message_start"});
+    if let Some(b) = bound.filter(|b| !b.transformations.is_empty()) {
+        start["message"]["input_transformations"] = Value::Array(b.transformations.clone());
+    }
+    ev.push(named_event("message_start", &start));
     ev.push(named_event("ping", &json!({"type": "ping"})));
     let mut idx = 0usize;
     if reply.think.is_some() {
@@ -368,7 +421,8 @@ fn render_messages(cx: &RenderCx, reply: &Reply, u: &Usage) -> Vec<Vec<u8>> {
         ));
         ev.push(named_event(
             "content_block_delta",
-            &json!({"delta": {"signature": format!("mock-sig-{}", cx.n), "type": "signature_delta"}, "index": idx, "type": "content_block_delta"}),
+            &json!({"delta": {"signature": bound.map_or_else(|| format!("mock-sig-{}", cx.n), |b| b.signature.clone()),
+                              "type": "signature_delta"}, "index": idx, "type": "content_block_delta"}),
         ));
         ev.push(named_event(
             "content_block_stop",
@@ -393,10 +447,16 @@ fn render_messages(cx: &RenderCx, reply: &Reply, u: &Usage) -> Vec<Vec<u8>> {
         ));
         idx += 1;
     }
+    // Under strict binding, a tool round opened with a thinking block marks its ids, so the mock can tell
+    // from the next request alone that the block must come back (binding.rs).
+    let suffix = match bound {
+        Some(b) if reply.think.is_some() => b.tool_suffix,
+        _ => "",
+    };
     for (i, c) in reply.calls.iter().enumerate() {
         ev.push(named_event(
             "content_block_start",
-            &json!({"content_block": {"id": format!("toolu_mock{}_{i}", cx.n), "input": {}, "name": c.name, "type": "tool_use"},
+            &json!({"content_block": {"id": format!("toolu_mock{}_{i}{suffix}", cx.n), "input": {}, "name": c.name, "type": "tool_use"},
                     "index": idx, "type": "content_block_start"}),
         ));
         for frag in split_bytes(&call_arguments(&c.input), cx.chunk) {
@@ -575,6 +635,465 @@ fn render_responses(cx: &RenderCx, reply: &Reply, u: &Usage) -> Vec<Vec<u8>> {
         r["usage"] = usage;
         push(&mut ev, "response.completed", json!({"response": r}));
     }
+    ev
+}
+
+// ---------------------------------------------------------------- PV-18: request-dependent rendering
+
+/// Strict-binding data for one Messages reply (binding.rs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bound {
+    /// The thinking block's signature, `mock-sig-<n>-<binding hash>`.
+    pub signature: String,
+    /// Appended to the tool_use ids of a reply that also carries a thinking block.
+    pub tool_suffix: &'static str,
+    /// `message_start.message.input_transformations` (blocks dropped under `drop_block`).
+    pub transformations: Vec<Value>,
+}
+
+/// Request-dependent rendering beyond [`RenderCx`] (PV-18). `Wire::default()` renders exactly what
+/// [`render`] renders, so every existing caller gets the same bytes.
+#[derive(Clone, Debug, Default)]
+pub struct Wire {
+    /// A Chat Completions dialect (dialect.rs); None: the original DeepSeek renderer.
+    pub dialect: Option<&'static Dialect>,
+    /// The request set `stream_options.include_usage`.
+    pub include_usage: bool,
+    /// `--omit-call-ids`: tool calls without ids (CC dialects and Gemini; providers-v2 §3.3.9 `synth_call_ids`).
+    pub omit_call_ids: bool,
+    /// Gemini `thinkingConfig.includeThoughts`, Interactions `thinking_summaries: "auto"`: stream the thought text.
+    pub include_thoughts: bool,
+    /// Messages under `--strict thinking-binding`.
+    pub binding: Option<Bound>,
+    /// The reasoning carrier this request gets (`dialect::reasoning_for`); None: the dialect's default.
+    pub reasoning: Option<ReasoningOut>,
+    /// A Gemini API request (`RenderCx::family` is then a placeholder).
+    pub gemini: Option<Gemini>,
+}
+
+/// The reasoning carrier of a dialect reply under `w`.
+pub fn reasoning_of(d: &Dialect, w: &Wire) -> ReasoningOut {
+    w.reasoning.unwrap_or(match d.reasoning {
+        ReasoningOut::MiniMax => ReasoningOut::ThinkTags,
+        ReasoningOut::MistralChunks => ReasoningOut::None,
+        r => r,
+    })
+}
+
+/// The reasoning text a reply renders with under `w` (counts toward usage).
+pub fn wire_think(cx: &RenderCx, w: &Wire, reply: &Reply) -> String {
+    match (w.gemini, cx.family, w.dialect) {
+        (Some(_), ..) => reply.think.clone().unwrap_or_default(),
+        (None, Family::Chat, Some(d)) => dialect_think(cx, d, w, reply),
+        _ => effective_think(cx, reply),
+    }
+}
+
+/// Render `reply` under `w`.
+pub fn render_wire(cx: &RenderCx, w: &Wire, reply: &Reply, usage: &Usage) -> Vec<Vec<u8>> {
+    match (w.gemini, cx.family, w.dialect) {
+        (Some(Gemini::Generate), ..) => render_gemini(cx, w, reply, usage),
+        (Some(Gemini::Interactions), ..) => render_interactions(cx, w, reply, usage),
+        (None, Family::Chat, Some(d)) => render_dialect(cx, d, w, reply, usage),
+        (None, Family::Messages, _) if w.binding.is_some() => {
+            render_messages_with(cx, reply, usage, w.binding.as_ref())
+        }
+        _ => render(cx, reply, usage),
+    }
+}
+
+// ---------------------------------------------------------------- Chat Completions dialects
+
+/// The reasoning a dialect streams: the reply's `think`; for an always-reasoning dialect without one,
+/// [`DEFAULT_REASONING`] (unless the request disabled thinking); nothing where the dialect returns none.
+pub fn dialect_think(cx: &RenderCx, d: &Dialect, w: &Wire, reply: &Reply) -> String {
+    if reasoning_of(d, w) == ReasoningOut::None {
+        return String::new();
+    }
+    match &reply.think {
+        Some(t) => t.clone(),
+        None if d.always_reasons && !cx.thinking_disabled => DEFAULT_REASONING.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Whether the stream ends with a separate usage chunk.
+pub fn usage_chunk(d: &Dialect, w: &Wire) -> bool {
+    match d.placement {
+        UsagePlacement::SeparateIfRequested => w.include_usage,
+        UsagePlacement::SeparateAlways => true,
+        UsagePlacement::OnFinish => false,
+    }
+}
+
+/// The mock's synthetic OpenRouter price, USD per token: input 1.00, cache read 0.10, cache write 1.25,
+/// output 4.00 per MTok (only so `cost` is a number a test can recompute).
+fn openrouter_cost(u: &Usage) -> f64 {
+    let uncached = u.input.saturating_sub(u.cache_read + u.cache_write);
+    (uncached as f64 * 1.0
+        + u.cache_read as f64 * 0.1
+        + u.cache_write as f64 * 1.25
+        + u.output as f64 * 4.0)
+        / 1e6
+}
+
+/// The dialect's usage object.
+pub fn dialect_usage(d: &Dialect, u: &Usage) -> Value {
+    let mut v = json!({
+        "completion_tokens": u.output,
+        "completion_tokens_details": {"reasoning_tokens": u.reasoning},
+        "prompt_tokens": u.input,
+        "prompt_tokens_details": {"cached_tokens": u.cache_read},
+        "total_tokens": u.input + u.output
+    });
+    match d.usage {
+        UsageShape::OpenRouter => {
+            v["cost"] = json!(openrouter_cost(u));
+            v["is_byok"] = json!(false);
+            v["prompt_tokens_details"]["cache_write_tokens"] = json!(u.cache_write);
+        }
+        UsageShape::Kimi => {
+            v["prompt_tokens_details"]["cache_write_tokens"] = json!(u.cache_write);
+        }
+        UsageShape::OpenAi | UsageShape::LlamaCpp => {}
+    }
+    v
+}
+
+/// llama.cpp's `timings` (no clocks: durations are 0).
+fn llamacpp_timings(u: &Usage) -> Value {
+    json!({"cache_n": u.cache_read, "predicted_ms": 0.0, "predicted_n": u.output, "predicted_per_second": 0.0,
+           "predicted_per_token_ms": 0.0, "prompt_ms": 0.0, "prompt_n": u.input.saturating_sub(u.cache_read),
+           "prompt_per_second": 0.0, "prompt_per_token_ms": 0.0})
+}
+
+fn dialect_chunk(cx: &RenderCx, d: &Dialect, w: &Wire, choices: Value) -> Value {
+    let mut o = json!({"choices": choices, "created": 0, "id": format!("mock-{}-{}", cx.label, cx.n),
+                       "model": cx.model, "object": "chat.completion.chunk", "system_fingerprint": "fp_mock"});
+    if d.native_finish {
+        o["provider"] = json!("Mock");
+    }
+    if usage_chunk(d, w) {
+        o["usage"] = Value::Null;
+    }
+    o
+}
+
+fn dialect_delta(cx: &RenderCx, d: &Dialect, w: &Wire, delta: Value, finish: Value) -> Vec<u8> {
+    let mut choice = json!({"delta": delta, "finish_reason": finish, "index": 0, "logprobs": null});
+    if d.native_finish {
+        choice["native_finish_reason"] = finish;
+    }
+    data_event(&dialect_chunk(cx, d, w, json!([choice])))
+}
+
+fn render_dialect(cx: &RenderCx, d: &Dialect, w: &Wire, reply: &Reply, u: &Usage) -> Vec<Vec<u8>> {
+    let think = dialect_think(cx, d, w, reply);
+    let carrier = reasoning_of(d, w);
+    let mut ev = Vec::new();
+    if let Some(c) = d.comment {
+        ev.push(format!("{c}\n\n").into_bytes());
+    }
+    let ev_delta = |delta: Value| dialect_delta(cx, d, w, delta, Value::Null);
+    ev.push(ev_delta(json!({"content": "", "role": "assistant"})));
+    match carrier {
+        ReasoningOut::Field(f) if !think.is_empty() => {
+            for p in split_chars(&think, cx.chunk) {
+                let mut delta = serde_json::Map::new();
+                delta.insert(f.to_string(), json!(p));
+                ev.push(ev_delta(Value::Object(delta)));
+            }
+        }
+        ReasoningOut::Details if !think.is_empty() => {
+            for p in split_chars(&think, cx.chunk) {
+                ev.push(ev_delta(json!({"reasoning": p, "reasoning_details": [
+                    {"format": "unknown", "index": 0, "text": p, "type": "reasoning.text"}]})));
+            }
+            ev.push(ev_delta(json!({"reasoning_details": [
+                {"format": "unknown", "index": 0, "signature": format!("mock-rd-{}", cx.n), "text": "", "type": "reasoning.text"}]})));
+        }
+        ReasoningOut::MistralChunks if !think.is_empty() => {
+            for p in split_chars(&think, cx.chunk) {
+                ev.push(ev_delta(json!({"content": [
+                    {"thinking": [{"text": p, "type": "text"}], "type": "thinking"}]})));
+            }
+        }
+        _ => {}
+    }
+    let text = if carrier == ReasoningOut::ThinkTags && !think.is_empty() {
+        format!("<think>{think}</think>{}", reply.text)
+    } else {
+        reply.text.clone()
+    };
+    for p in split_chars(&text, cx.chunk) {
+        ev.push(ev_delta(json!({"content": p})));
+    }
+    for (i, c) in reply.calls.iter().enumerate() {
+        let mut first =
+            json!({"function": {"arguments": "", "name": c.name}, "index": i, "type": "function"});
+        if !w.omit_call_ids {
+            first["id"] = json!(super::dialect::call_id(d.ids, cx.n, i));
+        }
+        ev.push(ev_delta(json!({"tool_calls": [first]})));
+        for frag in split_bytes(&call_arguments(&c.input), cx.chunk) {
+            ev.push(ev_delta(
+                json!({"tool_calls": [{"function": {"arguments": frag}, "index": i}]}),
+            ));
+        }
+    }
+    let finish = json!(chat_finish(reply.stop));
+    if d.placement == UsagePlacement::OnFinish {
+        let mut choice =
+            json!({"delta": {}, "finish_reason": finish, "index": 0, "logprobs": null});
+        if d.native_finish {
+            choice["native_finish_reason"] = choice["finish_reason"].clone();
+        }
+        let mut o = dialect_chunk(cx, d, w, json!([choice]));
+        o["usage"] = dialect_usage(d, u);
+        ev.push(data_event(&o));
+    } else {
+        ev.push(dialect_delta(cx, d, w, json!({}), finish));
+    }
+    if usage_chunk(d, w) {
+        let mut o = dialect_chunk(cx, d, w, json!([]));
+        o["usage"] = dialect_usage(d, u);
+        if d.usage == UsageShape::LlamaCpp {
+            o["timings"] = llamacpp_timings(u);
+        }
+        ev.push(data_event(&o));
+    }
+    ev.push(b"data: [DONE]\n\n".to_vec());
+    ev
+}
+
+/// A mid-stream error on a dialect route: OpenRouter's documented error chunk (an `error` object and
+/// `finish_reason: "error"`), then `[DONE]`; the same shape is synthetic for the other dialects.
+fn dialect_stream_error(cx: &RenderCx, d: &Dialect, error: &str) -> Vec<Vec<u8>> {
+    let w = Wire::default();
+    let mut choice =
+        json!({"delta": {"content": ""}, "finish_reason": "error", "index": 0, "logprobs": null});
+    if d.native_finish {
+        choice["native_finish_reason"] = json!("error");
+    }
+    let mut o = dialect_chunk(cx, d, &w, json!([choice]));
+    o["error"] = json!({"code": error, "message": format!("mock stream error: {error}")});
+    vec![data_event(&o), b"data: [DONE]\n\n".to_vec()]
+}
+
+// ---------------------------------------------------------------- Gemini generateContent
+
+const GEMINI_EPOCH: &str = "1970-01-01T00:00:00Z";
+
+/// The thought signature of reply `n` (synthetic: real ones are opaque base64).
+pub fn gemini_signature(n: usize) -> String {
+    format!("mock-ts-{n}")
+}
+
+fn gemini_finish(stop: Stop) -> &'static str {
+    match stop {
+        Stop::EndTurn | Stop::ToolUse => "STOP",
+        Stop::MaxTokens => "MAX_TOKENS",
+        Stop::Refusal => "SAFETY",
+    }
+}
+
+/// `usageMetadata`: `candidatesTokenCount` excludes thoughts, `thoughtsTokenCount` is apart, the prompt
+/// count includes cached content (providers-v2 §3.3.5).
+pub fn gemini_usage(u: &Usage) -> Value {
+    let mut v = json!({
+        "candidatesTokenCount": u.output.saturating_sub(u.reasoning),
+        "promptTokenCount": u.input,
+        "totalTokenCount": u.input + u.output
+    });
+    if u.reasoning > 0 {
+        v["thoughtsTokenCount"] = json!(u.reasoning);
+    }
+    if u.cache_read > 0 {
+        v["cachedContentTokenCount"] = json!(u.cache_read);
+    }
+    v
+}
+
+/// The streamed chunks of a generateContent reply, as JSON objects (SSE data, or the elements of the
+/// JSON array without `?alt=sse`). One part per chunk; the last chunk carries `finishReason` and the final
+/// `usageMetadata`, earlier ones the prompt count only.
+pub fn gemini_chunks(cx: &RenderCx, w: &Wire, reply: &Reply, u: &Usage) -> Vec<Value> {
+    let sig = gemini_signature(cx.n);
+    let mut parts: Vec<Value> = Vec::new();
+    if w.include_thoughts
+        && let Some(t) = reply.think.as_deref().filter(|t| !t.is_empty())
+    {
+        for p in split_chars(t, cx.chunk) {
+            parts.push(json!({"text": p, "thought": true}));
+        }
+    }
+    for p in split_chars(&reply.text, cx.chunk) {
+        parts.push(json!({"text": p}));
+    }
+    for (i, c) in reply.calls.iter().enumerate() {
+        let mut fc = json!({"args": c.input, "name": c.name});
+        if !w.omit_call_ids {
+            fc["id"] = json!(format!("fc_mock{}_{i}", cx.n));
+        }
+        let mut part = json!({"functionCall": fc});
+        // The first function call carries the turn's signature.
+        if i == 0 {
+            part["thoughtSignature"] = json!(sig);
+        }
+        parts.push(part);
+    }
+    if reply.calls.is_empty() {
+        parts.push(json!({"text": "", "thoughtSignature": sig}));
+    }
+    let mut early = json!({"promptTokenCount": u.input, "totalTokenCount": u.input});
+    if u.cache_read > 0 {
+        early["cachedContentTokenCount"] = json!(u.cache_read);
+    }
+    let last = parts.len() - 1;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let mut cand = json!({"content": {"parts": [part], "role": "model"}, "index": 0});
+            let usage = if i == last {
+                cand["finishReason"] = json!(gemini_finish(reply.stop));
+                gemini_usage(u)
+            } else {
+                early.clone()
+            };
+            json!({"candidates": [cand], "modelVersion": cx.model,
+                   "responseId": format!("mock-{}-{}", cx.label, cx.n), "usageMetadata": usage})
+        })
+        .collect()
+}
+
+fn render_gemini(cx: &RenderCx, w: &Wire, reply: &Reply, u: &Usage) -> Vec<Vec<u8>> {
+    gemini_chunks(cx, w, reply, u)
+        .iter()
+        .map(data_event)
+        .collect()
+}
+
+/// The non-streaming `generateContent` response: the chunks' parts merged (adjacent text and thought text
+/// joined), with the final `finishReason` and usage.
+pub fn gemini_full(cx: &RenderCx, w: &Wire, reply: &Reply, u: &Usage) -> Value {
+    let chunks = gemini_chunks(cx, w, reply, u);
+    let mut parts: Vec<Value> = Vec::new();
+    for c in &chunks {
+        let p = c["candidates"][0]["content"]["parts"][0].clone();
+        let mergeable = |x: &Value| x.get("text").is_some() && x.get("thoughtSignature").is_none();
+        if let Some(prev) = parts.last_mut()
+            && mergeable(prev)
+            && mergeable(&p)
+            && prev.get("thought") == p.get("thought")
+        {
+            let t = format!(
+                "{}{}",
+                prev["text"].as_str().unwrap_or(""),
+                p["text"].as_str().unwrap_or("")
+            );
+            prev["text"] = json!(t);
+            continue;
+        }
+        parts.push(p);
+    }
+    let mut out = chunks.last().cloned().unwrap_or(Value::Null);
+    out["candidates"][0]["content"]["parts"] = Value::Array(parts);
+    out
+}
+
+// ---------------------------------------------------------------- Gemini Interactions
+
+fn interactions_status(stop: Stop, calls: bool) -> &'static str {
+    match stop {
+        Stop::MaxTokens => "incomplete",
+        _ if calls => "requires_action",
+        _ => "completed",
+    }
+}
+
+/// Interactions usage: `total_output_tokens` excludes thoughts (providers-v2 §3.3.10).
+pub fn interactions_usage(u: &Usage) -> Value {
+    json!({
+        "total_cached_tokens": u.cache_read,
+        "total_input_tokens": u.input,
+        "total_output_tokens": u.output.saturating_sub(u.reasoning),
+        "total_thought_tokens": u.reasoning,
+        "total_tokens": u.input + u.output,
+        "total_tool_use_tokens": 0
+    })
+}
+
+fn render_interactions(cx: &RenderCx, w: &Wire, reply: &Reply, u: &Usage) -> Vec<Vec<u8>> {
+    let id = format!("mock-{}-{}", cx.label, cx.n);
+    let interaction = |status: &str| {
+        json!({"created": GEMINI_EPOCH, "id": id, "model": cx.model, "object": "interaction",
+               "status": status, "updated": GEMINI_EPOCH})
+    };
+    // Each event is `event: <name>` + `data: <JSON>` whose `event_type` is the name; the stream ends with
+    // `event: done` / `data: [DONE]` (D-facts W-A-11).
+    let mut ev = vec![named_event(
+        "interaction.created",
+        &json!({"event_type": "interaction.created", "interaction": interaction("in_progress")}),
+    )];
+    let mut idx = 0usize;
+    let mut step = |ev: &mut Vec<Vec<u8>>, start: Value, deltas: Vec<Value>| {
+        ev.push(named_event(
+            "step.start",
+            &json!({"event_type": "step.start", "index": idx, "step": start}),
+        ));
+        for d in deltas {
+            ev.push(named_event(
+                "step.delta",
+                &json!({"delta": d, "event_type": "step.delta", "index": idx}),
+            ));
+        }
+        ev.push(named_event(
+            "step.stop",
+            &json!({"event_type": "step.stop", "index": idx}),
+        ));
+        idx += 1;
+    };
+    // The thought step: its signature arrives in the last delta before step.stop (always present).
+    let mut deltas = Vec::new();
+    if w.include_thoughts
+        && let Some(t) = reply.think.as_deref().filter(|t| !t.is_empty())
+    {
+        for p in split_chars(t, cx.chunk) {
+            deltas.push(json!({"content": {"text": p, "type": "text"}, "type": "thought_summary"}));
+        }
+    }
+    deltas.push(json!({"signature": gemini_signature(cx.n), "type": "thought_signature"}));
+    step(&mut ev, json!({"type": "thought"}), deltas);
+    if !reply.text.is_empty() {
+        let deltas = split_chars(&reply.text, cx.chunk)
+            .into_iter()
+            .map(|p| json!({"text": p, "type": "text"}))
+            .collect();
+        step(
+            &mut ev,
+            json!({"content": [], "type": "model_output"}),
+            deltas,
+        );
+    }
+    for (i, c) in reply.calls.iter().enumerate() {
+        let deltas = split_bytes(&call_arguments(&c.input), cx.chunk)
+            .into_iter()
+            .map(|f| json!({"arguments": f, "type": "arguments_delta"}))
+            .collect();
+        step(
+            &mut ev,
+            json!({"arguments": {}, "id": format!("call_mock{}_{i}", cx.n), "name": c.name, "type": "function_call"}),
+            deltas,
+        );
+    }
+    let mut done = interaction(interactions_status(reply.stop, !reply.calls.is_empty()));
+    done["usage"] = interactions_usage(u);
+    ev.push(named_event(
+        "interaction.completed",
+        &json!({"event_type": "interaction.completed", "interaction": done}),
+    ));
+    ev.push(b"event: done\ndata: [DONE]\n\n".to_vec());
     ev
 }
 

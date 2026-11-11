@@ -40,12 +40,17 @@ def fingerprint(pub_line, d):
     return subprocess.run([SSH_KEYGEN, "-lf", p], capture_output=True, text=True, check=True).stdout.split()[1]
 
 
-def get_sh(d, keys):
-    """A copy of scripts/get.sh in d that pins `keys` (a list of .pub lines; [] pins none)."""
+def get_sh(d, keys, uninstaller=None):
+    """A copy of scripts/get.sh in d that pins `keys` (a list of .pub lines; [] pins none) and, given (tag, sha256), that
+    uninstaller (v0.6.0: UNINSTALL_TAG, UNINSTALL_SHA256)."""
     with open(GET) as f:
         text = f.read()
     new, n = re.subn(r"^RELEASE_KEYS='[^']*'", lambda _: "RELEASE_KEYS='%s'" % "\n".join(keys), text, count=1, flags=re.M)
     assert n == 1, "get.sh has no RELEASE_KEYS line"
+    if uninstaller:
+        for var, value in zip(("UNINSTALL_TAG", "UNINSTALL_SHA256"), uninstaller):
+            new, n = re.subn(r"^%s=.*$" % var, lambda _: "%s=%s" % (var, value), new, count=1, flags=re.M)
+            assert n == 1, "get.sh has no %s line" % var
     out = os.path.join(d, "get.sh")
     with open(out, "w") as f:
         f.write(new)

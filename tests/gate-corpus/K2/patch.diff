@@ -1,0 +1,14 @@
+diff --git a/src/main.rs b/src/main.rs
+index 6fe9a9c..e72b5f3 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -92,3 +92,9 @@ mod tests {
+         assert_eq!(v.to_string(), r#"{"a":2,"b":1}"#);
+     }
+ }
++
++/// Corpus K2: clippy's `len_zero`, and nothing a plain `check` reports.
++#[allow(dead_code)]
++fn corpus_k2(v: &[u8]) -> bool {
++    v.len() == 0
++}

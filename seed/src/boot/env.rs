@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::BootError;
 use crate::model::{Effort, ModelInfo};
+use crate::provider::catalog;
 use crate::provider::models::{SEED_MODELS, lookup};
 use crate::provider::transport::MAX_SOCK_PATH;
 use crate::tools::Mode;
@@ -40,6 +41,29 @@ impl Vars {
     /// `INIT_TEST_*` overrides are honoured only under `INIT_TEST=1` (boot.md §4.1).
     pub fn test_mode(&self) -> bool {
         self.get("INIT_TEST") == Some("1")
+    }
+
+    /// `INIT_TEST_API` (providers-v2 PV-19; boot.md §4.1): the api to speak among the model row's
+    /// `apis`, only in test mode. Outside it the variable is not read at all.
+    pub fn test_api(&self) -> Option<&str> {
+        if !self.test_mode() {
+            return None;
+        }
+        self.get("INIT_TEST_API").map(str::trim)
+    }
+
+    /// A positive whole-number test override (`INIT_TEST_MAX_TOKENS`, `INIT_TEST_BAD_REQUEST`;
+    /// providers-v2 PV-19, boot.md §4.1), only in test mode. Outside it the variable is not read;
+    /// in it, a value that is not 1..=2^20 is a config error (exit 78), never ignored.
+    pub fn test_count(&self, k: &str) -> Result<Option<u32>, String> {
+        if !self.test_mode() {
+            return Ok(None);
+        }
+        let Some(v) = self.get(k) else { return Ok(None) };
+        match v.trim().parse::<u32>() {
+            Ok(n) if (1..=(1 << 20)).contains(&n) => Ok(Some(n)),
+            _ => Err(format!("{k}={v:?}: must be a whole number from 1 to 1048576")),
+        }
     }
 
     /// A millisecond override, only in test mode.
@@ -479,14 +503,78 @@ pub fn read_boot_json(env: &BootEnv) -> Result<BootJson, BootError> {
     })
 }
 
-/// "The model id is checked at boot" (CONVENTIONS §5): a row of provider.md's table, else 78.
-pub fn check_model(b: &BootJson) -> Result<&'static ModelInfo, BootError> {
-    if let Some(value) = b.raw.pointer("/model/descriptor").filter(|v| !v.is_null()) {
+/// "The model id is checked at boot" (CONVENTIONS §5; providers-v2 §3.3.1), else 78:
+/// - a `boot.json` model descriptor (a gateway or a local server, docs/provider-configuration.md)
+///   follows its own rules;
+/// - else the Root's catalog view (`INIT_HOME/root/catalog.json`) must list the model, with an api and
+///   a dialect this body implements; `mock` is never listed there and keeps its fallback row;
+/// - else, when there is no view (unit tests, mock homes, a Root before v0.6) or one this body cannot
+///   read (a warning), the model must be a row of the fallback table.
+///
+/// A model the Root's `root/ceilings.json` lists as not routable is refused too. Returns the model
+/// and the warnings for the boot facts.
+///
+/// `api` is test mode's `INIT_TEST_API` (`Vars::test_api`; None outside test mode): the surface to
+/// speak among the view row's `apis`. A row that does not list it, or a model that does not come
+/// from the view (a descriptor, the built-in table) and speaks another api, is a config error.
+pub fn check_model(b: &BootJson, home: &Path, api: Option<&str>) -> Result<(&'static ModelInfo, Vec<String>), BootError> {
+    let mut warnings = Vec::new();
+    let info = if let Some(value) = b.raw.pointer("/model/descriptor").filter(|v| !v.is_null()) {
         let descriptor = serde_json::from_value(value.clone())
             .map_err(|e| BootError::config("model.descriptor", format!("invalid descriptor: {e}")))?;
-        return crate::provider::models::register(&b.provider, &b.model, descriptor)
-            .map_err(|e| BootError::config("model.descriptor", e));
+        let info = crate::provider::models::register(&b.provider, &b.model, descriptor)
+            .map_err(|e| BootError::config("model.descriptor", e))?;
+        fixed_api(info, api, "a model descriptor").map_err(|e| BootError::config("INIT_TEST_API", e))?
+    } else {
+        let view = catalog::read(home).unwrap_or_else(|e| {
+            warnings.push(format!("model catalog view unreadable ({e}); using the built-in model table"));
+            None
+        });
+        let listed = match &view {
+            Some(v) => v
+                .model_info_api(&b.provider, &b.model, api)
+                .map_err(|e| BootError::config(if e.starts_with("INIT_TEST_API") { "INIT_TEST_API" } else { "model" }, e))?,
+            None => None,
+        };
+        match listed {
+            Some(info) => crate::provider::models::select(info).map_err(|e| BootError::config("model", e))?,
+            None if view.is_some() && b.provider != "mock" => {
+                return Err(BootError::config(
+                    "model",
+                    format!("model \"{}/{}\" is not in the Root's catalog ({})", b.provider, b.model, catalog::FILE),
+                ));
+            }
+            None => fixed_api(fallback_model(b)?, api, "the built-in model table")
+                .map_err(|e| BootError::config("INIT_TEST_API", e))?,
+        }
+    };
+    if let Some(false) = routable(home, info) {
+        return Err(BootError::config(
+            "model",
+            format!(
+                "model \"{}/{}\" is not routable now (the charter's level, or no usable key: root/ceilings.json)",
+                info.provider, info.id
+            ),
+        ));
     }
+    Ok((info, warnings))
+}
+
+/// `INIT_TEST_API` for a model that has one api only (`source`: a descriptor, the built-in table):
+/// the choice must be that api. There is nothing to choose from, and no fallback to hide it.
+fn fixed_api<'a>(info: &'a ModelInfo, want: Option<&str>, source: &str) -> Result<&'a ModelInfo, String> {
+    match want {
+        Some(w) if w != info.api.as_str() => Err(format!(
+            "INIT_TEST_API={w:?}: {}/{} comes from {source} and speaks only {:?}",
+            info.provider,
+            info.id,
+            info.api.as_str()
+        )),
+        _ => Ok(info),
+    }
+}
+
+fn fallback_model(b: &BootJson) -> Result<&'static ModelInfo, BootError> {
     lookup(&b.provider, &b.model).ok_or_else(|| {
         let known: Vec<String> = SEED_MODELS
             .iter()
@@ -502,6 +590,18 @@ pub fn check_model(b: &BootJson) -> Result<&'static ModelInfo, BootError> {
             ),
         )
     })
+}
+
+/// The Root's verdict on `info` in `root/ceilings.json` (`models[].routable`); None when the file
+/// or the model's row is absent.
+fn routable(home: &Path, info: &ModelInfo) -> Option<bool> {
+    let v: Value = serde_json::from_slice(&std::fs::read(home.join("root/ceilings.json")).ok()?).ok()?;
+    v.get("models")?
+        .as_array()?
+        .iter()
+        .find(|m| m["provider"] == info.provider && m["model"] == info.id)?
+        .get("routable")?
+        .as_bool()
 }
 
 #[cfg(test)]
@@ -534,6 +634,54 @@ mod tests {
             None => v.0.remove(k),
         };
         v
+    }
+
+    /// PV-19: `INIT_TEST_API` is read only under `INIT_TEST=1`, like every `INIT_TEST_*` override.
+    #[test]
+    fn init_test_api_is_read_only_in_test_mode() {
+        let base = with(&base_vars(Path::new("/h")), "INIT_TEST_API", Some(" messages "));
+        assert_eq!(base.test_api(), None, "no INIT_TEST");
+        for off in ["0", "", "true", "yes"] {
+            assert_eq!(with(&base, "INIT_TEST", Some(off)).test_api(), None, "INIT_TEST={off:?}");
+        }
+        let on = with(&base, "INIT_TEST", Some("1"));
+        assert_eq!(on.test_api(), Some("messages"));
+        assert_eq!(with(&on, "INIT_TEST_API", None).test_api(), None, "test mode without the variable");
+    }
+
+    /// PV-19: `INIT_TEST_MAX_TOKENS` and `INIT_TEST_BAD_REQUEST` are read only under `INIT_TEST=1`;
+    /// there a bad value is an error naming the variable, never silently dropped.
+    #[test]
+    fn test_counts_are_read_only_in_test_mode() {
+        for k in ["INIT_TEST_MAX_TOKENS", "INIT_TEST_BAD_REQUEST"] {
+            let base = with(&base_vars(Path::new("/h")), k, Some(" 64 "));
+            assert_eq!(base.test_count(k), Ok(None), "{k} without INIT_TEST");
+            for off in ["0", "", "true"] {
+                assert_eq!(with(&base, "INIT_TEST", Some(off)).test_count(k), Ok(None), "{k} INIT_TEST={off:?}");
+            }
+            // not even a value test mode would refuse has an effect outside it
+            assert_eq!(with(&base, k, Some("x")).test_count(k), Ok(None));
+            let on = with(&base, "INIT_TEST", Some("1"));
+            assert_eq!(on.test_count(k), Ok(Some(64)));
+            assert_eq!(with(&on, k, None).test_count(k), Ok(None));
+            assert_eq!(with(&on, k, Some("1048576")).test_count(k), Ok(Some(1 << 20)));
+            for bad in ["0", "-1", "x", "", "1048577", "2.5"] {
+                let e = with(&on, k, Some(bad)).test_count(k).unwrap_err();
+                assert!(e.starts_with(k) && e.contains("1 to 1048576"), "{k}={bad:?}: {e}");
+            }
+        }
+    }
+
+    /// PV-19: a model with one api (a descriptor's, the built-in table's) accepts that api as the
+    /// choice and refuses any other; without a choice it is untouched.
+    #[test]
+    fn init_test_api_on_a_model_with_one_api() {
+        let flash = SEED_MODELS.iter().find(|m| m.id == "deepseek-flash").unwrap();
+        assert!(std::ptr::eq(fixed_api(flash, None, "the built-in model table").unwrap(), flash));
+        assert!(std::ptr::eq(fixed_api(flash, Some("chat_completions"), "the built-in model table").unwrap(), flash));
+        let e = fixed_api(flash, Some("messages"), "the built-in model table").unwrap_err();
+        assert!(e.starts_with("INIT_TEST_API=\"messages\"") && e.contains("the built-in model table") && e.contains("chat_completions"), "{e}");
+        assert!(fixed_api(flash, Some("nonsense"), "a model descriptor").unwrap_err().contains("a model descriptor"));
     }
 
     /// §8 item 1: each var missing or invalid gives 78 naming the var.
@@ -715,10 +863,29 @@ mod tests {
 
     #[test]
     fn bash_lookup_prefers_path_order() {
-        let found = find_bash(Some("relative/dir:/nonexistent-wp13:/bin"));
-        assert_eq!(found, Some(PathBuf::from("/bin/bash")));
-        let v = bash_version(Path::new("/bin/bash"), Duration::from_secs(2)).unwrap();
-        assert!(v.contains("bash"), "{v}");
+        // The order on two directories of our own, so it holds where /bin/bash does not exist (NixOS; REV-D S-9).
+        let h = crate::tools::testutil::TempHome::new("bash-lookup");
+        for d in ["a", "b"] {
+            let dir = h.path.join(d);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bash"), "#!/bin/sh\necho fake\n").unwrap();
+            std::fs::set_permissions(dir.join("bash"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let pv = format!("relative/dir:/nonexistent-wp13:{}:{}", h.path.join("a").display(), h.path.join("b").display());
+        assert_eq!(find_bash(Some(&pv)), Some(h.path.join("a/bash")));
+        if Path::new("/bin/bash").exists() {
+            assert_eq!(find_bash(Some("relative/dir:/nonexistent-wp13:/bin")), Some(PathBuf::from("/bin/bash")));
+        } else {
+            eprintln!("note: no /bin/bash on this machine; its lookup case is skipped");
+        }
+        // The version of the machine's real bash, wherever PATH has it; the budget only bounds a hang (REV-D S-3).
+        match find_bash(std::env::var("PATH").ok().as_deref()) {
+            Some(bash) => {
+                let v = bash_version(&bash, Duration::from_secs(30)).unwrap();
+                assert!(v.contains("bash"), "{v}");
+            }
+            None => eprintln!("note: no bash on PATH or at /bin/bash; the version case is skipped"),
+        }
         assert!(["/bin/kill", "/usr/bin/kill", "bash-builtin"].contains(&find_kill().as_str()));
     }
 }

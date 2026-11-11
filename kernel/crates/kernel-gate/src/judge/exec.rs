@@ -10,7 +10,8 @@
 //!   the upstream's `GET /_init/stats` before and after it.
 //!
 //! The run ends at the first of: the body exits; the task's `wall_s` (capped by `gate.g4.task_wall_s`);
-//! the last finish is `stop` with nothing in flight for `quiet_ms`; or a cost cap. The check then runs
+//! the last finish is `stop` with nothing in flight for `quiet_ms` (then the body's input is closed and it
+//! gets [`EXIT_GRACE`] to exit by itself, v0.6.0 L5b); or a cost cap. The check then runs
 //! on the workspace (§3.7.1 protocol and environment) and the probe root is deleted by its exact path.
 
 use std::io::Write;
@@ -69,6 +70,24 @@ pub struct TreeRuns {
     pub quiet_ms: u64,
     /// Held for the whole of a run in [`Egress::Direct`] (usage by difference needs one run at a time).
     pub serial: Mutex<()>,
+}
+
+/// How long a body that finished its task (the quiet rule) gets to exit by itself after its input is
+/// closed, before it is killed: supervise's `exit_grace_s` (kernel/supervise.md §3.6.3 step 4).
+pub const EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// Poll `child` until it exits or `grace` passes.
+fn wait_exit(child: &mut std::process::Child, grace: Duration) -> Option<std::process::ExitStatus> {
+    let until = Instant::now() + grace;
+    loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Some(st);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// What the end rule and the record need from either egress.
@@ -387,7 +406,17 @@ impl RunExecutor for TreeRuns {
                             && o.last_finish.as_deref() == Some("stop")
                             && o.idle >= quiet
                         {
-                            kill_own_group(&mut child);
+                            // v0.6.0 (L5b): the body is done, so close its input and let it exit by itself
+                            // within EXIT_GRACE, under the same crash rule as above. Killed at once, a body
+                            // still on its way out recorded `exit_code: null` and `done` where a quicker one
+                            // recorded 0 (or `crash` for a non-zero exit): the record depended on scheduling
+                            // (REL-052, the judge test's "deterministic" check under load).
+                            stdin = None;
+                            match wait_exit(&mut child, EXIT_GRACE) {
+                                Some(st) if !matches!(st.code(), Some(0) | Some(75)) => outcome = "crash",
+                                Some(_) => {}
+                                None => kill_own_group(&mut child),
+                            }
                             break;
                         }
                         if o.capped && o.inflight == 0 && o.idle >= Duration::from_secs(1) {

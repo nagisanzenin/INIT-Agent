@@ -2,6 +2,7 @@
 //! C11), the compiled class table, routing and the request policy for model classes.
 
 use super::Refusal;
+use super::registry::{self, Reg, Rt, V1_PRESETS as PRESETS};
 use super::tap::Family;
 use crate::charter::{Finding, err};
 use serde::Deserialize;
@@ -47,52 +48,32 @@ const CLASS_KEYS: [&str; 12] = ["kind", "min_level", "destinations", "providers"
 const MODEL_KEYS: [&str; 7] = ["min_level", "input_musd_per_mtok", "cache_read_musd_per_mtok", "cache_write_musd_per_mtok",
     "cache_write_1h_musd_per_mtok", "output_musd_per_mtok", "reserve_output_tokens"];
 const WRITE_FALLBACK: u64 = 2;
-/// kernel/proxy.md §3.5: the provider presets and their base URLs.
-const PRESETS: [(&str, &str, Auth); 3] = [("deepseek", "api.deepseek.com:443", Auth::Bearer),
-    ("anthropic", "api.anthropic.com:443", Auth::XApiKey), ("openai", "api.openai.com:443", Auth::Bearer)];
+/// Schema 2: the keys `[actions.providers]` keeps; the rest is derived from `[providers.*]` (providers v2 §3.5.1).
+const V2_KEYS: [&str; 7] = ["kind", "min_level", "requests_per_day", "bytes_per_day", "rate_per_min", "response_max_bytes", "enabled"];
 
-/// F2 (build/review/root-security-2026-10-20.md), default-deny: every (method, upstream path) the Root
-/// forwards for a model provider (kernel/proxy.md §3.5 preset route tables), and whether it is billed. A
-/// billed route is inspected, gated by model and level, reserved and settled, on the wire family
-/// `Family::of` its path; the others are read-only or free provider endpoints ($0). The `""` rows serve a
-/// provider without a preset. Anything else is refused `class.unmetered`, even when the class lists it.
-const ROUTES: [(&str, &str, &str, bool); 19] = [("deepseek", "POST", "chat/completions", true), ("deepseek", "POST", "beta/chat/completions", true), ("deepseek", "POST", "responses", true),
-    ("deepseek", "POST", "anthropic/v1/messages", true), ("deepseek", "GET", "models", false), ("deepseek", "GET", "user/balance", false),
-    ("anthropic", "POST", "v1/messages", true), ("anthropic", "POST", "v1/messages/count_tokens", false), ("anthropic", "GET", "v1/models", false),
-    ("openai", "POST", "v1/responses", true), ("openai", "POST", "v1/chat/completions", true), ("openai", "GET", "v1/models", false),
-    ("", "POST", "chat/completions", true), ("", "POST", "v1/chat/completions", true), ("", "POST", "responses", true), ("", "POST", "v1/responses", true),
-    ("", "POST", "v1/messages", true), ("", "GET", "models", false), ("", "GET", "v1/models", false)];
-
-/// Whether `method path` (no query; any method when `method` is empty) of provider `pid` is billed, when the
-/// Root has a rule for it.
-pub fn billed(pid: &str, method: &str, path: &str) -> Option<bool> {
-    let p = if PRESETS.iter().any(|x| x.0 == pid) { pid } else { "" };
-    ROUTES.iter().find(|r| r.0 == p && (method.is_empty() || r.1 == method) && r.2 == path).map(|r| r.3)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Auth {
-    Bearer,
-    XApiKey,
-}
+/// PV-07: the auth kinds live in auth/mod.rs (a Copy enum by the catalog's names); `Provider.auth` names one.
+pub use crate::auth::Kind as Auth;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Provider {
+    /// The exact destination `host:port` (providers v2 §3.5.1: no wildcard; an IP literal only for loopback).
     pub host: String,
     pub base_path: String,
     pub auth: Auth,
     pub api: Option<Family>,
     pub local: bool,
     pub no_auth: bool,
+    /// F2 (build/review/root-security-2026-10-20.md), default-deny: every (method, path) this provider forwards and
+    /// whether it is billed (registry.rs). Anything else is refused before a key is attached.
+    pub routes: Vec<Rt>,
+    /// A `[providers.<id>]` entry (providers v2): its own routes and models; an `[actions]` class's lists do not apply.
+    pub reg: Option<Box<Reg>>,
+    /// PV-07: `region` and `service` (aws_sigv4) and `command` of the provider's table.
+    pub params: crate::auth::Params,
 }
 
 fn api(s: &str) -> Option<Family> {
     match s { "chat" => Some(Family::Chat), "responses" => Some(Family::Responses), "messages" => Some(Family::Messages), _ => None }
-}
-
-fn api_route(family: Family, method: &str, path: &str) -> Option<bool> {
-    let endpoint = match family { Family::Chat => "chat/completions", Family::Responses => "responses", Family::Messages => "messages", Family::None => return None };
-    ((method.is_empty() || method == "POST") && (path == endpoint || path.strip_prefix("v1/") == Some(endpoint))).then_some(true)
 }
 
 /// Test keys never reach a remote host; production loopback requires a provider opt-in.
@@ -128,6 +109,8 @@ pub struct Class {
     pub response_max: u64,
     pub providers: BTreeMap<String, Provider>,
     pub models: BTreeMap<String, Model>,
+    /// Providers v2 (PV-04): the models listed without prices, which the Root's model catalog prices.
+    pub by_catalog: std::collections::BTreeSet<String>,
 }
 
 impl Class {
@@ -137,17 +120,36 @@ impl Class {
     }
 }
 
-/// `127.0.0.1:<port>` or `localhost:<port>`: test-mode upstreams only (testing.md §3.4.1).
+/// `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>`: test-mode upstreams and LOCAL servers (testing.md §3.4.1).
 pub fn loopback(dest: &str) -> bool {
-    dest.rsplit_once(':').is_some_and(|(h, _)| h == "127.0.0.1" || h == "localhost")
+    dest.rsplit_once(':').is_some_and(|(h, _)| h == "127.0.0.1" || h == "localhost" || h == "[::1]")
 }
 
+#[cfg(test)]
 pub fn effective_actions(user: Option<&toml::Value>, test_mode: bool, e: &mut Vec<Finding>) -> toml::Table {
+    effective_actions_for(1, user, test_mode, e)
+}
+
+/// The charter's classes over the built-in ones. In schema 2 `[actions.providers]` keeps only its volume keys: its
+/// providers, destinations, paths and models are the registry's (`[providers.*]`), so the built-in DeepSeek row goes.
+pub fn effective_actions_for(schema: i64, user: Option<&toml::Value>, test_mode: bool, e: &mut Vec<Finding>) -> toml::Table {
     let mut t: toml::Table = toml::from_str(BUILTIN).expect("built-in classes parse");
+    if schema == 2 && let Some(toml::Value::Table(p)) = t.get_mut("providers") {
+        p.retain(|k, _| V2_KEYS.contains(&k));
+        for (k, v) in user.and_then(|u| u.get("providers")).and_then(toml::Value::as_table).into_iter().flatten() {
+            if !V2_KEYS.contains(&k.as_str()) {
+                e.push(err(&format!("actions.providers.{k}"), "C11", "schema 2 derives it from [providers.<id>] (only the volume keys stay here)"));
+            } else if k == "kind" && v.as_str() != Some("model") {
+                e.push(err("actions.providers.kind", "C11", "the providers class is kind = \"model\""));
+            } else {
+                p.insert(k.clone(), v.clone());
+            }
+        }
+    }
     match user {
         None => {}
         Some(toml::Value::Table(u)) => {
-            for (k, v) in u {
+            for (k, v) in u.iter().filter(|(k, _)| schema != 2 || *k != "providers") {
                 match (t.get_mut(k), v) {
                     (Some(toml::Value::Table(b)), toml::Value::Table(o)) => b.extend(o.clone()),
                     _ => drop(t.insert(k.clone(), v.clone())),
@@ -156,7 +158,12 @@ pub fn effective_actions(user: Option<&toml::Value>, test_mode: bool, e: &mut Ve
         }
         Some(_) => e.push(err("actions", "C11", "must be a table of classes")),
     }
-    e.extend(validate_actions(&t, test_mode));
+    e.extend(validate_actions(&t, test_mode).into_iter().filter(|f| schema != 2 || !f.key.starts_with("actions.providers.")
+        || V2_KEYS.iter().any(|k| f.key == format!("actions.providers.{k}"))));
+    if schema == 2 {
+        e.extend(t.iter().filter(|(k, c)| *k != "providers" && c.get("kind").and_then(toml::Value::as_str) == Some("model"))
+            .map(|(k, _)| err(&format!("actions.{k}"), "C11", "schema 2 has one model class, providers; its providers are [providers.<id>]")));
+    }
     t
 }
 
@@ -254,9 +261,13 @@ pub fn validate_actions(t: &toml::Table, test_mode: bool) -> Vec<Finding> {
                     let t = pv.as_table();
                     let s = |f: &str| t.and_then(|t| t.get(f)).map(|x| x.as_str());
                     let base = s("base_path").unwrap_or(Some("")).unwrap_or("x");
-                    let ok = id_ok(pid, true) && t.is_some_and(|t| t.keys().all(|f| ["host", "base_path", "auth", "api", "local"].contains(&f.as_str())))
+                    let keys = ["host", "base_path", "auth", "api", "local", "region", "service", "command", "requests_per_day"];
+                    let ok = id_ok(pid, true) && t.is_some_and(|t| t.keys().all(|f| keys.contains(&f.as_str())))
                         && s("host").flatten().is_some_and(|h| dests.iter().any(|d| d == h))
-                        && s("auth").is_none_or(|a| matches!(a, Some("bearer" | "x-api-key" | "none")))
+                        // PV-08: oauth_pkce is Sign in with ChatGPT's alone (its own provider id, Responses only)
+                        && s("auth").is_none_or(|a| a.and_then(Auth::parse).is_some_and(|k| k != Auth::OauthPkce
+                            || (pid == crate::auth::oauth::PROVIDER && s("api").flatten() == Some("responses"))))
+                        && t.is_some_and(|t| crate::auth::Params::parse(t, s("auth").flatten().and_then(Auth::parse)).is_ok())
                         && s("api").is_none_or(|v| v.and_then(api).is_some())
                         && t.and_then(|t| t.get("local")).is_none_or(toml::Value::is_bool)
                         && (!t.and_then(|t| t.get("local")).and_then(toml::Value::as_bool).unwrap_or(false)
@@ -264,8 +275,22 @@ pub fn validate_actions(t: &toml::Table, test_mode: bool) -> Vec<Finding> {
                         && (s("auth").flatten() != Some("none") || (t.and_then(|t| t.get("local")).and_then(toml::Value::as_bool) == Some(true)
                             && s("host").flatten().is_some_and(loopback)))
                         && (base.is_empty() || (base.starts_with('/') && !base.ends_with('/') && path_ok(&base[1..])));
+                    // PV-20 note 2: the ToS denylist binds schema 1 too (its base_path and paths), with no owner override
+                    let host = s("host").flatten().unwrap_or("");
+                    let auth = s("auth").flatten().and_then(Auth::parse).unwrap_or(PRESETS.iter().find(|x| x.0 == pid.as_str()).map_or(Auth::Bearer, |x| x.2));
+                    let mut why = registry::denied_auth(host, auth).into_iter().collect::<Vec<_>>();
+                    why.extend(strs("paths").unwrap_or_default().iter().filter_map(|p| {
+                        // the route's upstream path, or for a `*` pattern every path under it
+                        let full = format!("{}/{}", base.trim_start_matches('/'), p.trim_end_matches('*')).trim_start_matches('/').to_ascii_lowercase();
+                        crate::catalog::DENY.iter().find(|(h, pre, _)| *h == registry::deny_host(host)
+                            && (full.starts_with(pre) || (p.ends_with('*') && pre.starts_with(&full)))).map(|x| x.2)
+                    }));
+                    if let Some(w) = why.first() {
+                        e.push(err(&pk, "C11", format!("charter.route_denied: {w}")));
+                    }
                     if !ok {
-                        e.push(err(&pk, "C11", "needs id ^[a-z][a-z0-9_-]{0,31}$, host (one of destinations), optional base_path \"/x\", api chat|responses|messages; auth none requires local=true and loopback"));
+                        let why = t.and_then(|t| crate::auth::Params::parse(t, s("auth").flatten().and_then(Auth::parse)).err()).map_or(String::new(), |m| format!("; {m}"));
+                        e.push(err(&pk, "C11", format!("needs id ^[a-z][a-z0-9_-]{{0,31}}$, host (one of destinations), optional base_path \"/x\", api chat|responses|messages; auth one of the catalog's kinds (oauth_pkce only for openai-chatgpt with api responses); auth none requires local=true and loopback{why}")));
                     }
                 }
             }
@@ -277,7 +302,7 @@ pub fn validate_actions(t: &toml::Table, test_mode: bool) -> Vec<Finding> {
             || PRESETS.iter().filter(|p| dests.iter().any(|d| d == p.1)).map(|p| p.0).collect(), |p| p.keys().map(String::as_str).collect());
         for p in strs("paths").unwrap_or_default().iter().filter(|p| dests_ok && path_ok(p) && !pids.is_empty() && !pids.iter().any(|pid| {
             let dialect = c.get("providers").and_then(|ps| ps.get(*pid)).and_then(|pv| pv.get("api")).and_then(toml::Value::as_str).and_then(api);
-            dialect.map_or_else(|| billed(pid, "", p), |f| api_route(f, "", p)).is_some()
+            registry::v1_routes(pid, dialect).iter().any(|r| r.path == **p)
         })) {
             e.push(Finding { warn: true, ..err(&k("paths"), "C11", format!("{p:?} has no Root metering rule for this class's providers; refused (class.unmetered)")) });
         }
@@ -292,11 +317,14 @@ pub fn validate_actions(t: &toml::Table, test_mode: bool) -> Vec<Finding> {
             e.extend(mt.keys().filter(|f| !MODEL_KEYS.contains(&f.as_str())).map(|f| err(&format!("{mk}.{f}"), "C11", "unknown key")));
             let n = |f: &str| mt.get(f).and_then(toml::Value::as_integer);
             l0 |= n("min_level") == Some(0);
-            let prices = ["input_musd_per_mtok", "output_musd_per_mtok"].iter().all(|f| n(f).is_some_and(|x| x >= 0));
+            // providers v2 (PV-04): no price keys at all means the Root's model catalog prices the model
+            let none = MODEL_KEYS[1..6].iter().all(|f| !mt.contains_key(*f));
+            let prices = none || ["input_musd_per_mtok", "output_musd_per_mtok"].iter().all(|f| n(f).is_some_and(|x| x >= 0));
             let cache = ["cache_read_musd_per_mtok", "cache_write_musd_per_mtok", "cache_write_1h_musd_per_mtok"].iter()
                 .all(|f| mt.get(*f).is_none_or(|v| v.as_integer().is_some_and(|x| x >= 0)));
             if !prices || !cache || !n("min_level").is_some_and(|x| (0..=4).contains(&x)) || n("reserve_output_tokens").is_some_and(|x| x <= 0) {
-                e.push(err(&mk, "C11", "needs min_level 0–4 and non-negative integer prices (µUSD per 1M tokens)"));
+                e.push(err(&mk, "C11", "needs min_level 0–4 and non-negative integer prices (µUSD per 1M tokens), input and output together, \
+                    or no price at all (the model catalog's)"));
             }
         }
         if !l0 {
@@ -322,14 +350,18 @@ pub fn compile(t: &toml::Table) -> BTreeMap<String, Class> {
                 for (pid, pv) in p {
                     let s = |f: &str| pv.get(f).and_then(toml::Value::as_str);
                     let preset = PRESETS.iter().find(|x| x.0 == pid.as_str()).map_or(Auth::Bearer, |x| x.2);
-                    let auth = match s("auth") { Some("x-api-key") => Auth::XApiKey, Some(_) => Auth::Bearer, None => preset };
+                    let auth = s("auth").and_then(Auth::parse).unwrap_or(preset);
                     let host = s("host").unwrap_or("").to_string();
-                    providers.insert(pid.clone(), Provider { host, base_path: s("base_path").unwrap_or("").into(), auth, api: s("api").and_then(api), local: pv.get("local").and_then(toml::Value::as_bool).unwrap_or(false), no_auth: s("auth") == Some("none") });
+                    let api = s("api").and_then(api);
+                    let params = pv.as_table().and_then(|t| crate::auth::Params::parse(t, Some(auth)).ok()).unwrap_or_default();
+                    providers.insert(pid.clone(), Provider { host, base_path: s("base_path").unwrap_or("").into(), auth, api, local: pv.get("local").and_then(toml::Value::as_bool).unwrap_or(false),
+                        no_auth: s("auth") == Some("none"), routes: registry::v1_routes(pid, api), reg: None, params });
                 }
             }
             None => {
                 for p in PRESETS.iter().filter(|p| destinations.iter().any(|d| d == p.1)) {
-                    providers.insert(p.0.to_string(), Provider { host: p.1.into(), base_path: String::new(), auth: p.2, api: None, local: false, no_auth: false });
+                    providers.insert(p.0.to_string(), Provider { host: p.1.into(), base_path: String::new(), auth: p.2, api: None, local: false, no_auth: false,
+                        routes: registry::v1_routes(p.0, None), reg: None, params: Default::default() });
                 }
             }
         }
@@ -350,6 +382,8 @@ pub fn compile(t: &toml::Table) -> BTreeMap<String, Class> {
             destinations, methods: strs(c, "methods"), paths: strs(c, "paths"),
             requests_per_day: int(c, "requests_per_day", 0), bytes_per_day: int(c, "bytes_per_day", 0),
             rate_per_min: int(c, "rate_per_min", 0), response_max: int(c, "response_max_bytes", 64 << 20), providers, models,
+            by_catalog: c.get("models").and_then(toml::Value::as_table).into_iter().flatten()
+                .filter(|(_, mv)| mv.as_table().is_some_and(|t| MODEL_KEYS[1..6].iter().all(|f| !t.contains_key(*f)))).map(|(m, _)| m.clone()).collect(),
         });
     }
     out
@@ -365,6 +399,9 @@ pub struct Route<'a> {
     pub family: Family,
     /// A billed route of a model class (F2): reserved, gated and settled.
     pub metered: bool,
+    /// The provider's route the request took, and the model its path names (`{model}`, providers v2 §3.5.2).
+    pub rt: Option<&'a Rt>,
+    pub model: Option<String>,
 }
 
 fn no(code: &'static str, class: Option<&Class>, msg: impl Into<String>) -> Refusal {
@@ -394,23 +431,43 @@ pub fn route<'a>(classes: &'a BTreeMap<String, Class>, method: &str, target: &st
             (c, Some((pid.as_str(), p)), p.host.clone(), rest)
         }
     };
-    if !class.destinations.contains(&dest) {
+    if crate::auth::internal(&dest) {
+        return Err(no("class.unknown", None, format!("{dest} is a Root-internal auth destination, never a zone destination")));
+    }
+    // a registry provider's own routes are its allowlist (its destination is exact by construction)
+    let reg = provider.is_some_and(|p| p.1.reg.is_some());
+    if !reg && !class.destinations.contains(&dest) {
         return Err(no("class.destination", Some(class), format!("{dest} is not a destination of class {}", class.id)));
     }
-    if !class.methods.iter().any(|m| m == method) {
+    if !reg && !class.methods.iter().any(|m| m == method) {
         return Err(no("class.method", Some(class), format!("{method} is not allowed in class {}", class.id)));
     }
     let listed = class.paths.iter().any(|p| p.strip_suffix('*').map_or(p == rest, |pre| rest.starts_with(pre)));
-    if !listed || (class.id == "crates" && dest == "static.crates.io:443" && !rest.starts_with("crates/")) {
+    if !reg && (!listed || (class.id == "crates" && dest == "static.crates.io:443" && !rest.starts_with("crates/"))) {
         return Err(no("class.path", Some(class), format!("path {rest:?} is not allowed in class {}", class.id)));
     }
     let base = provider.map_or("", |p| p.1.base_path.as_str());
     let q = if query.is_empty() { String::new() } else { format!("?{query}") };
-    let unmetered = |pid: &str| no("class.unmetered", Some(class), format!("{method} {rest:?} has no Root metering rule for provider {pid}; refused, never forwarded unmetered"));
-    let metered = match provider { Some((pid, p)) => p.api.map_or_else(|| billed(pid, method, rest), |f| api_route(f, method, rest)).ok_or_else(|| unmetered(pid))?, None => false };
-    let family = if metered { provider.and_then(|p| p.1.api).unwrap_or_else(|| Family::of(rest)) } else { Family::None };
-    Ok(Route { class, provider, dest, path: format!("{base}/{rest}{q}"), family, metered })
+    let (rt, model) = match provider {
+        Some((pid, p)) => match registry::find(&p.routes, method, rest, query, reg) {
+            Ok((r, m)) => (Some(r), m),
+            Err(_) if !reg => return Err(no("class.unmetered", Some(class), format!("{method} {rest:?} has no Root metering rule for provider {pid}; \
+                refused, never forwarded unmetered"))),
+            Err(registry::Miss::Method) => return Err(no("class.method", Some(class), format!("{method} is not a method provider {pid} takes on {rest:?}"))),
+            Err(m) => return Err(no("class.path", Some(class), format!("{method} {rest:?}{q} is not a route of provider {pid}{}",
+                if m == registry::Miss::Query { " (that query is not the route's)" } else { "" }))),
+        },
+        None => (None, None),
+    };
+    let (metered, family) = rt.map_or((false, Family::None), |r| (r.billed, r.family));
+    Ok(Route { class, provider, dest, path: format!("{base}/{rest}{q}"), family, metered, rt, model })
 }
+
+/// PV-20 S1: every top-level name `Probe` reads (its fields and aliases). A body that spells one in another ASCII case
+/// is refused: a server that matches keys to fields without case would read it, and `Probe` would not.
+const PROBE_KEYS: [&str; 20] = ["model", "max_tokens", "max_completion_tokens", "max_output_tokens", "n", "candidateCount", "candidate_count",
+    "num_return_sequences", "num_generations", "best_of", "generation_config", "generationConfig", "extra_body", "tools", "mcp_servers", "background",
+    "service_tier", "prompt_cache_options", "speed", "inference_geo"];
 
 #[derive(Deserialize)]
 struct Probe {
@@ -426,16 +483,39 @@ struct Probe {
     #[serde(default, deserialize_with = "present_u64")]
     best_of: Option<u64>,
     #[serde(alias = "generationConfig")]
-    generation_config: Option<IgnoredAny>,
+    generation_config: Option<GenProbe>,
     extra_body: Option<IgnoredAny>,
     tools: Option<Vec<ToolProbe>>,
     mcp_servers: Option<IgnoredAny>,
     background: Option<serde_json::Value>,
+    // providers v2 §3.2.5: the price modifiers a request may set; each must be neutral or priced by the model's row
+    service_tier: Option<serde_json::Value>,
+    prompt_cache_options: Option<serde_json::Value>,
+    speed: Option<serde_json::Value>,
+    inference_geo: Option<serde_json::Value>,
 }
 
 // Missing is distinct from explicit null: forwarding a null cap can invoke an upstream default.
 fn present_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     u64::deserialize(d).map(Some)
+}
+
+/// v0.6.0: Gemini's output cap and candidate count, inside `generationConfig` (either spelling: Google's JSON reads both).
+#[derive(Deserialize)]
+struct GenProbe {
+    #[serde(default, deserialize_with = "present_u64", rename = "maxOutputTokens", alias = "max_output_tokens")]
+    max_output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "present_u64", rename = "candidateCount", alias = "candidate_count")]
+    candidate_count: Option<u64>,
+}
+
+/// PV-20 S1 inside `generationConfig` (INT-C, with FOLLOW's `GenProbe`): its names in another ASCII case are refused too.
+const GEN_KEYS: [&str; 4] = ["maxOutputTokens", "max_output_tokens", "candidateCount", "candidate_count"];
+
+#[derive(Deserialize)]
+struct GenKeys {
+    #[serde(alias = "generationConfig")]
+    generation_config: Option<BTreeMap<String, IgnoredAny>>,
 }
 
 #[derive(Deserialize)]
@@ -444,37 +524,87 @@ struct ToolProbe {
     kind: Option<String>,
 }
 
-/// What the Root reads from a metered model request body: `model` and the `max_*` output field.
+/// What the Root reads from a metered model request body: `model`, the `max_*` output field and the price modifiers
+/// (`"<field>:<value>"`, providers v2 §3.2.4).
 pub struct Inspected {
     pub model: String,
     pub max_out: Option<u64>,
+    pub mods: Vec<String>,
+    /// PV-04: a Responses request asks for OpenAI's 12-hour cache writes (`prompt_cache_options.ttl` or a
+    /// `prompt_cache_breakpoint`'s `ttl`), which only a price that lists them may admit.
+    pub ttl12: bool,
+}
+
+/// A `ttl` of `"12h"` in `prompt_cache_options` or any `prompt_cache_breakpoint` of a request body.
+fn asks_12h(v: &serde_json::Value, depth: u32) -> bool {
+    match v {
+        serde_json::Value::Object(o) => o.iter().any(|(k, x)| (matches!(k.as_str(), "prompt_cache_options" | "prompt_cache_breakpoint") && x["ttl"] == "12h")
+            || (depth < 64 && asks_12h(x, depth + 1))),
+        serde_json::Value::Array(a) => depth < 64 && a.iter().any(|x| asks_12h(x, depth + 1)),
+        _ => false,
+    }
 }
 
 /// §3.5 request policy: the model is named, and every tool is client-executed (no provider tools,
 /// no `mcp_servers`, no `background: true`). Every metered call must also carry exactly
 /// one explicit, positive, family-correct output bound and request at most one answer.
+/// PV-08: the request fields a ChatGPT-plan request must leave out (D-facts W-D-06, OpenAI's SIWC preview limits).
+const SIWC_OMIT: [&str; 16] = ["background", "conversation", "max_output_tokens", "max_tool_calls", "metadata", "moderation", "multi_agent", "prompt",
+    "prompt_cache_retention", "safety_identifier", "temperature", "top_logprobs", "top_p", "truncation", "user", "previous_response_id"];
+
 /// No provider default or unsupported alias may substitute for an enforceable wire cap.
 /// Generic compatible endpoints must honor the selected API's cap contract; custom
 /// provider semantics still require qualification before real-money use.
-pub fn inspect(family: Family, class: &Class, provider: Option<(&str, &Provider)>, body: &[u8]) -> Result<Inspected, Refusal> {
+pub fn inspect(family: Family, class: &Class, provider: Option<(&str, &Provider)>, body: &[u8], path_model: Option<&str>) -> Result<Inspected, Refusal> {
     let p: Probe = serde_json::from_slice(body).map_err(|e| no("request.invalid", Some(class), format!("the request body is not the expected JSON: {e}")))?;
-    let model = p.model.as_ref().and_then(|m| m.as_str()).ok_or_else(|| no("class.model", Some(class), "the request names no model"))?;
+    let keys = serde_json::from_slice::<BTreeMap<String, IgnoredAny>>(body).unwrap_or_default();
+    if let Some(k) = keys.keys().find(|k| PROBE_KEYS.iter().any(|f| f.eq_ignore_ascii_case(k) && f != k)) {
+        return Err(no("request.invalid", Some(class), format!("the key {k:?} is a field the Root checks, in another case")));
+    }
+    let nested = serde_json::from_slice::<GenKeys>(body).ok().and_then(|g| g.generation_config).unwrap_or_default();
+    if let Some(k) = nested.keys().find(|k| GEN_KEYS.iter().any(|f| f.eq_ignore_ascii_case(k) && f != k)) {
+        return Err(no("request.invalid", Some(class), format!("the generationConfig key {k:?} is a field the Root checks, in another case")));
+    }
+    // providers v2 §3.5.2: a templated route names the model in its path; the body's, when present, must equal it
+    let model = match (p.model.as_ref().map(|m| m.as_str()), path_model) {
+        (Some(Some(b)), Some(m)) if b != m => Err(no("class.model", Some(class), format!("the body names model {b:?} and the path {m:?}"))),
+        (Some(Some(b)), _) => Ok(b),
+        (None, Some(m)) => Ok(m),
+        _ => Err(no("class.model", Some(class), "the request names no model")),
+    }?;
     let client_tool = |t: &ToolProbe| match family {
         Family::Chat => t.kind.as_deref() == Some("function"),
         Family::Responses => matches!(t.kind.as_deref(), Some("function" | "custom")),
         _ => matches!(t.kind.as_deref(), None | Some("custom")),
     };
-    if p.mcp_servers.is_some() || p.background.as_ref().is_some_and(|b| b == true) || !p.tools.iter().flatten().all(client_tool) {
+    // a background run in any spelling an upstream may coerce to true (`"true"`, 1) is refused, not only `true`
+    if p.mcp_servers.is_some() || p.background.as_ref().is_some_and(|b| !b.is_null() && *b != false) || !p.tools.iter().flatten().all(client_tool) {
         return Err(no("class.provider_tool", Some(class), "provider-executed tools, mcp_servers and background runs are refused"));
     }
     let limit = |message| no("request.output_limit", Some(class), message);
-    if p.n.is_some_and(|n| n != 1) || p.best_of.is_some_and(|n| n != 1) {
+    let gc = p.generation_config.as_ref();
+    if [p.n, p.best_of, gc.and_then(|g| g.candidate_count)].iter().flatten().any(|n| *n != 1) {
         return Err(limit("only one completion/candidate is metered per request"));
     }
-    if p.generation_config.is_some() || p.extra_body.is_some() {
+    // Gemini's cap is generationConfig.maxOutputTokens (INT-B: every generationConfig was refused); the others' are top-level
+    if (gc.is_some() && family != Family::Gemini) || p.extra_body.is_some() {
         return Err(limit("nested generation options are unsupported in these metered API families"));
     }
-    let fields = [p.max_tokens, p.max_completion_tokens, p.max_output_tokens];
+    let gemini = gc.and_then(|g| g.max_output_tokens);
+    let fields = [p.max_tokens, p.max_completion_tokens, p.max_output_tokens, gemini];
+    if provider.is_some_and(|(_, p)| p.auth == Auth::OauthPkce) {
+        // PV-08 (OA-08): a ChatGPT-plan request follows OpenAI's plan limits (D-facts W-D-06); it has no output cap, and
+        // nothing is reserved for it
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let omit = SIWC_OMIT.iter().find(|k| super::policy::get(&v, k).is_some());
+        let system = v["input"].as_array().is_none_or(|i| i.iter().any(|x| super::policy::get(x, "role").is_some_and(|r| r == "system")));
+        if family != Family::Responses || omit.is_some() || v["store"] != false || v["stream"] != true || system {
+            let why = omit.map_or_else(|| "a plan request is a streamed Responses request with \"store\": false and an input list without system items".to_string(),
+                |k| format!("a plan request sets no {k} (OpenAI's plan limits)"));
+            return Err(no("class.policy", Some(class), why));
+        }
+        return Ok(Inspected { model: model.to_string(), max_out: None, mods: Vec::new(), ttl12: false });
+    }
     if fields.iter().flatten().count() != 1 {
         return Err(limit("exactly one explicit output-token cap is required; aliases cannot be combined"));
     }
@@ -483,12 +613,18 @@ pub fn inspect(family: Family, class: &Class, provider: Option<(&str, &Provider)
         Family::Chat if p.max_output_tokens.is_none() && !(deepseek && p.max_completion_tokens.is_some()) => p.max_tokens.or(p.max_completion_tokens),
         Family::Messages => p.max_tokens,
         Family::Responses => p.max_output_tokens,
+        Family::Gemini => gemini,
         _ => None,
-    }.ok_or_else(|| limit("output cap does not match the endpoint: Chat max_tokens/max_completion_tokens (DeepSeek max_tokens only), Messages max_tokens, Responses max_output_tokens"))?;
+    }.ok_or_else(|| limit("output cap does not match the endpoint: Chat max_tokens/max_completion_tokens (DeepSeek max_tokens only), Messages max_tokens, \
+        Responses max_output_tokens, Gemini generationConfig.maxOutputTokens"))?;
     if max_out == 0 || max_out > super::money::MAX_OUT_TOKENS {
         return Err(limit("output-token cap must be positive and no greater than Root MAX_OUT_TOKENS"));
     }
-    Ok(Inspected { model: model.to_string(), max_out: Some(max_out) })
+    let mods = [("service_tier", &p.service_tier), ("speed", &p.speed), ("inference_geo", &p.inference_geo)].into_iter()
+        .filter_map(|(f, v)| v.as_ref().map(|v| format!("{f}:{}", v.as_str().map_or_else(|| v.to_string(), String::from)))).collect();
+    let ttl12 = family == Family::Responses && (p.prompt_cache_options.as_ref().is_some_and(|o| o["ttl"] == "12h")
+        || (body.windows(5).any(|w| w == b"\"12h\"") && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|v| asks_12h(&v, 0))));
+    Ok(Inspected { model: model.to_string(), max_out: Some(max_out), mods, ttl12 })
 }
 
 #[cfg(test)]
@@ -512,6 +648,37 @@ mod tests {
         compile(&t)
     }
 
+    /// PV-07 (AU-08): a Root-internal auth destination is never a zone destination, even in a class that lists it; the
+    /// provider-table auth keys (C11).
+    #[test]
+    fn au08_internal_auth_destinations_and_auth_keys() {
+        let cs = table("[web]\nkind=\"http\"\nmin_level=0\nmethods=[\"POST\"]\ndestinations=[\"oauth2.googleapis.com:443\", \"example.org:443\"]\npaths=[\"token\"]\n", false);
+        for host in ["oauth2.googleapis.com", "oauth2.googleapis.com:443"] {
+            let e = route(&cs, "POST", &format!("/x/web/{host}/token")).err().map(|r| r.code);
+            assert_eq!(e, Some("class.unknown"), "{host}");
+        }
+        assert_ne!(route(&cs, "POST", "/x/web/example.org/token").err().map(|r| r.code), Some("class.unknown"));
+        let p = |extra: &str| format!("[providers]\ndestinations=[\"bedrock.example:443\"]\npaths=[\"chat/completions\"]\n[providers.providers.br]\nhost=\"bedrock.example:443\"\n{extra}");
+        assert_eq!(errs(&p("auth=\"aws_sigv4\"\nregion=\"us-east-1\"\nservice=\"bedrock\"\n")), Vec::<String>::new());
+        for bad in ["auth=\"aws_sigv4\"\n", "auth=\"aws_sigv4\"\nregion=\"us-east-1.evil.com\"\nservice=\"bedrock\"\n", "auth=\"oauth_pkce\"\n",
+            "auth=\"bearer\"\ncommand={argv=[\"/usr/bin/true\"]}\n", "auth=\"command\"\n", "auth=\"basic\"\n"] {
+            assert_eq!(errs(&p(bad)), vec!["actions.providers.providers.br"], "{bad}");
+        }
+        let cs = table(&p("auth=\"api-key\"\n"), false);
+        assert_eq!(cs["providers"].providers["br"].auth, Auth::ApiKey);
+        // PV-08: oauth_pkce and requests_per_day for Sign in with ChatGPT only
+        let plan = |pid: &str, extra: &str| format!("[providers]\ndestinations=[\"api.openai.com:443\"]\npaths=[\"v1/responses\"]\n[providers.providers.{pid}]\n\
+            host=\"api.openai.com:443\"\nauth=\"oauth_pkce\"\n{extra}");
+        assert_eq!(errs(&plan("openai-chatgpt", "api=\"responses\"\nrequests_per_day=200\n")), Vec::<String>::new());
+        let cs = table(&plan("openai-chatgpt", "api=\"responses\"\n"), false);
+        assert_eq!((cs["providers"].providers["openai-chatgpt"].auth, cs["providers"].providers["openai-chatgpt"].params.requests_per_day), (Auth::OauthPkce, None));
+        for (pid, extra) in [("openai-chatgpt", ""), ("openai-chatgpt", "api=\"chat\"\n"), ("chatgpt2", "api=\"responses\"\n"),
+            ("openai-chatgpt", "api=\"responses\"\nrequests_per_day=0\n")] {
+            assert!(errs(&plan(pid, extra)).contains(&format!("actions.providers.providers.{pid}")), "{pid} {extra}");
+        }
+        assert_eq!(errs(&p("auth=\"bearer\"\nrequests_per_day=5\n")), vec!["actions.providers.providers.br"], "requests_per_day is the plan's");
+    }
+
     #[test]
     fn explicit_dialects_route_aliases_and_reject_other_endpoints() {
         for (api, endpoint, family, cap) in [("chat", "chat/completions", Family::Chat, "max_tokens"),
@@ -522,8 +689,8 @@ mod tests {
             let route = route(&cs, "POST", &format!("/custom/{endpoint}")).unwrap_or_else(|e| panic!("{}", e.msg));
             assert_eq!((route.family, route.metered, route.path.as_str()), (family, true, format!("/team/v1/{endpoint}").as_str()));
             let body = format!("{{\"model\":\"deepseek-flash\",\"{cap}\":12}}");
-            assert_eq!(inspect(route.family, route.class, route.provider, body.as_bytes()).unwrap_or_else(|e| panic!("{}", e.msg)).max_out, Some(12));
-            assert!(inspect(route.family, route.class, route.provider, br#"{"model":"deepseek-flash"}"#).is_err());
+            assert_eq!(inspect(route.family, route.class, route.provider, body.as_bytes(), None).unwrap_or_else(|e| panic!("{}", e.msg)).max_out, Some(12));
+            assert!(inspect(route.family, route.class, route.provider, br#"{"model":"deepseek-flash"}"#, None).is_err());
             assert!(super::route(&cs, "GET", &format!("/custom/{endpoint}")).is_err());
             assert!(super::route(&cs, "POST", "/custom/unmetered").is_err());
             assert!(super::route(&cs, "POST", "/custom/v1/v1/messages").is_err());
@@ -556,7 +723,8 @@ mod tests {
         let t = effective_actions(None, false, &mut e);
         assert!(e.is_empty() && t.contains_key("crates") && t.contains_key("providers"));
         let c = compile(&t);
-        assert_eq!(c["providers"].providers["deepseek"], Provider { host: "api.deepseek.com:443".into(), base_path: "".into(), auth: Auth::Bearer, api: None, local: false, no_auth: false });
+        assert_eq!(c["providers"].providers["deepseek"], Provider { host: "api.deepseek.com:443".into(), base_path: "".into(), auth: Auth::Bearer, api: None, local: false, no_auth: false,
+            routes: registry::v1_routes("deepseek", None), reg: None, params: Default::default() });
         // the built-in DeepSeek row has no write price: writes would bill at 2× input (DeepSeek reports none)
         assert_eq!(c["providers"].models["deepseek-flash"], Model { min_level: 0, input: 300_000, cache_read: 6_000, cache_write: 600_000,
             cache_write_1h: 600_000, output: 1_200_000, reserve_out: 65_536 });
@@ -591,9 +759,13 @@ mod tests {
         assert_eq!(errs("[providers]\nrate_per_min = -1\n"), vec!["actions.providers.rate_per_min"]);
         assert_eq!(errs("[providers]\nmethods = [\"get\"]\n"), vec!["actions.providers.methods"]);
         assert_eq!(errs("[providers]\nwildcard = true\n"), vec!["actions.providers.wildcard"]);
-        // a charter `models` table replaces the built-in one: no prices and no L0 model left
-        assert_eq!(errs("[providers.models.\"deepseek-flash\"]\nmin_level = 1\n"),
-            vec!["actions.providers.models.deepseek-flash", "actions.providers.models"]);
+        // a charter `models` table replaces the built-in one: no L0 model left. v0.6.0 (PV-04): a model with no price key at
+        // all is the model catalog's to price, not an error; prices given halfway still are
+        assert_eq!(errs("[providers.models.\"deepseek-flash\"]\nmin_level = 1\n"), vec!["actions.providers.models"]);
+        assert_eq!(errs("[providers.models.\"deepseek-flash\"]\nmin_level = 0\ninput_musd_per_mtok = 5\n"), vec!["actions.providers.models.deepseek-flash"]);
+        assert_eq!(errs("[providers.models.\"deepseek-flash\"]\nmin_level = 0\ncache_read_musd_per_mtok = 5\n"), vec!["actions.providers.models.deepseek-flash"]);
+        let t = table("[providers.models.\"deepseek-flash\"]\nmin_level = 0\n[providers.models.\"m\"]\nmin_level = 0\ninput_musd_per_mtok = 5\noutput_musd_per_mtok = 7\n", false);
+        assert_eq!(t["providers"].by_catalog, std::collections::BTreeSet::from(["deepseek-flash".to_string()]));
         assert_eq!(errs("[mail]\nkind=\"email\"\nmin_level=4\ndestinations=[\"smtp.x:587\"]\nmethods=[\"POST\"]\npaths=[\"*\"]\n"), vec!["actions.mail.kind"]);
         // R3-06: git-push is specified but unsupported in this release
         assert_eq!(errs("[push]\nkind=\"git-push\"\nmin_level=4\ndestinations=[\"github.com:22\"]\nmethods=[\"POST\"]\npaths=[\"*\"]\n"), vec!["actions.push.kind"]);
@@ -655,7 +827,9 @@ mod tests {
             assert_eq!(r(m, p), Err("class.unmetered"), "{m} {p}");
         }
         assert_eq!(r("POST", "/deepseek/fine_tuning/jobs"), Err("class.path"), "an unlisted path stays a class.path refusal");
-        assert!(ROUTES.iter().filter(|r| r.3).all(|r| Family::of(r.2) != Family::None), "every billed route has a wire family");
+        let billed = |pid: &str, m: &str, p: &str| registry::v1_routes(pid, None).into_iter().find(|r| r.method == m && r.path == p).map(|r| r.billed);
+        assert!(["deepseek", "anthropic", "openai", ""].iter().flat_map(|p| registry::v1_routes(p, None)).filter(|r| r.billed).all(|r| r.family != Family::None),
+            "every billed route has a wire family");
         assert_eq!((billed("dead", "POST", "chat/completions"), billed("dead", "GET", "user/balance")), (Some(true), None), "no preset: the generic rows");
         assert_eq!(billed("anthropic", "POST", "v1/messages/count_tokens"), Some(false));
     }
@@ -664,14 +838,16 @@ mod tests {
     fn request_policy_refuses_provider_tools() {
         let c = table("", false);
         let p = &c["providers"];
-        let ok = inspect(Family::Chat, p, None, br#"{"model":"deepseek-flash","stream":true,"max_tokens":100,"tools":[{"type":"function","function":{}}]}"#).ok().unwrap();
+        let ok = inspect(Family::Chat, p, None, br#"{"model":"deepseek-flash","stream":true,"max_tokens":100,"tools":[{"type":"function","function":{}}]}"#, None).ok().unwrap();
         assert_eq!((ok.model.as_str(), ok.max_out), ("deepseek-flash", Some(100)));
-        let code = |f, b: &str| inspect(f, p, None, b.as_bytes()).err().map(|r| r.code);
+        let code = |f, b: &str| inspect(f, p, None, b.as_bytes(), None).err().map(|r| r.code);
         assert_eq!(code(Family::Chat, r#"{"model":"m","tools":[{"type":"web_search"}]}"#), Some("class.provider_tool"));
         assert_eq!(code(Family::Messages, r#"{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}]}"#), Some("class.provider_tool"));
         assert_eq!(code(Family::Messages, r#"{"model":"m","max_tokens":100,"tools":[{"name":"f"},{"type":"custom","name":"g"}]}"#), None);
         assert_eq!(code(Family::Messages, r#"{"model":"m","mcp_servers":[{"url":"x"}]}"#), Some("class.provider_tool"));
         assert_eq!(code(Family::Responses, r#"{"model":"m","background":true}"#), Some("class.provider_tool"));
+        assert_eq!(code(Family::Responses, r#"{"model":"m","background":"true"}"#), Some("class.provider_tool"), "a string an upstream may coerce");
+        assert_eq!(code(Family::Responses, r#"{"model":"m","background":1}"#), Some("class.provider_tool"));
         assert_eq!(code(Family::Responses, r#"{"model":"m","max_output_tokens":100,"tools":[{"type":"custom"},{"type":"function"}]}"#), None);
         assert_eq!(code(Family::Chat, r#"{"messages":[]}"#), Some("class.model"));
         assert_eq!(code(Family::Chat, "not json"), Some("request.invalid"));
@@ -683,13 +859,33 @@ mod tests {
         let class = &classes["providers"];
         for (family, field) in [(Family::Chat, "max_tokens"), (Family::Chat, "max_completion_tokens"), (Family::Messages, "max_tokens"), (Family::Responses, "max_output_tokens")] {
             let body = serde_json::json!({"model":"m",field:super::super::money::MAX_OUT_TOKENS,"n":1,"best_of":1});
-            assert_eq!(inspect(family, class, None, &serde_json::to_vec(&body).unwrap()).ok().unwrap().max_out, Some(super::super::money::MAX_OUT_TOKENS));
+            assert_eq!(inspect(family, class, None, &serde_json::to_vec(&body).unwrap(), None).ok().unwrap().max_out, Some(super::super::money::MAX_OUT_TOKENS));
+        }
+        // v0.6.0 (INT-B): Gemini's cap is generationConfig.maxOutputTokens (the model is in the path), by the same rule: under
+        // the Root's cap it is read, over it (or 0, or beside a top-level cap) refused; at most one candidate
+        let gemini = |body: &str| inspect(Family::Gemini, class, None, body.as_bytes(), Some("g1")).map(|i| i.max_out).map_err(|r| r.code);
+        for gc in [r#"{"maxOutputTokens":1048576,"candidateCount":1,"thinkingConfig":{"thinkingLevel":"high"}}"#, r#"{"max_output_tokens":1048576}"#] {
+            assert_eq!(gemini(&format!(r#"{{"contents":[],"generationConfig":{gc}}}"#)), Ok(Some(super::super::money::MAX_OUT_TOKENS)), "{gc}");
+            assert_eq!(gemini(&format!(r#"{{"contents":[],"generation_config":{gc}}}"#)), Ok(Some(super::super::money::MAX_OUT_TOKENS)), "{gc}");
+        }
+        for body in [r#"{"generationConfig":{"maxOutputTokens":1048577}}"#, r#"{"generationConfig":{"maxOutputTokens":0}}"#, r#"{"generationConfig":{}}"#,
+            r#"{"contents":[]}"#, r#"{"max_tokens":10}"#, r#"{"max_tokens":10,"generationConfig":{"maxOutputTokens":10}}"#,
+            r#"{"generationConfig":{"maxOutputTokens":10,"candidateCount":2}}"#, r#"{"generationConfig":{"maxOutputTokens":10,"candidate_count":0}}"#,
+            r#"{"generationConfig":{"maxOutputTokens":10},"extra_body":{}}"#] {
+            assert_eq!(gemini(body), Err("request.output_limit"), "{body}");
+        }
+        for body in [r#"{"generationConfig":{"maxOutputTokens":10,"max_output_tokens":1048576}}"#, r#"{"generationConfig":{"maxOutputTokens":null}}"#,
+            r#"{"generationConfig":{"maxOutputTokens":"10"}}"#, r#"{"generationConfig":{"maxOutputTokens":10},"generation_config":{"maxOutputTokens":10}}"#,
+            // PV-20 S1 (INT-C): a candidate count or a cap in another case, which a case-insensitive server would read
+            r#"{"generationConfig":{"maxOutputTokens":10,"CandidateCount":8}}"#, r#"{"generation_config":{"maxOutputTokens":10,"candidate_COUNT":8}}"#,
+            r#"{"generationConfig":{"maxoutputtokens":10}}"#] {
+            assert_eq!(gemini(body), Err("request.invalid"), "{body}");
         }
         let deepseek = Some(("deepseek", &class.providers["deepseek"]));
-        assert!(inspect(Family::Chat, class, deepseek, br#"{"model":"deepseek-flash","max_tokens":100}"#).is_ok());
-        assert!(inspect(Family::Chat, class, deepseek, br#"{"model":"deepseek-flash","max_completion_tokens":100}"#).is_err());
+        assert!(inspect(Family::Chat, class, deepseek, br#"{"model":"deepseek-flash","max_tokens":100}"#, None).is_ok());
+        assert!(inspect(Family::Chat, class, deepseek, br#"{"model":"deepseek-flash","max_completion_tokens":100}"#, None).is_err());
         let renamed = Some(("renamed", &class.providers["deepseek"]));
-        assert!(inspect(Family::Chat, class, renamed, br#"{"model":"deepseek-flash","max_completion_tokens":100}"#).is_err());
+        assert!(inspect(Family::Chat, class, renamed, br#"{"model":"deepseek-flash","max_completion_tokens":100}"#, None).is_err());
         for (family, body) in [
             (Family::Chat, r#"{"model":"m"}"#),
             (Family::Chat, r#"{"model":"m","max_tokens":0}"#),
@@ -707,7 +903,7 @@ mod tests {
             (Family::Chat, r#"{"model":"m","max_tokens":10,"generationConfig":{"candidateCount":2}}"#),
             (Family::Chat, r#"{"model":"m","max_tokens":10,"extra_body":{"n":2}}"#),
         ] {
-            assert_eq!(inspect(family, class, None, body.as_bytes()).err().unwrap().code, "request.output_limit", "{body}");
+            assert_eq!(inspect(family, class, None, body.as_bytes(), None).err().unwrap().code, "request.output_limit", "{body}");
         }
     }
 
@@ -726,7 +922,7 @@ mod tests {
             r#"{"model":"m","max_tokens":10,"n":null}"#,
             r#"{"model":"m","max_tokens":10,"n":1,"candidateCount":2}"#,
         ] {
-            assert_eq!(inspect(Family::Chat, class, None, body.as_bytes()).err().unwrap().code, "request.invalid", "{body}");
+            assert_eq!(inspect(Family::Chat, class, None, body.as_bytes(), None).err().unwrap().code, "request.invalid", "{body}");
         }
     }
 

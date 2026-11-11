@@ -772,3 +772,57 @@ fn place_t0_follows_no_planted_link() {
     assert!(is_link(&run.join("body/skills/k")), "cp -P keeps the link");
     let _ = fs::remove_dir_all(&b); // exact path
 }
+
+/// REL-056 §7.5 (closed v0.5.7): the tree is opened once with O_NOFOLLOW|O_DIRECTORY and copied through that
+/// descriptor, so a link swapped in at the tree's path *after* the open — the race the Known limit named — is never
+/// followed. The test hook fires right after the open and replaces the real tree with a symlink to ROOT_HOME's keys;
+/// the copy must still take the real T0 through the pinned descriptor and read no key byte.
+#[test]
+fn place_t0_pins_the_tree_against_a_swap() {
+    let b = base("t0swap");
+    let (ih, rh, run) = (b.join("ih"), b.join("rh"), b.join("run"));
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let tree = ih.join("lineage/trees/0123456789ab");
+    let arm = Arm { binary: "x".into(), sha: sha.into(), t0: None, ext: vec![] };
+    w(&rh.join("keys/lineage.key"), "ROOT-KEY");
+    w(&rh.join("keys/evil/GENESIS.md"), "ROOT-KEY");
+    w(&rh.join("keys/evil/SELF.md"), "ROOT-KEY");
+    w(&rh.join("keys/evil/self.json"), "ROOT-KEY");
+    fs::create_dir_all(&run).unwrap();
+    w(&tree.join("GENESIS.md"), "g");
+    w(&tree.join("SELF.md"), "s");
+    w(&tree.join("self.json"), "{}");
+    w(&tree.join("skills/s.md"), "real skill");
+    let aside = ih.join("lineage/trees/aside");
+    let evil = rh.join("keys/evil");
+    let (treec, asidec, evilc) = (tree.clone(), aside.clone(), evil.clone());
+    // At the point just after place_t0 opens the tree descriptor, move the real tree aside and put a symlink to the
+    // key directory in its place. A path-based copy would now read ROOT_HOME's keys; the descriptor copy must not.
+    crate::util::set_copy_fault(Some(Box::new(move |p: &str| {
+        if p == "t0.place_t0" {
+            fs::rename(&treec, &asidec).unwrap();
+            symlink(&evilc, &treec).unwrap();
+        }
+    })));
+    let out = place_t0(&ih, &rh, &run, &arm);
+    crate::util::set_copy_fault(None);
+    out.expect("place_t0 copies the real T0 through the pinned descriptor");
+    assert!(is_link(&tree), "the hook did swap a link in at the tree's path");
+    assert_eq!(
+        (r(&run.join("body/GENESIS.md")).as_str(), r(&run.join("body/SELF.md")).as_str(), r(&run.join("body/skills/s.md")).as_str()),
+        ("g", "s", "real skill"),
+        "the real tree was copied, not the swapped-in key directory",
+    );
+    let mut stack = vec![run.join("body")];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            let m = fs::symlink_metadata(e.path()).unwrap();
+            if m.is_dir() {
+                stack.push(e.path());
+            } else if m.is_file() {
+                assert_ne!(fs::read(e.path()).unwrap(), b"ROOT-KEY", "a key leaked into {}", e.path().display());
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&b); // exact path
+}

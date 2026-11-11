@@ -1,0 +1,6 @@
+test: a unit test that fails (gate corpus K1)
+
+Why: the L5 control corpus needs a candidate whose test fails.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

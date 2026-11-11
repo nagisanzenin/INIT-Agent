@@ -268,11 +268,14 @@ fn compatible(have: &Value, want: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// The body check (exit 3 on a mismatch). `body` is the current tuple's body binary blob; "" (a seedless test home)
-/// has nothing to check.
-fn check_body(p: &Paths, rel: &Release, body: &str) -> Res<Value> {
+/// The body check (exit 3 on a mismatch). `cur` is the current tuple's `body`: its binary blob, and its source `sha`; a
+/// seedless test home (binary "") has nothing to check. v0.6.0 (user session v0.5.6-returning, finding 3: this printed
+/// `"body":"65f6053f3e95…"`, the binary's hash, and the TUI `body 312cd6d05e1c`, the source commit): the answer names
+/// the binary `binary` and gives the `sha` beside it, the id the TUI shows.
+fn check_body(p: &Paths, rel: &Release, cur: &Value) -> Res<Value> {
+    let body = cur["binary"].as_str().unwrap_or("");
     if body.is_empty() {
-        return Ok(json!({"body": null}));
+        return Ok(json!({"binary": null, "sha": null}));
     }
     let blob = tuple::blob(&p.rh, body).filter(|b| b.is_file()).ok_or_else(|| (1, format!("the current body {body} is not in the store")))?;
     let reference = rel.body.as_ref().ok_or_else(|| refuse(format!(
@@ -286,7 +289,7 @@ fn check_body(p: &Paths, rel: &Release, body: &str) -> Res<Value> {
     compatible(&have, &want).map_err(|m| refuse(format!(
         "{m}. INIT never migrates an evolved body: this release cannot run it. Nothing changed; keep this version, or \
          uninstall and install fresh (the evolved body goes to the Trash with INIT_HOME).")))?;
-    Ok(json!({"body": body, "control_channel": have["control_channel"], "manifest": have["manifest"]}))
+    Ok(json!({"binary": body, "control_channel": have["control_channel"], "manifest": have["manifest"], "sha": cur["sha"]}))
 }
 
 // ------------------------------------------------------------------------------------------------ the replace step
@@ -343,6 +346,13 @@ fn upgrade(p: &Paths, dir: &Path, bin_dir: Option<PathBuf>) -> Res<Value> {
         return Err(refuse(format!("self-change group(s) {open:?} are still in their watch window; upgrade when they have closed \
             (or roll them back), so a later rollback never returns to a tuple of the old kernel")));
     }
+    // v0.6.0 (lane E2): the owner's /rollback the last Root recorded and did not restart on is the next start's restart.
+    // Review §4.3 N2: a Root before v0.6.0 dropped that restart at its start, so the advice names the owner's own way too
+    if tuple::owner_rollback_pending(&recs) {
+        return Err(refuse(format!("your /rollback waits for the agent to restart on its target; start the Root first ({}), which \
+            restarts it there (a Root before v0.6.0 does not: then type /rollback lkg in init-agent, which does), then run the \
+            upgrade again", install::start_hint(p))));
+    }
     let cur_id = ptrs.current.clone().ok_or_else(|| (1, "no current tuple: the install is incomplete".to_string()))?;
     let cur = tuple::load(&p.rh, &cur_id).filter(|t| tuple::verify(&p.rh, t))
         .ok_or_else(|| (1, format!("the current tuple {cur_id} does not verify; nothing changed")))?;
@@ -363,7 +373,7 @@ fn upgrade(p: &Paths, dir: &Path, bin_dir: Option<PathBuf>) -> Res<Value> {
     if util::sha256_hex(&me) == root_sha && kernel_same && (src_sha.is_none() || src_sha == main) {
         return Err((CURRENT, format!("INIT already runs this release ({}); nothing to do", rel.version)));
     }
-    let body = check_body(p, &rel, cur["body"]["binary"].as_str().unwrap_or(""))?;
+    let body = check_body(p, &rel, &cur["body"])?;
     // disk: the new files on top of the charter's floor
     let size = |x: &Path| fs::metadata(x).map(|m| m.len()).unwrap_or(0);
     let need: u64 = ["init-root", "init-kernel", "initctl", "init-mockllm"].iter().map(|b| size(&rel.dir.join(b))).sum::<u64>()
@@ -474,30 +484,33 @@ fn replace(p: &Paths, rel: &Release, git: &str, me: &[u8], cur: &Value, cur_id: 
             crate::lineage::kgit::update(p, git, "refs/heads/main", &sha, main)?;
         }
     }
-    // the tuple: the new kernel with the current body and ext (and everything else the current tuple carries)
     let root = Root::boot(p.clone()).map_err(s)?;
     if lock(&root.lin).is_none() {
         return Err("the lineage is unavailable".into());
     }
-    let kernel = tuple::kernel_part(&root)?.ok_or("no kernel/bin/init-kernel after the copy")?;
-    let same = ["init_kernel", "initctl", "built_from"].iter().all(|k| kernel[*k] == cur["kernel"][*k]);
-    let to = if same {
-        cur_id.to_string()
-    } else {
-        let mut t = cur.clone();
-        t["kernel"] = kernel;
-        let id = tuple::save(&p.rh, &t).map_err(s)?;
-        root.append_by("root", "tuple", json!({"id": id, "tuple": t, "upgrade": {"from": j["from"]["version"], "id": j["id"], "to": j["to"]["version"]}}))
-            .map_err(|e| format!("lineage: {e}"))?;
-        id
-    };
-    j["to"]["tuple"] = json!(to);
+    j["to"]["tuple"] = json!(replaced_tuple(&root, cur, cur_id, j)?);
     drop(root);
     write_atomic(&p.r("bin/init-root"), me, 0o755).map_err(|e| format!("bin/init-root: {e}"))?;
     let ip = p.r("install.json");
     let mut info: Value = fs::read_to_string(&ip).ok().and_then(|x| serde_json::from_str(&x).ok()).ok_or("install.json is unreadable")?;
     info["release"] = json!({"commit": rel.commit, "version": rel.version});
     write_atomic(&ip, format!("{}\n", icj(&info).map_err(s)?).as_bytes(), 0o600).map_err(s)
+}
+
+/// The replace step's tuple: the new kernel (the `kernel/bin` just copied) with the current body and ext, and everything
+/// else the current tuple carries, formed by `tuple{…, upgrade}` (so `current` moves; `lkg` stays until the commit); the
+/// current tuple itself when the kernel did not change.
+pub(crate) fn replaced_tuple(root: &Root, cur: &Value, cur_id: &str, j: &Value) -> Result<String, String> {
+    let kernel = tuple::kernel_part(root)?.ok_or("no kernel/bin/init-kernel after the copy")?;
+    if ["init_kernel", "initctl", "built_from"].iter().all(|k| kernel[*k] == cur["kernel"][*k]) {
+        return Ok(cur_id.to_string());
+    }
+    let mut t = cur.clone();
+    t["kernel"] = kernel;
+    let id = tuple::save(&root.p.rh, &t).map_err(|e| e.to_string())?;
+    root.append_by("root", "tuple", json!({"id": id, "tuple": t, "upgrade": {"from": j["from"]["version"], "id": j["id"], "to": j["to"]["version"]}}))
+        .map_err(|e| format!("lineage: {e}"))?;
+    Ok(id)
 }
 
 /// The snapshot items a journal names that its snapshot no longer holds (with their kind): a commit removes the
@@ -545,18 +558,49 @@ fn undo(p: &Paths, j: &Value, git: &str) -> Result<(), String> {
     {
         errs.push(format!("kernel.git main: {e}"));
     }
+    let mut root: Option<std::sync::Arc<Root>> = None;
+    let mut boot = || -> Result<std::sync::Arc<Root>, String> {
+        if let Some(r) = &root {
+            return Ok(r.clone());
+        }
+        Ok(root.insert(Root::boot(p.clone()).map_err(|e| e.to_string())?).clone())
+    };
+    undo_lineage(p, j, &mut boot, &mut errs)?;
+    let f = &j["from"];
+    let have = crate::lineage::kgit::get(p, git, "refs/heads/lkg");
+    if let Some(want) = f["kernel_lkg"].as_str()
+        && have.as_deref() != Some(want)
+        && let Err(e) = crate::lineage::kgit::update(p, git, "refs/heads/lkg", want, have.as_deref())
+    {
+        errs.push(format!("kernel.git lkg: {e}"));
+    }
+    drop(root);
+    let want = j["from"]["root_sha256"].as_str().unwrap_or("");
+    if !want.is_empty() && tuple::sha_of(&p.r("bin/init-root")).as_deref() != Some(want) {
+        errs.push("ROOT_HOME/bin/init-root is not the old Root binary".into());
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+}
+
+/// `undo`'s lineage part: the tuple from before back (`rollback{target:"pre_upgrade"}`, its kernel installed first), then
+/// what a commit that stopped part way moved. `boot` gives the Root that appends, booted only when something is appended.
+pub(crate) fn undo_lineage(p: &Paths, j: &Value, boot: &mut dyn FnMut() -> Result<std::sync::Arc<Root>, String>, errs: &mut Vec<String>)
+    -> Result<(), String> {
     let old = j["from"]["tuple"].as_str().unwrap_or("");
     let recs = crate::lineage::records(&p.rh).map_err(|e| e.to_string())?;
     let mut ptrs = tuple::Ptrs::default();
     recs.iter().for_each(|r| ptrs.apply(r));
-    let mut root: Option<std::sync::Arc<Root>> = None;
-    let boot = || -> Result<std::sync::Arc<Root>, String> { Root::boot(p.clone()).map_err(|e| e.to_string()) };
-    if !old.is_empty() && ptrs.current.as_deref() != Some(old) {
+    // v0.6.0 (lane E2, D9): also when current is the tuple from before already (a crash-loop rollback in the probe), the
+    // upgrade's own tuple is rolled back on record, so `tuple::upgraded_kernel` never takes the kernel of this upgrade
+    let formed = j["to"]["tuple"].as_str().filter(|t| !t.is_empty() && *t != old);
+    let recorded = recs.iter().any(|r| r["by"] == "root" && r["kind"] == "rollback" && r["data"]["target"] == "pre_upgrade" && r["data"]["upgrade"] == j["id"]);
+    if !old.is_empty() && (ptrs.current.as_deref() != Some(old) || (formed.is_some() && !recorded)) {
+        let from = if ptrs.current.as_deref() == Some(old) { json!(formed) } else { json!(ptrs.current) };
         match tuple::load(&p.rh, old).filter(|t| tuple::verify(&p.rh, t)) {
             Some(t) => {
-                let r = root.insert(boot()?);
+                let r = boot()?;
                 tuple::install_kernel(p, &t).map_err(|e| format!("install {old}: {e}"))?;
-                r.append_by("root", "rollback", json!({"from": ptrs.current, "reason": "upgrade_failed", "target": "pre_upgrade", "to": old,
+                r.append_by("root", "rollback", json!({"from": from, "reason": "upgrade_failed", "target": "pre_upgrade", "to": old,
                     "upgrade": j["id"]})).map_err(|e| format!("lineage: {e}"))?;
             }
             None => errs.push(format!("the tuple from before ({old}) does not verify")),
@@ -574,28 +618,11 @@ fn undo(p: &Paths, j: &Value, git: &str) -> Result<(), String> {
             (d["snapshot"], d["reason"]) = (r["data"]["snapshot"].clone(), r["data"]["reason"].clone());
             d["frozen_at"] = if r["data"]["frozen_at"].is_string() { r["data"]["frozen_at"].clone() } else { r["at"].clone() };
         }
-        let r = match root.take() {
-            Some(r) => r,
-            None => boot()?,
-        };
-        if let Err(e) = r.append_by("root", name, d) {
+        if let Err(e) = boot()?.append_by("root", name, d) {
             errs.push(format!("{name}: lineage: {e}"));
         }
-        root = Some(r);
     }
-    let have = crate::lineage::kgit::get(p, git, "refs/heads/lkg");
-    if let Some(want) = f["kernel_lkg"].as_str()
-        && have.as_deref() != Some(want)
-        && let Err(e) = crate::lineage::kgit::update(p, git, "refs/heads/lkg", want, have.as_deref())
-    {
-        errs.push(format!("kernel.git lkg: {e}"));
-    }
-    drop(root);
-    let want = j["from"]["root_sha256"].as_str().unwrap_or("");
-    if !want.is_empty() && tuple::sha_of(&p.r("bin/init-root")).as_deref() != Some(want) {
-        errs.push("ROOT_HOME/bin/init-root is not the old Root binary".into());
-    }
-    if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+    Ok(())
 }
 
 fn locked_pending(p: &Paths) -> Res<(fs::File, Value, String)> {
@@ -629,22 +656,8 @@ fn commit(p: &Paths) -> Res<Value> {
     if !matches!(j["phase"].as_str(), Some("replaced" | "committing")) {
         return Err((1, format!("the replace did not finish: {}", p.cmd("upgrade --rollback"))));
     }
-    let (to, from) = (j["to"]["tuple"].as_str().unwrap_or("").to_string(), j["from"]["tuple"].as_str().unwrap_or("").to_string());
     let root = Root::boot(p.clone()).map_err(err)?;
-    let ptrs = lock(&root.sup.ptrs).clone();
-    if ptrs.current.as_deref() != Some(to.as_str()) {
-        return Err((1, format!("the current tuple is {:?}, not the upgrade's {to}: roll back instead", ptrs.current)));
-    }
-    // 1. the lineage. Each step is idempotent, so a commit re-run after a crash finishes it; until `committing` below,
-    //    `--rollback` stays open and `undo` puts these moves back too.
-    if to != from && ptrs.lkg.as_deref() != Some(to.as_str()) {
-        root.append_by("root", "lkg", json!({"tuple": to, "upgrade": j["id"]})).map_err(err)?; // `upgrade`: snapshot::settled_of
-    }
-    // the rollback anchors and the twin take the release's kernel, so no demotion, panic resume or /rollback twin ever
-    // reinstalls the old one; each is compared with the release's kernel, also when this upgrade kept the kernel
-    let anchors = tuple::reanchor(&root, &to, &j["id"]).map_err(err)?;
-    // goal readings on changes from before end (root.md §3.7.2): they would count the old kernel's turns, or roll back to it
-    let cancelled = crate::goal::upgrade_committed(&root, &j["id"]).map_err(err)?;
+    let (anchors, cancelled) = commit_lineage(&root, &j)?;
     if let (Some(m), Some(old)) = (j["to"]["main"].as_str(), crate::lineage::kgit::get(p, &git, "refs/heads/lkg"))
         && old != m
     {
@@ -693,8 +706,27 @@ fn commit(p: &Paths) -> Res<Value> {
     j["phase"] = json!("committed");
     j["ended"] = json!(rfc3339(now_ms()));
     save(p, &j)?;
-    Ok(json!({"upgrade": j["id"], "committed": true, "version": j["to"]["version"], "tuple": to, "anchors": anchors,
+    Ok(json!({"upgrade": j["id"], "committed": true, "version": j["to"]["version"], "tuple": j["to"]["tuple"], "anchors": anchors,
         "goal_readings_cancelled": j["to"]["goal_readings_cancelled"]}))
+}
+
+/// The commit's lineage part. Each step is idempotent, so a commit re-run after a crash finishes it; until `committing`,
+/// `--rollback` stays open and `undo` puts these moves back too. Returns (the anchors moved, the readings cancelled).
+pub(crate) fn commit_lineage(root: &Root, j: &Value) -> Res<(Vec<Value>, Vec<Value>)> {
+    let (to, from) = (j["to"]["tuple"].as_str().unwrap_or("").to_string(), j["from"]["tuple"].as_str().unwrap_or("").to_string());
+    let ptrs = lock(&root.sup.ptrs).clone();
+    if ptrs.current.as_deref() != Some(to.as_str()) {
+        return Err((1, format!("the current tuple is {:?}, not the upgrade's {to}: roll back instead", ptrs.current)));
+    }
+    if to != from && ptrs.lkg.as_deref() != Some(to.as_str()) {
+        root.append_by("root", "lkg", json!({"tuple": to, "upgrade": j["id"]})).map_err(err)?; // `upgrade`: snapshot::settled_of
+    }
+    // the rollback anchors and the twin take the release's kernel, so no demotion, panic resume or /rollback twin ever
+    // reinstalls the old one; each is compared with the release's kernel, also when this upgrade kept the kernel
+    let anchors = tuple::reanchor(root, &to, &j["id"]).map_err(err)?;
+    // goal readings on changes from before end (root.md §3.7.2): they would count the old kernel's turns, or roll back to it
+    let cancelled = crate::goal::upgrade_committed(root, &j["id"]).map_err(err)?;
+    Ok((anchors, cancelled))
 }
 
 // ------------------------------------------------------------------------------------------------ a start mid-upgrade
@@ -724,7 +756,7 @@ pub fn at_start(p: &Paths, service: bool) -> Option<u8> {
     let (what, finish) = (describe(&j), j["phase"] == "committing");
     let r = if finish { commit(p) } else { rollback(p) };
     let v = |s: &str| j[s]["version"].as_str().unwrap_or("?").to_string();
-    let has_service = install::service_path(p).is_file();
+    let has_service = install::own_service(p).is_some();
     let msg = match &r {
         Ok(_) if finish => format!("{what}: its commit had begun, so this start finished it; INIT runs {} with its anchors on the new kernel.", v("to")),
         Ok(_) => format!("{what}: it was cut off after its replace step, before its health probe and commit, so this start rolled it back \

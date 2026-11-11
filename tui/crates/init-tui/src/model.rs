@@ -188,7 +188,7 @@ impl Feed {
             self.kept.clear();
             self.kept_bytes = 0;
             self.last_rseq = None;
-            let at = self.attempt_started.as_deref().and_then(crate::time::parse_rfc3339).map(crate::time::utc_hms).unwrap_or_else(|| "?".into());
+            let at = self.attempt_started.as_deref().and_then(crate::time::parse_rfc3339).map(crate::time::clock).unwrap_or_else(|| "?".into());
             out.push(FeedOut::Divider(format!("Root restarted ({at}); output from while it was down is in the session log, not replayed")));
             for (raw, v) in r {
                 self.accept(raw, v, out);
@@ -708,6 +708,10 @@ pub enum Kind {
     Gate(Box<crate::render::gates::Run>),
     Divider(String),
     Retry,
+    /// The §4.3 review (S3): a command or address the owner copies, alone with no prefix. It goes up into the
+    /// scrollback as one row that the terminal wraps, so a copy is one piece (`live::commit`); the live region and the
+    /// transcript view break it at their width.
+    Copy(String),
 }
 
 #[derive(Clone, Debug)]
@@ -731,7 +735,7 @@ impl Block {
     }
     fn bytes(&self) -> usize {
         match &self.kind {
-            Kind::Owner { text, .. } | Kind::TurnEnd(text) | Kind::Info(text) | Kind::Error(text) | Kind::Divider(text) => text.len(),
+            Kind::Owner { text, .. } | Kind::TurnEnd(text) | Kind::Info(text) | Kind::Error(text) | Kind::Divider(text) | Kind::Copy(text) => text.len(),
             Kind::Notice { text, .. } => text.len(),
             Kind::Gate(r) => 256 + r.steps.len() * 64,
             Kind::Text { lines, .. } => lines.iter().map(|l| l.len() + 1).sum(),
@@ -1452,12 +1456,42 @@ impl Info {
         }
     }
 
+    /// v0.6.0 (user sessions v0.5.5-new and v0.5.6-new: the status bar kept "body 0f2dc45c1088 lkg" for 10 minutes after
+    /// "✓ kept 748f7cafcf3c", until the next message): the kernel sends a `state` frame only when the body goes busy or
+    /// idle, at a turn's end and on an ack, never when a self-change moves the body that runs. Its gate notices do say
+    /// so: `promoted` (the change runs, provisional), `lkg` (it was kept) and `rolled_back` (`to_sha` runs again). The
+    /// bar's body follows them; true when it moved, so the caller asks the Root for its tuples at once.
+    pub fn on_body_notice(&mut self, d: &Value) -> bool {
+        let (sha, mode) = match d["kind"].as_str() {
+            Some("promoted") => (&d["sha"], "provisional"),
+            Some("lkg") => (&d["sha"], "normal"),
+            Some("rolled_back") => (&d["to_sha"], "normal"),
+            _ => return false,
+        };
+        let Some(sha) = sha.as_str().filter(|s| s.len() >= 12 && s.bytes().all(|b| b.is_ascii_hexdigit())) else { return false };
+        let sha12: String = sha.chars().take(12).collect();
+        let st = self.state.get_or_insert_with(|| serde_json::json!({}));
+        if !st.is_object() {
+            *st = serde_json::json!({});
+        }
+        // an older change kept while a newer one runs provisionally (a chain in flight) does not move the body that runs
+        if d["kind"] == "lkg" && st["mode"] == "provisional" && st["sha12"].as_str().is_some_and(|s| s != sha12) {
+            return false;
+        }
+        st["sha12"] = Value::String(sha12);
+        if st["mode"] != "safe" {
+            st["mode"] = Value::String(mode.into());
+        }
+        self.body_stale = false;
+        true
+    }
+
     /// v0.5.2: the kernel's `/status` line (`slot running · mode normal · busy false · sha 4c332dd485ce ·
-    /// lkg …`) names the body that runs now: the status bar shows it.
-    pub fn on_kernel_status_line(&mut self, text: &str) {
-        let Some(rest) = text.strip_prefix("slot ") else { return };
+    /// lkg …`) names the body that runs now: the status bar shows it. True for a status line.
+    pub fn on_kernel_status_line(&mut self, text: &str) -> bool {
+        let Some(rest) = text.strip_prefix("slot ") else { return false };
         let field = |k: &str| rest.split(" · ").find_map(|f| f.strip_prefix(k)).map(str::trim).filter(|x| !x.is_empty() && !x.contains(' '));
-        let Some(sha) = field("sha ") else { return };
+        let Some(sha) = field("sha ") else { return false };
         let st = self.state.get_or_insert_with(|| serde_json::json!({}));
         if !st.is_object() {
             *st = serde_json::json!({});
@@ -1467,6 +1501,7 @@ impl Info {
             st["mode"] = Value::String(m.to_string());
         }
         self.body_stale = false;
+        true
     }
 
     /// An `AccessView` from an access request's answer.
@@ -1552,6 +1587,12 @@ impl Info {
     pub fn gate_day_musd(&self) -> Option<i64> {
         let split = self.egress.as_ref().filter(|_| !self.egress_failed)?["money"].get("day_spent_by_scope_musd")?.as_object()?;
         split.get("gate").map_or(Some(0), |v| v.as_i64().filter(|m| *m >= 0))
+    }
+
+    /// The §4.3 review (S4): when the owner day of the last ledger answer began (`money.day_starts_at`), to tell a new day
+    /// from the same one.
+    pub fn day_starts_at(&self) -> Option<String> {
+        self.egress.as_ref().filter(|_| !self.egress_failed)?["money"]["day_starts_at"].as_str().map(String::from)
     }
 
     pub fn on_state(&mut self, v: Value, now: Instant) {

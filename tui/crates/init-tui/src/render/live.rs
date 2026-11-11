@@ -124,6 +124,29 @@ pub const CALL_CUT: &str =
      (~/.init/state/sessions/ by default), under its call_id)";
 pub const NO_OUTPUT: &str = "none sent (this agent's version sends output only for a failure)";
 
+/// The words around [`call_cmd`]'s command, which has a row of its own.
+pub const CALL_CMD: (&str, &str) = ("(the agent's preview: the first lines of the call only; this prints the whole call:",
+    "(put your INIT_HOME for ~/.init if you set one)");
+/// REV-D-EDGE N1: [`call_cmd`]'s command is `40 + len(call_id)` columns, so with a long id in a narrow pane it does not
+/// fit its row and the terminal shows it on two; a copy of one row is then half a command. Said in words under it.
+pub const CALL_WIDE: &str = "(the command is wider than this window, so it is broken across rows: widen the window, or copy its rows as one line)";
+
+/// v0.6.0 (U2; user sessions v0.5.5-new and v0.5.6-new: to see what a call ran, the owner grepped the raw session log): the
+/// exact command that prints the whole call, when its id is safe to paste into a shell (the body sends it, so anything
+/// else gets [`CALL_CUT`]'s words). The session log is `INIT_HOME/state/sessions/<session>.jsonl`, the call's input under
+/// its `call_id`. The §4.3 review (S3): drawn on a row of its own with no prefix, so a copy pastes as one command.
+pub fn call_cmd(call_id: &str) -> Option<String> {
+    let safe = call_id.len() <= 64
+        && call_id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && call_id.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+    safe.then(|| format!("grep -hF {call_id} ~/.init/state/sessions/*.jsonl"))
+}
+
+/// [`Kind::Copy`]'s one row: the text alone, sanitized, unwrapped.
+pub fn copy_line(text: &str) -> Line {
+    sanitize::inline(text, Style::PLAIN)
+}
+
 /// A tool call expanded (transcript view, §3.6).
 fn tool_expanded(t: &Tool, width: usize, now: Instant, spin: usize) -> Vec<Line> {
     let mut rows = vec![tool_row(t, width, now, spin)];
@@ -131,7 +154,19 @@ fn tool_expanded(t: &Tool, width: usize, now: Instant, spin: usize) -> Vec<Line>
     rows.extend(field("call_id", &t.call_id, Style::PLAIN));
     rows.extend(field("call", &t.start_text, Style::PLAIN));
     if t.start_text.ends_with('…') {
-        rows.extend(wrapped(CALL_CUT, "          ", Style::dim(), Style::dim(), width));
+        match call_cmd(&t.call_id) {
+            Some(cmd) => {
+                rows.extend(wrapped(CALL_CMD.0, "          ", Style::dim(), Style::dim(), width));
+                let line = copy_line(&cmd);
+                let wide = line.width() > width;
+                rows.extend(wrap::wrap(&line, width, 0));
+                if wide {
+                    rows.extend(wrapped(CALL_WIDE, "          ", Style::dim(), Style::dim(), width));
+                }
+                rows.extend(wrapped(CALL_CMD.1, "          ", Style::dim(), Style::dim(), width));
+            }
+            None => rows.extend(wrapped(CALL_CUT, "          ", Style::dim(), Style::dim(), width)),
+        }
     }
     let ok = match t.ok {
         Some(true) => "ok",
@@ -140,7 +175,7 @@ fn tool_expanded(t: &Tool, width: usize, now: Instant, spin: usize) -> Vec<Line>
     };
     rows.extend(field("result", &format!("{ok} · {}", t.summary.as_deref().unwrap_or("")), Style::PLAIN));
     let d = t.dur.map_or_else(|| format!("{} so far", crate::time::dur(now.duration_since(t.started))), crate::time::dur);
-    let time = if t.replayed { format!("{} (not known here)", unseen(t.reconnect)) } else { format!("started {} · {d}", crate::time::utc_hms(t.start_ms)) };
+    let time = if t.replayed { format!("{} (not known here)", unseen(t.reconnect)) } else { format!("started {} · {d}", crate::time::clock(t.start_ms)) };
     rows.extend(field("time", &time, Style::PLAIN));
     match &t.detail {
         // v0.5.2: a successful call's output too, when the agent sent it (its last lines)
@@ -380,7 +415,7 @@ fn activity_full(a: &Activity, width: usize, now: Instant, spin: usize) -> Vec<L
     let c = a.counts();
     let s = if c.calls == 1 { "" } else { "s" };
     let el = a.frozen.map_or_else(|| format!("{} so far", crate::time::elapsed(now.duration_since(a.started))), crate::time::elapsed);
-    let el = if a.replayed { unseen(a.reconnect).to_string() } else { format!("{el} · started {}", crate::time::utc_hms(a.start_ms)) };
+    let el = if a.replayed { unseen(a.reconnect).to_string() } else { format!("{el} · started {}", crate::time::clock(a.start_ms)) };
     head.push(format!("{} tool call{s} · {} failed · {el}", c.calls, c.failed), Style::PLAIN);
     let mut rows = vec![head.truncate(width)];
     let w = width.saturating_sub(2);
@@ -495,7 +530,8 @@ pub fn block_rows(kind: &Kind, width: usize, now: Instant, o: &RowOpts) -> Vec<L
                 OwnerSt::Queued => Some(("· queued", Style::dim())),
                 OwnerSt::Seen => Some(("· seen", Style::dim())),
                 OwnerSt::NotQueued => Some(("· not queued", Style::fg(Role::Harm))),
-                OwnerSt::Unconfirmed => Some(("· no confirmation seen (it may have been delivered before the Root restarted); check before resending", Style::fg(Role::Warn))),
+                // v0.6.0 (user session us-new2: said of a line the Root had answered, with no Root restart): what the TUI knows
+                OwnerSt::Unconfirmed => Some(("· not confirmed: the agent never echoed it, and the Root has no line queued; check (/root status) before resending", Style::fg(Role::Warn))),
                 _ => None,
             };
             if let Some((s, st)) = suffix {
@@ -535,6 +571,7 @@ pub fn block_rows(kind: &Kind, width: usize, now: Instant, o: &RowOpts) -> Vec<L
         // per-request token lines: the status bar sums them; the transcript view shows them
         Kind::TurnEnd(_) => Vec::new(),
         Kind::Info(text) => wrapped(text, "· ", Style::dim(), Style::dim(), width),
+        Kind::Copy(text) => wrap::wrap(&copy_line(text), width, 0),
         Kind::Error(text) => wrapped(text, "✕ ", Style::PLAIN, Style::fg(Role::Harm), width),
         Kind::Notice { class, level, text, src } => notice_rows(*class, level, text, src.as_deref(), width),
         Kind::Repeat { n, .. } => vec![Line::from_span(format!("  ↳ ×{n} in all"), Style::mute())],
@@ -678,7 +715,7 @@ pub fn commit(t: &mut Transcript, width: usize, max_live: usize, verbose: bool, 
             break;
         }
         let o = RowOpts { verbose, expanded: false, spin, first };
-        out.extend(block_rows(&b.kind, width, now, &o));
+        out.extend(commit_rows(&b.kind, width, now, &o));
         t.committed += 1;
     }
     // overflow: the live region must fit. Row counts are computed once and subtracted as blocks
@@ -712,14 +749,22 @@ pub fn commit(t: &mut Transcript, width: usize, max_live: usize, verbose: bool, 
                 t.md_at_commit = st;
             }
             k => {
-                let rows = block_rows(k, width, now, &RowOpts { verbose, expanded: false, spin, first: i == 0 });
-                total = total.saturating_sub(rows.len());
-                out.extend(rows);
+                let o = RowOpts { verbose, expanded: false, spin, first: i == 0 };
+                total = total.saturating_sub(block_rows(k, width, now, &o).len());
+                out.extend(commit_rows(k, width, now, &o));
                 t.committed += 1;
             }
         }
     }
     out
+}
+
+/// A block's rows as they go up into the scrollback: [`block_rows`], but a [`Kind::Copy`] whole, for the terminal to wrap.
+fn commit_rows(kind: &Kind, width: usize, now: Instant, o: &RowOpts) -> Vec<Line> {
+    match kind {
+        Kind::Copy(text) => vec![copy_line(text)],
+        k => block_rows(k, width, now, o),
+    }
 }
 
 /// The rows of the uncommitted blocks.
@@ -975,7 +1020,8 @@ pub fn liveness(ui: &Ui, width: usize) -> Option<Line> {
     let (t, now) = (ui.t, ui.now);
     // the last sign of life from the body in this run
     let last = t.last_display.filter(|&l| l >= run).unwrap_or(run);
-    let secs = |from: Instant| crate::time::span(now.saturating_duration_since(from).as_secs());
+    // v0.6.0 (U2): the same formatter as the run's time on the right and the footer's busy time
+    let secs = |from: Instant| crate::time::elapsed(now.saturating_duration_since(from));
     let mut left = Line::from_span(format!("{} ", SPINNER[ui.spin % SPINNER.len()]), Style::PLAIN);
     if let Some(tool) = t.running_tool() {
         left.push("running ", Style::PLAIN);

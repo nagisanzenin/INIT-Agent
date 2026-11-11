@@ -1,14 +1,17 @@
 //! UX-KEYMODEL (v0.2.0-preview): providers, keys and the model selection from inside the app, so the owner never
 //! hand-edits two TOML files with different price units (docs/provider-configuration.md).
 //!
-//! - A built-in catalog of five presets. DeepSeek's models and OpenAI's gpt-6.1-sol are live-tested; the others are
-//!   marked experimental.
+//! - A built-in catalog of five presets. DeepSeek's models are live-tested; the others are marked experimental (v0.6.0:
+//!   OpenAI's gpt-6.1-sol too, live-tested on v0.5.2 and v0.5.4 but not re-run on this release).
 //! - `providers add` writes the charter's `[actions.providers]` class (destinations, paths, the provider entry, the
 //!   model tariff in µUSD/MTok) as one explicit block, checks it with the charter rules and applies it through the
 //!   existing `charter.apply` path. It adds the matching `INIT_HOME/kernel/config.toml` provider table (decimal
 //!   USD/MTok) without selecting it.
 //! - `model use` sets `[model]` (and `[model.descriptor]` for a custom model) in the kernel config; the Root then
 //!   restarts the kernel through its supervisor (`Ev::Restart`).
+//! - v0.6.0: `model use … --effort` (and `/model`'s second picker) sets `[model] effort`, only to a value the model's
+//!   catalog row offers ([`Effort`]); the same check runs before every kernel start (`kernel_effort`, sup.rs), where a
+//!   hand-edited other value is ignored: the kernel runs the model's default, with an alert.
 //! - `keys.set` over owner.sock: the secret goes from the TUI to the Root only. It is never logged, never echoed,
 //!   never in an argv; the request bytes are zeroed after use.
 //!
@@ -17,10 +20,10 @@
 
 use crate::charter;
 use crate::install::Paths;
+use crate::keys::{self, ItemId};
 use crate::link::{Fail, Root, lock};
 use crate::sup::{Ev, Plan, Slot};
 use crate::util::{self, write_atomic};
-use crate::sys;
 use serde_json::{Value, json};
 use toml::Table;
 
@@ -48,6 +51,21 @@ pub struct CatModel {
     pub context: u64,
     pub max_output: u64,
     pub reserve: u64,
+}
+
+/// v0.6.0: the reasoning effort one model takes, as `[model] effort` in the kernel config (the body maps it to the wire,
+/// body/provider.md §3.6–§3.8). It is the model catalog's row (root/catalog/models.toml, lane D's verified values), read
+/// by `catalog::effort_levels`: `providers.list` hands it to the TUI's `/model`, `model use` refuses anything else, and
+/// the check before each kernel start (`kernel_effort`) runs the model's default over any other value, so no request
+/// carries one. `offered`: the row's `effort` levels, low to high (low, medium, high, xhigh, max); `default`: its
+/// `default_effort`, which is what the body runs with no `effort` line (it reads the same row from the Root's published
+/// view, `INIT_HOME/root/catalog.json`). Empty for a model the catalog does not list (a gateway, local or alias model):
+/// no `effort` line is written or accepted. Higher effort spends more reasoning tokens, which the providers bill as
+/// output (providers-v2.md §3.2.2).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Effort {
+    pub offered: Vec<String>,
+    pub default: String,
 }
 
 /// One provider preset.
@@ -80,7 +98,9 @@ const fn m(id: &'static str, p: (u64, u64, u64), (context, max_output): (u64, u6
 /// against reports/INIT v1 providers UX vision.md Table A on 2026-10-27 (v0.5.0 L3; the OpenAI cache-write prices
 /// were missing). Not representable here: gpt-6.1-sol and gpt-6-astra reprice a whole request above 272K input.
 /// Minimum cacheable lengths (v0.5.3 L6): Anthropic's 5.5 models 512, OpenAI's GPT-5.6+ models 1,024, DeepSeek none
-/// stated (research_notes/INIT v1 providers UX vision/llm_api_providers.md).
+/// stated (research_notes/INIT v1 providers UX vision/llm_api_providers.md). Claude's documented maximum output is
+/// 128,000 tokens (v0.6.0, lane D's PV-03 check; 131,072 before, which Anthropic can refuse). Every row here must equal
+/// the built-in model catalog's (root/catalog/models.toml; providers/tests.rs checks it).
 pub const CATALOG: [Preset; 5] = [
     Preset { id: "deepseek", display: "DeepSeek", api: "chat", host: Some("api.deepseek.com:443"),
         paths: &["chat/completions", "beta/chat/completions", "models", "user/balance"], kernel_preset: "deepseek", local: false,
@@ -93,15 +113,16 @@ pub const CATALOG: [Preset; 5] = [
     Preset { id: "anthropic", display: "Anthropic (Messages API)", api: "messages", host: Some("api.anthropic.com:443"), paths: &["v1/messages"],
         kernel_preset: "anthropic", local: false, default_url: None, tested: "experimental", env: Some("ANTHROPIC_API_KEY"), models: &[
             CatModel { cache_write: Some((5_000_000, 8_000_000)), min_cacheable_tokens: 512,
-                ..m("claude-opus-5-5", (4_000_000, 200_000, 20_000_000), (1_000_000, 131_072), 32_768) },
+                ..m("claude-opus-5-5", (4_000_000, 200_000, 20_000_000), (1_000_000, 128_000), 32_768) },
             CatModel { cache_write: Some((2_500_000, 4_000_000)), min_cacheable_tokens: 512,
-                ..m("claude-sonnet-5-5", (2_000_000, 100_000, 10_000_000), (1_000_000, 131_072), 32_768) },
+                ..m("claude-sonnet-5-5", (2_000_000, 100_000, 10_000_000), (1_000_000, 128_000), 32_768) },
         ] },
     Preset { id: "openai", display: "OpenAI (Responses API)", api: "responses", host: Some("api.openai.com:443"), paths: &["v1/responses"],
-        kernel_preset: "openai", local: false, default_url: None, tested: "live", env: Some("OPENAI_API_KEY"), models: &[
+        kernel_preset: "openai", local: false, default_url: None, tested: "experimental", env: Some("OPENAI_API_KEY"), models: &[
             // live-tested 2026-10-29: scripts/qualify-provider.sh PASS 7/7 on the owner's v0.5.2 install
-            // (build/status/qualify/openai-gpt-6.1-sol-v0.5.2.json and .log)
-            CatModel { cache_write: Some((2_500_000, 2_500_000)), live: true, min_cacheable_tokens: 1_024,
+            // (build/status/qualify/openai-gpt-6.1-sol-v0.5.2.json and .log), again on v0.5.4 (2026-10-30,
+            // openai-gpt-6.1-sol-v0.5.4.json); not re-run on v0.6.0, so not live (its catalog row is `fixture`)
+            CatModel { cache_write: Some((2_500_000, 2_500_000)), min_cacheable_tokens: 1_024,
                 ..m("gpt-6.1-sol", (2_000_000, 100_000, 10_000_000), (922_000, 128_000), 32_768) },
             CatModel { cache_write: Some((12_500_000, 12_500_000)), min_cacheable_tokens: 1_024,
                 ..m("gpt-6-astra", (10_000_000, 1_000_000, 50_000_000), (922_000, 128_000), 32_768) },
@@ -130,6 +151,38 @@ fn cat_model(provider: &str, model: &str) -> Option<&'static CatModel> {
 /// catalog does not list (a gateway or custom model: every request counts, as before).
 pub fn min_cacheable(provider: &str, model: &str) -> u64 {
     cat_model(provider, model).map_or(0, |c| c.min_cacheable_tokens)
+}
+
+/// v0.6.0: the effort of `provider`'s `model` in `cat`: the row's, or none for a model the catalog does not list.
+pub fn effort_of(cat: &crate::catalog::Catalog, provider: &str, model: &str) -> Effort {
+    let Some(m) = cat.model(provider, model) else { return Effort::default() };
+    let (offered, default) = crate::catalog::effort_levels(m.caps());
+    Effort { offered, default: default.unwrap_or_default() }
+}
+
+/// The catalog the Root meters with and publishes to the body (catalog::active: the newer of the built-in one and
+/// `ROOT_HOME/catalog/active.toml`), so the effort values here are the ones the body reads.
+fn effort_catalog(p: &Paths) -> crate::catalog::Catalog {
+    crate::catalog::active(&p.rh).0.cat
+}
+
+/// v0.6.0: Ok when `provider`'s `model` takes effort `e`, else the refusal, naming what it takes. It runs before any
+/// request is sent: in `model use` (so for the TUI too) and before each kernel start (`kernel_effort`).
+pub fn check_effort(cat: &crate::catalog::Catalog, provider: &str, model: &str, e: &str) -> Result<(), String> {
+    let r = effort_of(cat, provider, model);
+    if r.offered.iter().any(|o| o == e) {
+        return Ok(());
+    }
+    if r.offered.is_empty() {
+        return Err(format!("{provider}/{model} has no effort values INIT knows: it runs at the model's own default, with no effort set"));
+    }
+    Err(format!("effort {e:?} is not one {provider}/{model} takes; it takes {} (default {})", r.offered.join(", "), r.default))
+}
+
+/// v0.6.0: the `effort` line `model use` writes for `chosen`: none for the model's default (what the body runs with no
+/// line, so a default-effort install keeps its `[model]` text), the level itself for any other.
+pub fn effort_line<'a>(row: &Effort, chosen: Option<&'a str>) -> Option<&'a str> {
+    chosen.filter(|e| *e != row.default)
 }
 
 /// Provider ids `^[a-z][a-z0-9_-]{0,31}$` (kernel/proxy.md §3.5).
@@ -442,17 +495,21 @@ fn sections(src: &str) -> Vec<(Option<Vec<String>>, String)> {
 }
 
 /// Removes every section whose path `drop` selects and puts `block` where the first one was (else at the end).
+/// v0.6.0: the blank line after a replaced block only when a section follows it, so replacing the last section with the
+/// same text leaves the file byte for byte (a second `model use` of the same model was a change and a kernel restart).
 fn replace_sections(src: &str, drop: impl Fn(&[String]) -> bool, block: &str) -> String {
     let mut out = String::new();
-    let mut placed = false;
+    let (mut placed, mut sep) = (false, false);
     for (h, text) in sections(src) {
         if h.as_deref().is_some_and(&drop) {
             if !placed {
                 out.push_str(block);
-                out.push('\n');
-                placed = true;
+                (placed, sep) = (true, true);
             }
             continue;
+        }
+        if std::mem::take(&mut sep) {
+            out.push('\n');
         }
         out.push_str(&text);
     }
@@ -611,12 +668,16 @@ pub fn kernel_add(src: &str, s: &Spec) -> Result<String, String> {
 }
 
 /// `model use`, kernel side: `[model]` with provider and id (other keys kept), `[model.descriptor]` when `desc`.
-pub fn kernel_select(src: &str, provider: &str, model: &str, desc: Option<String>) -> Result<String, String> {
+/// v0.6.0: `effort` is the caller's (`use_files`): written when Some, and no `effort` line otherwise.
+pub fn kernel_select(src: &str, provider: &str, model: &str, desc: Option<String>, effort: Option<&str>) -> Result<String, String> {
     let doc: Table = toml::from_str(src).map_err(|e| format!("kernel/config.toml does not parse: {e}"))?;
     let old = doc.get("model").and_then(toml::Value::as_table).cloned().unwrap_or_default();
     let mut block = String::from("[model]\n");
     block += &format!("provider = {}\nid = {}\n", q(provider), q(model));
-    for (k, v) in old.iter().filter(|(k, v)| !["provider", "id", "descriptor"].contains(&k.as_str()) && !v.is_table()) {
+    if let Some(e) = effort {
+        block += &format!("effort = {}\n", q(e));
+    }
+    for (k, v) in old.iter().filter(|(k, v)| !["provider", "id", "descriptor", "effort"].contains(&k.as_str()) && !v.is_table()) {
         block += &format!("{} = {v}\n", key(k));
     }
     if let Some(d) = &desc {
@@ -655,21 +716,13 @@ fn selected(k: &Table) -> (String, String) {
     (s("provider", "deepseek"), s("id", "deepseek-flash"))
 }
 
-/// The key state of a provider: `present`, `missing`, `insecure`, `refused` (test mode, not `test-`) or
-/// `not_required` (local no-auth). Never reads more than it must, and never returns the value.
-fn key_state(p: &Paths, pid: &str, prov: &Table, test_mode: bool) -> &'static str {
+/// The key state of a provider: `present`, `missing`, `insecure`, `refused` (test mode, not `test-`), `locked` (the
+/// keychain did not answer) or `not_required` (local no-auth). Never returns the value.
+fn key_state(store: &keys::Store, pid: &str, prov: &Table) -> &'static str {
     if prov.get("auth").and_then(toml::Value::as_str) == Some("none") && prov.get("local").and_then(toml::Value::as_bool) == Some(true) {
         return "not_required";
     }
-    match util::read_secret(&p.r("keys/providers").join(pid)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "missing",
-        Err(_) => "insecure",
-        Ok(mut b) => {
-            let st = if test_mode && !b.starts_with(b"test-") { "refused" } else { "present" };
-            sys::zero(&mut b);
-            st
-        }
-    }
+    store.state(&ItemId::api(pid))
 }
 
 /// `providers.list` / `init-root providers list`: the configured providers and models, the selection, whether it
@@ -679,7 +732,13 @@ pub fn list(p: &Paths) -> Result<Value, String> {
     let cls = explicit_class(l.ch.actions.get("providers").and_then(toml::Value::as_table).unwrap_or(&Table::new()));
     let (_, k) = kernel_cfg(p);
     let (sp, sm) = selected(&k);
+    // v0.6.0: the selection's effort as the kernel config sets it, else what runs without it (the model's default; also
+    // for a line the model does not take, which the kernel ignores: `kernel_effort`)
+    let cat = effort_catalog(p);
+    let effort = get(&k, &["model", "effort"]).and_then(toml::Value::as_str).filter(|e| check_effort(&cat, &sp, &sm, e).is_ok()).map(String::from)
+        .or_else(|| Some(effort_of(&cat, &sp, &sm).default).filter(|d| !d.is_empty()));
     let test_mode = l.ch.root.test_mode;
+    let store = keys::Store::open(&p.rh, &l.ch.keys.store, test_mode);
     // v0.5.4 (user session v0.5.3-new, finding 8): the cache-read price, as the meter bills it from the active charter
     let billed = crate::egress::cache_read_prices(&l.ch.actions);
     let cache_read = |mid: &str| billed.get(mid).map(|m| usd(*m));
@@ -689,7 +748,7 @@ pub fn list(p: &Paths) -> Result<Value, String> {
     let mut mv = Vec::new();
     for (pid, pt) in &provs {
         let pt = pt.as_table().cloned().unwrap_or_default();
-        let ks = key_state(p, pid, &pt, test_mode);
+        let ks = key_state(&store, pid, &pt);
         let pre = if OFFICIAL.contains(&pid.as_str()) { pid.as_str() } else if pt.get("local").and_then(toml::Value::as_bool) == Some(true) { "local" }
             else { match pt.get("api").and_then(toml::Value::as_str) { Some("messages") => "anthropic", Some("responses") => "openai", _ => "gateway" } };
         let tested = preset(pid).filter(|p| OFFICIAL.contains(&p.id)).map_or("experimental", |p| p.tested);
@@ -701,17 +760,22 @@ pub fn list(p: &Paths) -> Result<Value, String> {
             }
             let n = |f: &str| md.get(f).and_then(toml::Value::as_integer).unwrap_or(0).max(0) as u64;
             let tested = cat_model(pid, mid).map_or(tested, |c| if c.live { "live" } else { "experimental" }); // per model
+            let e = effort_of(&cat, pid, mid);
             mv.push(json!({"provider": pid, "model": mid, "selected": *pid == sp && *mid == sm, "tested": tested, "key": ks,
                 "input_usd": usd(n("input_musd_per_mtok")), "cache_read_usd": cache_read(mid), "output_usd": usd(n("output_musd_per_mtok")),
-                "min_level": n("min_level")}));
+                "min_level": n("min_level"), "effort": e.offered, "default_effort": Some(e.default).filter(|d| !d.is_empty())}));
         }
     }
     let ready = mv.iter().any(|m| m["selected"] == true && matches!(m["key"].as_str(), Some("present" | "not_required")));
     let catalog: Vec<Value> = CATALOG.iter().map(|c| json!({"preset": c.id, "display": c.display, "tested": c.tested, "api": c.api,
         "needs_url": c.host.is_none(), "default_url": c.default_url, "needs_key": !c.local, "env": c.env,
-        "models": c.models.iter().map(|x| json!({"id": x.id, "input_usd": usd(x.input), "output_usd": usd(x.output),
+        // v0.6.0 (U2; user sessions v0.5.3-new to v0.5.6-new): the cache-read price `providers add` writes for it, as the
+        // first-run picker lists it
+        "models": c.models.iter().map(|x| json!({"id": x.id, "input_usd": usd(x.input), "cache_read_usd": usd(x.cache_read), "output_usd": usd(x.output),
             "tested": if x.live { "live" } else { "experimental" }})).collect::<Vec<_>>()})).collect();
-    Ok(json!({"v": 1, "ready": ready, "selected": {"provider": sp, "model": sm}, "providers": pv, "models": mv, "catalog": catalog, "test_mode": test_mode}))
+    // providers v2 PV-17: `models_list` tells the TUI this Root answers `models.list` (its `/model` picker)
+    Ok(json!({"v": 1, "ready": ready, "selected": {"provider": sp, "model": sm, "effort": effort}, "providers": pv, "models": mv, "catalog": catalog,
+        "test_mode": test_mode, "models_list": true}))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -760,15 +824,27 @@ fn add_result(p: &Paths, s: &Spec, changed: bool, applied: &Value) -> Value {
             else { format!("{}; then {}", p.cmd(&format!("keys set {}", s.alias)), p.cmd(&format!("model use {}/{}", s.alias, s.model))) }})
 }
 
-/// `model use`: the kernel config change, checked against the active charter. Ok(true) when the file changed.
-pub fn use_files(p: &Paths, provider: &str, model: &str) -> Result<bool, String> {
+/// `model use`: the kernel config change, checked against the active charter. Ok(true) when the file changed, with the
+/// effort the model then runs at (None: a model with no effort values).
+/// v0.6.0: `effort` must be one the model takes (`check_effort`, the catalog's row), else nothing is written. With none
+/// named, an effort already set is kept when the new model takes it. The model's default (the row's `default_effort`,
+/// what the body runs with no line) is written as no `effort` line (`effort_line`), so a default-effort install keeps
+/// the `[model]` text it had before effort could be chosen; any other level is written as itself.
+pub fn use_files(p: &Paths, provider: &str, model: &str, effort: Option<&str>) -> Result<(bool, Option<String>), String> {
     let l = active_charter(p)?;
     let cls = explicit_class(l.ch.actions.get("providers").and_then(toml::Value::as_table).unwrap_or(&Table::new()));
     let pt = get(&cls, &["providers", provider]).and_then(toml::Value::as_table)
         .ok_or_else(|| format!("provider {provider:?} is not configured; add it first: {}", p.cmd("providers add <preset>")))?;
     let md = get(&cls, &["models", model]).and_then(toml::Value::as_table)
         .ok_or_else(|| format!("model {model:?} has no tariff in the charter; add it: {}", p.cmd(&format!("providers add <preset> --model {model}"))))?;
+    let ecat = effort_catalog(p);
+    if let Some(e) = effort {
+        check_effort(&ecat, provider, model, e)?;
+    }
     let (src, k) = kernel_cfg(p);
+    let row = effort_of(&ecat, provider, model);
+    let chosen = effort.or_else(|| get(&k, &["model", "effort"]).and_then(toml::Value::as_str).filter(|e| row.offered.iter().any(|o| o == e)));
+    let runs = chosen.map(String::from).or(Some(row.default.clone()).filter(|d| !d.is_empty()));
     let api = pt.get("api").and_then(toml::Value::as_str).unwrap_or(preset(provider).map_or("chat", |x| x.api));
     let cat = cat_model(provider, model);
     let mut src2 = src.clone();
@@ -789,15 +865,39 @@ pub fn use_files(p: &Paths, provider: &str, model: &str) -> Result<bool, String>
         let (ctx, mo) = (n("context_window", CUSTOM_CONTEXT), n("max_output", CUSTOM_MAX_OUT));
         descriptor_lines(api, ctx, mo, n("reserve_output_tokens", CUSTOM_REQUEST).min(mo))
     });
-    let out = kernel_select(&src2, provider, model, desc)?;
+    let out = kernel_select(&src2, provider, model, desc, effort_line(&row, chosen))?;
     if out == src {
-        return Ok(false);
+        return Ok((false, runs));
     }
     if !p.i("kernel").is_dir() {
         return Err(format!("{} is missing (not installed?)", p.i("kernel").display()));
     }
     write_atomic(&p.i("kernel/config.toml"), out.as_bytes(), 0o644).map_err(|e| format!("kernel/config.toml: {e}"))?;
-    Ok(true)
+    Ok((true, runs))
+}
+
+/// v0.6.0: before each kernel start (sup.rs `Run::start`), the kernel config's `[model] effort` against the selected
+/// model's row. None when the line is absent or one the model takes. A hand-edited other value never stops the zone (an
+/// upgrade must not stop an install that ran the day before): the kernel runs the model's default instead (`runs`, sent as `hello`'s `model.effort`; null for a model with no values: no effort, as with
+/// no line), the owner's line stays, and this returns `status.effort` and the alert text. What the kernel refuses
+/// itself (a file that does not parse, an effort that is not a string) stays its exit 78.
+pub fn kernel_effort(p: &Paths) -> Option<(Value, String)> {
+    let (_, k) = kernel_cfg(p);
+    let e = get(&k, &["model", "effort"]).and_then(toml::Value::as_str)?;
+    let (pv, mv) = selected(&k);
+    let cat = effort_catalog(p);
+    let why = check_effort(&cat, &pv, &mv, e).err()?;
+    let d = Some(effort_of(&cat, &pv, &mv).default).filter(|d| !d.is_empty());
+    let d = d.as_deref();
+    let file = p.i("kernel/config.toml").display().to_string();
+    let fix = p.cmd(&d.map_or_else(|| format!("model use {pv}/{mv}"), |d| format!("model use {pv}/{mv} --effort {d}")));
+    let (why, runs, edit) = match d {
+        Some(d) => (why, format!("at its default effort, {d}"), "edit"),
+        None => (format!("INIT knows no effort values for {pv}/{mv}"), "with no effort set, at the model's own default".into(), "remove"),
+    };
+    let msg = format!("[root] {file}: the line effort = {e:?} is ignored: {why}. The kernel runs {pv}/{mv} {runs}. To fix the line, \
+        run `{fix}` (or {edit} it)");
+    Some((json!({"configured": e, "file": file, "fix": fix, "runs": d}), msg))
 }
 
 /// Splits `provider/model` (the model id may itself contain `/`).
@@ -805,23 +905,28 @@ pub fn split_pm(s: &str) -> Option<(&str, &str)> {
     s.split_once('/').filter(|(a, b)| provider_id_ok(a) && model_id_ok(b))
 }
 
-/// Validates and stores a provider key (0600). The secret is trimmed, then zeroed by the caller's buffer owner.
-pub fn store_key(p: &Paths, provider: &str, secret: &[u8], test_mode: bool) -> Result<(), (&'static str, String)> {
+/// `keys set` and `keys.set` (providers v2 §3.4.3): verifies a credential at $0 where the provider has a free route
+/// (2xx `ok`; 401/403 `keys.rejected`, nothing stored; anything else `skipped`) and stores it where `keys.store` says.
+/// The daemon's next `keys.reload` writes the `credential` record (keys::changes). Returns `(stored_in, verified,
+/// fallback reason)`.
+pub fn store_key(p: &Paths, ch: &charter::Charter, provider: &str, kind: &str, s: &keys::Secret, verify: bool)
+    -> Result<(&'static str, &'static str, Option<String>), Refusal> {
     if !provider_id_ok(provider) {
         return Err(("root.args", "provider must match ^[a-z][a-z0-9_-]{0,31}$".into()));
     }
-    let t = secret.trim_ascii();
-    if !(1..=512).contains(&t.len()) || !std::str::from_utf8(t).is_ok_and(|s| !s.chars().any(char::is_control)) {
-        return Err(("keys.invalid", "a key is 1–512 bytes of UTF-8 without control characters".into()));
+    keys::check(kind, s.bytes(), ch.root.test_mode)?;
+    if !p.r("keys/providers").is_dir() {
+        return Err(("root.mode", format!("{} is missing; is INIT installed?", p.r("keys/providers").display())));
     }
-    if test_mode && !t.starts_with(b"test-") {
-        return Err(("keys.test_mode", "this Root is in test mode: it accepts only keys that start with \"test-\"".into()));
-    }
-    let dir = p.r("keys/providers");
-    if !dir.is_dir() {
-        return Err(("root.mode", format!("{} is missing; is INIT installed?", dir.display())));
-    }
-    write_atomic(&dir.join(provider), t, 0o600).map_err(|e| ("root.internal", format!("the key was not stored: {}", e.kind())))
+    let verified = match (verify && kind == "api_key").then(|| crate::egress::verify_key(&p.rh, ch, provider, s)).flatten() {
+        Some(st) if (200..300).contains(&st) => "ok",
+        Some(st @ (401 | 403)) => return Err(("keys.rejected", format!("{provider} rejected this key (HTTP {st}); nothing was stored"))),
+        _ => "skipped",
+    };
+    let store = keys::Store::open(&p.rh, &ch.keys.store, ch.root.test_mode);
+    let fallback = store.target().1;
+    let stored_in = store.put(&ItemId::api(provider), kind, s).map_err(|e| ("keys.store", format!("the key was not stored: {e}")))?;
+    Ok((stored_in, verified, fallback))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -845,7 +950,12 @@ pub fn add_req(root: &Root, a: &Value) -> Result<Value, Refusal> {
 
 pub fn use_req(root: &Root, a: &Value) -> Result<Value, Refusal> {
     let (pv, mv) = (a["provider"].as_str().unwrap_or(""), a["model"].as_str().unwrap_or(""));
-    let changed = use_files(&root.p, pv, mv).map_err(|m| ("root.args", m))?;
+    let effort = match &a["effort"] {
+        Value::Null => None,
+        Value::String(e) => Some(e.as_str()),
+        _ => return Err(("root.args", "effort must be a string: low, medium, high, xhigh or max".into())),
+    };
+    let (changed, runs) = use_files(&root.p, pv, mv, effort).map_err(|m| ("root.args", m))?;
     let slot = lock(&root.st).slot.clone();
     let restart = match (&slot, changed) {
         (_, false) => "none",
@@ -856,25 +966,40 @@ pub fn use_req(root: &Root, a: &Value) -> Result<Value, Refusal> {
         _ => "next_start",
     };
     if changed {
-        root.notice("info", &format!("[root] model: {pv}/{mv}{}", if restart == "now" { "; the agent restarts with it" } else { "" }));
+        crate::models::clear(&root.p, root.egress.get().map(|e| &**e)); // providers v2 PV-17: `[model]` is the owner's choice now, not an older model.select
+        let at = runs.as_deref().map(|e| format!(" (effort {e})")).unwrap_or_default();
+        root.notice("info", &format!("[root] model: {pv}/{mv}{at}{}", if restart == "now" { "; the agent restarts with it" } else { "" }));
     }
-    Ok(json!({"provider": pv, "model": mv, "changed": changed, "restart": restart}))
+    Ok(json!({"provider": pv, "model": mv, "effort": runs, "changed": changed, "restart": restart}))
 }
 
-/// `keys.set{provider, secret}`: takes the secret out of the request and zeroes it. Never logged.
+/// `keys.set{provider, kind?, fields}` (providers v2 §4.4), or v0.2's `keys.set{provider, secret}`: the credential
+/// is taken out of the request and every copy zeroed. Never logged, relayed, queued or replayed (link.rs `conn`).
 pub fn keys_set_req(root: &Root, v: &mut Value) -> Result<Value, Refusal> {
-    let provider = v["args"]["provider"].as_str().unwrap_or("").to_string();
-    let mut b = match v.get_mut("args").and_then(|a| a.get_mut("secret")).map(Value::take) {
-        Some(Value::String(s)) => s.into_bytes(),
-        _ => return Err(("root.args", "keys.set needs provider and secret".into())),
+    let args = v.get_mut("args").map(Value::take).unwrap_or_default();
+    let mut args = args;
+    let provider = args["provider"].as_str().unwrap_or("").to_string();
+    let kind = args["kind"].as_str().unwrap_or("api_key").to_string();
+    let mut fields = match (args.get_mut("secret").map(Value::take), args.get_mut("fields").map(Value::take)) {
+        (Some(Value::String(s)), None) => json!({"key": s}),
+        (None, Some(f @ Value::Object(_))) => f,
+        (s, f) => {
+            [s, f].iter_mut().flatten().for_each(keys::zero_strings);
+            keys::zero_strings(&mut args);
+            return Err(("root.args", "keys.set needs provider and fields (or secret)".into()));
+        }
     };
-    let test_mode = lock(&root.st).charter.as_ref().is_some_and(|l| l.ch.root.test_mode);
-    let r = store_key(&root.p, &provider, &b, test_mode);
-    sys::zero(&mut b);
-    r?;
+    keys::zero_strings(&mut args);
+    let ch = lock(&root.st).charter.as_ref().map(|l| l.ch.clone()).ok_or(("root.mode", "no active charter".to_string()))?;
+    let s = keys::encode(&kind, &mut fields, ch.root.test_mode)?;
+    let (stored_in, verified, fallback) = store_key(&root.p, &ch, &provider, &kind, &s, true)?;
+    drop(s);
+    if let Some(why) = fallback {
+        root.alert("keystore_fallback", &format!("[root] keys.store asks for the keychain, but {why}; the key went to a 0600 file"));
+    }
     let state = root.egress.get().map(|e| e.reload_keys()).map_or(Value::Null, |r| r["keys"][&provider].clone());
-    root.notice("info", &format!("[root] key stored for {provider} (mode 0600; never shown)"));
-    Ok(json!({"provider": provider, "stored": true, "tested": false, "key": state}))
+    root.notice("info", &format!("[root] key stored for {provider} ({}; never shown)", if stored_in == "file" { "a 0600 file" } else { "the keychain" }));
+    Ok(json!({"key": state, "provider": provider, "stored": true, "stored_in": stored_in, "tested": verified == "ok", "verified": verified}))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -903,7 +1028,13 @@ fn print_list(p: &Paths, v: &Value, only: Option<&str>, models_only: bool) {
     for m in v["models"].as_array().into_iter().flatten().filter(|m| only.is_none_or(|o| m["provider"] == o)) {
         let sel = if m["selected"] == true { "*" } else { " " };
         let t = if m["tested"] == "live" { "" } else { "  experimental (not live-tested)" };
-        println!("  {sel} {}/{}  ${}/${}/${}{t}", m["provider"].as_str().unwrap_or(""), m["model"].as_str().unwrap_or(""),
+        let vals: Vec<&str> = m["effort"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let e = match (vals.is_empty(), m["default_effort"].as_str(), v["selected"]["effort"].as_str()) {
+            (true, ..) => String::new(),
+            (false, Some(d), Some(now)) if m["selected"] == true && now != d => format!("  effort {} (default {d}, set to {now})", vals.join(", ")),
+            (false, d, _) => format!("  effort {} (default {})", vals.join(", "), d.unwrap_or("")),
+        };
+        println!("  {sel} {}/{}  ${}/${}/${}{e}{t}", m["provider"].as_str().unwrap_or(""), m["model"].as_str().unwrap_or(""),
             m["input_usd"].as_str().unwrap_or(""), m["cache_read_usd"].as_str().unwrap_or("?"), m["output_usd"].as_str().unwrap_or(""));
     }
     println!("Catalog (to add one: {}):", p.cmd("providers add <preset> [--base-url URL] [--model ID]"));
@@ -919,12 +1050,13 @@ fn print_list(p: &Paths, v: &Value, only: Option<&str>, models_only: bool) {
     }
 }
 
-/// `providers list|add`, `models [--provider P]`, `model use <provider>/<model>`. Through the running Root when it
-/// answers (it applies the charter and restarts the kernel); otherwise on the files, under the Root lock.
+/// `providers list|add`, `models [--provider P]`, `model use <provider>/<model> [--effort E]`. Through the running Root
+/// when it answers (it applies the charter and restarts the kernel); otherwise on the files, under the Root lock.
 pub fn cli(p: &Paths, mut a: Vec<String>) -> u8 {
     let json_out = { let n = a.len(); a.retain(|x| x != "--json"); a.len() != n };
     let t = std::time::Duration::from_secs(30);
     let only = opt(&mut a, "--provider");
+    let effort = opt(&mut a, "--effort");
     let r = AddReq { base_url: opt(&mut a, "--base-url"), model: opt(&mut a, "--model"), name: opt(&mut a, "--name"), price: opt(&mut a, "--price"),
         context: opt(&mut a, "--context").and_then(|x| x.parse().ok()), max_output: opt(&mut a, "--max-output").and_then(|x| x.parse().ok()),
         preset: a.iter().filter(|x| !x.starts_with("--")).nth(2).cloned().unwrap_or_default() };
@@ -968,24 +1100,29 @@ pub fn cli(p: &Paths, mut a: Vec<String>) -> u8 {
             }
         }
         ["model", "use", pm] => {
-            let Some((pv, mv)) = split_pm(pm).map(|(x, y)| (x.to_string(), y.to_string())) else {
-                return cli_fail(64, &format!("usage: init-root model use <provider>/<model> (to list them: {})", p.cmd("models")));
+            let split = split_pm(pm).map(|(x, y)| (x.to_string(), y.to_string()));
+            let Some((pv, mv)) = split.filter(|_| !a.iter().any(|x| x == "--effort")) else {
+                return cli_fail(64, &format!("usage: init-root model use <provider>/<model> [--effort E] (to list them and their efforts: {})", p.cmd("models")));
             };
-            match crate::link::request(p, "model.use", json!({"provider": pv, "model": mv}), t) {
+            let at = |e: Option<&str>| e.map(|e| format!(" (effort {e})")).unwrap_or_default();
+            match crate::link::request(p, "model.use", json!({"provider": pv, "model": mv, "effort": effort}), t) {
                 Ok(v) => {
                     let r = v["restart"].as_str().unwrap_or("");
-                    println!("model {pv}/{mv}: {}", match (v["changed"] == true, r) {
+                    println!("model {pv}/{mv}{}: {}", at(v["effort"].as_str()), match (v["changed"] == true, r) {
                         (false, _) => "already selected", (true, "now") => "selected; the kernel restarts with it", _ => "selected; it takes effect at the next start" });
                     0
                 }
-                Err(Fail::Unreachable(_)) => match use_files(p, &pv, &mv) {
-                    Ok(c) => { println!("model {pv}/{mv}: {}", if c { "selected; it takes effect when the Root starts" } else { "already selected" }); 0 }
+                Err(Fail::Unreachable(_)) => match use_files(p, &pv, &mv, effort.as_deref()) {
+                    Ok((c, e)) => {
+                        println!("model {pv}/{mv}{}: {}", at(e.as_deref()), if c { "selected; it takes effect when the Root starts" } else { "already selected" });
+                        0
+                    }
                     Err(m) => cli_fail(2, &m),
                 },
                 Err(Fail::Refused(_, m)) | Err(Fail::Protocol(m)) => cli_fail(2, &m),
             }
         }
-        _ => cli_fail(64, "usage: init-root providers list|add <preset> [--base-url URL] [--model ID] [--name ALIAS] [--price IN,CACHED,OUT] · models [--provider P] · model use <provider>/<model>"),
+        _ => cli_fail(64, "usage: init-root providers list|add <preset> [--base-url URL] [--model ID] [--name ALIAS] [--price IN,CACHED,OUT] · models [--provider P] · model use <provider>/<model> [--effort E]"),
     }
 }
 

@@ -30,7 +30,7 @@
 -- kept: one line
 == 80x12 ==
 ✓ kept 06be87a12345 · 5/5 gates · 35 s · hand-off 4.6 s                         |pppppppdddddddddddddddddddddddddddddddddddddddddddddddd                         
-⠸ waiting for the model · 1 s                                           run 36 s|.......................dddddd...........................................mmmmmmmm
+⠸ waiting for the model · 1.0 s                                         run 36 s|.......................dddddddd.........................................mmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll

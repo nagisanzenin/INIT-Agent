@@ -19,8 +19,14 @@ use std::time::{Duration, Instant};
 
 /// An App attached to one end of a socket pair, before `replay_end`.
 fn attached() -> (App, BufReader<UnixStream>, mpsc::Receiver<Ev>) {
+    let (a, r, rx, _prx) = attached_poll();
+    (a, r, rx)
+}
+
+/// `attached`, with the poller's end: the requests the App asks of the Root.
+fn attached_poll() -> (App, BufReader<UnixStream>, mpsc::Receiver<Ev>, mpsc::Receiver<crate::conn::PollCmd>) {
     let (tx, rx) = mpsc::channel();
-    let (ptx, _prx) = mpsc::channel();
+    let (ptx, prx) = mpsc::channel();
     let o = Opts { root_home: PathBuf::from("/nonexistent/i5-tui-fix"), replay: true, verbose: false, latency: false, no_color: false,
         cwd: None, full: false, workspace: false };
     let mut a = App::new(o, tx, ptx, 100, 30);
@@ -33,7 +39,7 @@ fn attached() -> (App, BufReader<UnixStream>, mpsc::Receiver<Ev>) {
         "models": [{"provider": "deepseek", "model": "deepseek-flash", "selected": true, "tested": "live", "key": "present", "input_usd": "0.30", "output_usd": "1.20"}],
         "catalog": []})) });
     assert!(!a.setup.busy());
-    (a, BufReader::new(r), rx)
+    (a, BufReader::new(r), rx, prx)
 }
 
 /// Attached, the replay over, the greeting seen: the attach connection is live.
@@ -106,7 +112,9 @@ fn panic_asks_first_and_tab_never_lands_on_it() {
     assert!(a.panic_ask);
     let b = blocks(&a);
     assert_eq!(b[b.len() - 2..], ["› /panic".to_string(), format!("! {PANIC_ASK}")]);
-    for want in ["kills every agent process", "autonomy level one step", "audited-good", "Type panic and press Enter", "Esc or any other line cancels"] {
+    // us-new2: plain names for the versions (no "good"), and the task an interrupted agent carries on after /resume
+    for want in ["stops the agent and all model spend now", "autonomy level one step", "the last version INIT checked in full",
+                 "the agent may carry on the task the panic interrupted, without waiting for you", "Type panic and press Enter", "Esc or any other line cancels"] {
         assert!(PANIC_ASK.contains(want), "{want}");
     }
     let mut out = Vec::new();
@@ -386,7 +394,9 @@ fn panic_and_resume_tell_the_truth() {
     // /panic says what /resume will drop
     enter(&mut a, "/panic");
     let ask = blocks(&a).last().unwrap().clone();
-    assert!(ask.contains("What you lose: this agent runs version t06f78dd675f4, newer than the audited-good tb75a7fb288b4"), "{ask}");
+    assert!(ask.contains("What you lose: this agent runs your last kept change t06f78dd675f4, newer than the last version INIT checked in full \
+        tb75a7fb288b4, so after /resume the self-changes kept since tb75a7fb288b4 stop running (they stay in the lineage, and /rollback lkg after \
+        /resume brings your last kept change back"), "{ask}");
     assert!(ask.ends_with("Type panic and press Enter to stop everything now; Esc or any other line cancels."), "{ask}");
     enter(&mut a, "panic");
     assert_eq!(sent(&mut r), vec![json!({"t": "panic"})]);
@@ -447,17 +457,75 @@ fn a_panic_stops_the_self_change_in_flight() {
 /// and replays, so it was not this TUI's own.)
 #[test]
 fn round_8_plain_lines_and_details_hint() {
-    use crate::app::{DETAILS_EARLIER, PANIC_PLAIN, RESUME_PLAIN};
+    use crate::app::{DETAILS_EARLIER, PANIC_PLAIN, resume_plain, rollback_plain};
     let infos = |a: &App| a.t.blocks.iter().filter_map(|b| if let Kind::Info(t) = &b.kind { Some(t.clone()) } else { None }).collect::<Vec<_>>();
     let (mut a, _r, _rx) = live();
     frame(&mut a, json!({"t": "notice", "level": "alert", "src": "root", "code": "panic", "ts": "2026-10-30T08:32:13Z",
         "text": "PANIC at 2026-10-30T08:32:13Z via owner_socket: killed 3 processes in 3 instances; egress closed; level 0→0. To restart: type \
         /resume in init-agent, or run ~/.init-root/bin/init-root resume. (held-only build: a process that left its group is reported, not killed)"}));
     assert_eq!(infos(&a).last().map(String::as_str), Some(PANIC_PLAIN));
-    assert!(!PANIC_PLAIN.contains("owner_socket") && !PANIC_PLAIN.contains("held-only"));
+    // v0.6.0 (PANICHOLD): the plain line follows every Root PANIC line: a v0.6.0 Root's macOS note, and its Linux line,
+    // which has no note (nothing that left a group survives there); it promises nothing it cannot keep, in plain words
+    for text in ["PANIC at 2026-11-10 21:30:15 via owner_socket: killed 3 processes in 3 instances; egress closed; level 0→0. To \
+        restart: type /resume in init-agent, or run ~/.init-root/bin/init-root resume. (a program outside the process groups INIT holds is reported, not killed)",
+        "PANIC at 2026-11-10 21:30:15 via owner_socket: killed 2 processes in 2 instances; egress closed; level 0→0. To restart: type \
+        /resume in init-agent, or run ~/.init-root/bin/init-root resume."] {
+        let n = infos(&a).len();
+        frame(&mut a, json!({"t": "notice", "level": "alert", "src": "root", "code": "panic", "ts": "2026-11-10T14:30:15Z", "text": text}));
+        assert_eq!((infos(&a).len(), infos(&a).last().map(String::as_str)), (n + 1, Some(PANIC_PLAIN)), "{text}");
+    }
+    for jargon in ["owner_socket", "held-only", "zone", "tuple", "escapee", "egress", "instance", "every process", "its tools", "closed its network",
+        "every program it started", "left its"] {
+        assert!(!PANIC_PLAIN.contains(jargon), "{jargon:?} in {PANIC_PLAIN:?}");
+    }
+    assert!(PANIC_PLAIN.contains("sandbox"), "scoped to the sandbox (REV-J J2-S3): {PANIC_PLAIN}");
+    #[cfg(target_os = "macos")]
+    assert!(PANIC_PLAIN.contains("if INIT still finds one in the agent's sandbox 2 seconds later, it reports it and does not kill it")
+        && PANIC_PLAIN.contains("the command to stop it"), "{PANIC_PLAIN}");
+    // REV-J J2-N3: a latch found at the Root's start stopped nothing in this run: no plain line after it
+    let n = infos(&a).len();
+    frame(&mut a, json!({"t": "notice", "level": "alert", "src": "root", "code": "panic", "ts": "2026-11-11T08:00:00Z",
+        "text": "PANIC (latched at 2026-11-11 07:59:00 +07:00, via owner_socket) found at Root start. To restart: type /resume in init-agent"}));
+    assert_eq!(infos(&a).len(), n, "no plain line after the latch found at start");
     frame(&mut a, json!({"t": "notice", "level": "info", "src": "root", "code": "resume", "ts": "2026-10-30T08:32:48Z",
         "text": "[root] resumed after panic at level L0; the zone restarts on the audited-good tuple"}));
-    assert_eq!(infos(&a).last().map(String::as_str), Some(RESUME_PLAIN));
+    assert_eq!(infos(&a).last().map(String::as_str), Some(resume_plain("", None).as_str()));
+    // REV-L: a halted resume starts nothing: no plain line
+    let n = infos(&a).len();
+    frame(&mut a, json!({"t": "notice", "level": "alert", "src": "root", "code": "resume", "ts": "2026-10-30T08:33:00Z",
+        "text": "[root] resumed after panic at level L0; no version verifies, so the zone stays halted (no_tuple)"}));
+    assert_eq!(infos(&a).len(), n, "no plain line when nothing restarts");
+    // us-new2: what runs after /resume, what stops and the one command back, only when true; the carried-on task; one name
+    // per version, never "good"
+    let st = |lkg: &str| json!({"tuples": {"current": "t0e2ade8741cb", "lkg": lkg, "audited": "t391898991a63"},
+        "resume": {"tuple": "t391898991a63", "pointer": "audited"}});
+    let line = |lkg: Option<&str>| format!("[root] resumed after panic at level L0; the zone restarts on the audited-good tuple t391898991a63 \
+        (body 3bd0c11dcb7d){}", lkg.map(|l| format!(". The last-known-good tuple {l} (body 53d260b2ff66) no longer runs; /rollback lkg runs it again")).unwrap_or_default());
+    assert_eq!(resume_plain(&line(Some("t0e2ade8741cb")), Some(&st("t0e2ade8741cb"))), "in plain words: the agent restarts on the last version INIT checked in full \
+        t391898991a63; your last kept change t0e2ade8741cb stops running until you type /rollback lkg (your files are not touched); the agent \
+        may carry on the task the panic interrupted, without waiting for you (Esc pauses it)");
+    assert_eq!(resume_plain(&line(None), Some(&st("t391898991a63"))), "in plain words: the agent restarts on the last version INIT checked in full \
+        t391898991a63, and nothing you kept stops running; the agent may carry on the task the panic interrupted, without waiting for you \
+        (Esc pauses it)");
+    let free = json!({"tuples": {"current": "tB", "lkg": "tB"}, "resume": {"tuple": "tA", "pointer": "settled"}});
+    let fl = "[root] resumed after panic at level L0; the zone restarts on the settled tuple tA. The last-known-good tuple tB no longer runs; /rollback lkg runs it again";
+    assert!(resume_plain(fl, Some(&free)).starts_with("in plain words: the agent restarts on the last settled version tA; your last kept change tB"));
+    // REV-L L-S3: the ids are the Root line's; with no status, still the line's; a stale cached status that names another
+    // target gives the wording without ids
+    assert_eq!(resume_plain(&line(Some("t0e2ade8741cb")), None), resume_plain(&line(Some("t0e2ade8741cb")), Some(&st("t0e2ade8741cb"))));
+    let stale = json!({"tuples": {"current": "t5555", "lkg": "t5555", "audited": "t4444"}, "resume": {"tuple": "t4444", "pointer": "audited"}});
+    let s = resume_plain(&line(Some("t0e2ade8741cb")), Some(&stale));
+    assert!(s == resume_plain("", None) && !s.contains("t4444") && !s.contains("t5555"), "{s}");
+    for l in [resume_plain("", None), resume_plain(&line(Some("t0e2ade8741cb")), Some(&st("t0e2ade8741cb"))), crate::app::panic_ask_text(Some(&st("t0e2ade8741cb")))] {
+        assert!(!l.contains("good"), "{l}");
+    }
+    // us-new2 (`/rollback lkg` "showed no result"): the Root's line, then what now runs, in plain words
+    let n = infos(&a).len();
+    frame(&mut a, json!({"t": "notice", "level": "info", "src": "root", "ts": "2026-11-10T18:06:06Z",
+        "text": "[root] rolling the whole system back to the lkg tuple t0e2ade8741cb (body 53d260b2ff66)"}));
+    assert_eq!((infos(&a).len(), infos(&a).last().map(String::as_str)), (n + 1,
+        Some("in plain words: the agent restarts now on the newest kept version t0e2ade8741cb; /root status shows what runs once it is up")));
+    assert_eq!(rollback_plain("[root] rolling the whole system back to the twin tuple t9\u{1b}[2J"), None, "an id that is not plain is not shown");
     // a kernel look-alike gets no plain line
     let n = infos(&a).len();
     frame(&mut a, json!({"t": "notice", "level": "info", "src": "kernel", "text": "PANIC at x (held-only build: …)"}));
@@ -744,14 +812,14 @@ fn panic_names_what_the_resume_really_drops() {
     };
     let none = ask(json!({"pointer": "lkg", "tuple": "t06f78dd675f4"}));
     assert_eq!(none, PANIC_ASK, "the running tuple: nothing is lost");
-    assert!(PANIC_ASK.contains("in free mode: the settled one, else the last known-good"), "where /resume goes on the free path: {PANIC_ASK}");
+    assert!(PANIC_ASK.contains("in free mode, the last settled one, else the newest kept version"), "where /resume goes on the free path: {PANIC_ASK}");
     let settled = ask(json!({"pointer": "settled", "tuple": "t5e77ed000001"}));
-    assert!(settled.contains("What you lose: this agent runs version t06f78dd675f4, newer than the settled t5e77ed000001, so after /resume the \
-        self-changes kept since t5e77ed000001 no longer run"), "{settled}");
-    assert!(!settled.contains("audited-good tb75a7fb288b4"), "{settled}");
+    assert!(settled.contains("What you lose: this agent runs your last kept change t06f78dd675f4, newer than the last settled version \
+        t5e77ed000001, so after /resume the self-changes kept since t5e77ed000001 stop running"), "{settled}");
+    assert!(!settled.contains("tb75a7fb288b4"), "{settled}");
     // a Root before v0.5.3 (no `resume` block): audited-good, as before
     let old = panic_ask_text(Some(&status("running", "k1", "t06f78dd675f4", "tb75a7fb288b4")));
-    assert!(old.contains("newer than the audited-good tb75a7fb288b4"), "{old}");
+    assert!(old.contains("newer than the last version INIT checked in full tb75a7fb288b4"), "{old}");
 }
 
 /// v0.5.4 (lane K, user session v0.5.4 A): a kernel that starts again (an ordinary crash, a `/root stop` and start, a
@@ -859,4 +927,664 @@ fn a_change_the_restart_put_live_says_so() {
     let line = crate::render::gates::committed_rows(&gate, 200, false)[0].text();
     assert!(line.starts_with("■ stopped when the agent restarted 9aa7d39624ce") && line.contains("it had gone live; /root status shows which version runs now")
         && !line.contains("did not go live"), "{line}");
+}
+
+// v0.6.0 (lane U3): user session v0.5.6-new (build/status/REL-056.md, session C; its lineage seq 2–24), finding 2, and
+// v0.5.5-new finding 2. The frames as the TUI got them: the genesis body 0f2dc45c1088 (tuple t3d78df0047bb), the T1 change
+// 748f7cafcf3c kept as tuple t561da949c62e, then /panic, /resume (rollback to audited-good) and /status.
+const C_GEN: &str = "t3d78df0047bb";
+const C_KEPT: &str = "t561da949c62e";
+const C_GEN_BODY: &str = "0f2dc45c10884b57fe96da2defa7537c35545d88";
+const C_KEPT_BODY: &str = "748f7cafcf3c3705921fb4162168e4d13504021e";
+
+/// Session C's Root status (v0.6.0: `body_sha`, `last_rollback`): `current`, `lkg`, `audited`, and the rollback that put
+/// `current` where it is.
+fn c_status(slot: &str, inst: &str, current: &str, lkg: &str, rollback: Value) -> Value {
+    let body = |t: &str| if t == C_GEN { C_GEN_BODY } else { C_KEPT_BODY };
+    json!({"slot": slot, "mode": "normal", "level": 0, "cap": 0, "queued": 0, "kernel": {"instance": inst, "ready": slot == "running", "boot_seq": 1},
+        "tuples": {"current": current, "lkg": lkg, "audited": C_GEN, "settled": null, "twin": null},
+        "body_sha": {"current": body(current), "lkg": body(lkg), "audited": C_GEN_BODY},
+        "resume": {"pointer": "audited", "tuple": C_GEN}, "last_rollback": rollback,
+        "panic": if slot == "panicked" { json!({"at": "2026-11-01T16:32:18.919Z", "channel": "owner_socket"}) } else { Value::Null }})
+}
+
+fn knotice(a: &mut App, ts: &str, text: &str, data: Value) {
+    frame(a, json!({"t": "notice", "level": "info", "src": "kernel", "ts": ts, "text": text, "data": data}));
+}
+
+/// Session C's kept change, j-000001 (T1, data-only, no restart) then j-000002 (G4, nothing to score), as the kernel's
+/// gate notices; no `state` frame follows them (the kernel sends one only when the body goes busy or idle).
+fn c_kept(a: &mut App) {
+    knotice(a, "2026-11-01T15:55:41.300Z", "[kernel] gate started for 748f7cafcf3c: G0 G1 G2 G3 live G4 (t1)", json!({"kind": "gate_start",
+        "gate_id": "j-000001", "gate_kind": "promote", "sha": C_KEPT_BODY, "parent": C_GEN_BODY, "scope": "t1", "steps": ["G0", "G1", "G2", "G3", "live", "G4"]}));
+    for (st, ts, wall) in [("G0", "2026-11-01T16:11:13.300Z", 132_000), ("G1", "2026-11-01T16:11:15.100Z", 1_800), ("G2", "2026-11-01T16:11:36.900Z", 21_800),
+        ("G3", "2026-11-01T16:19:44.200Z", 486_000)] {
+        knotice(a, ts, &format!("[kernel] gate {st} pass"), json!({"kind": "gate", "gate_kind": "promote", "gate_id": "j-000001", "sha": C_KEPT_BODY,
+            "stage": st, "pass": true, "reason": null, "score": null, "spent_musd": 0, "wall_ms": wall, "cache_permille": null}));
+    }
+    knotice(a, "2026-11-01T16:19:44.278Z", "[kernel] promoted", json!({"kind": "promoted", "sha": C_KEPT_BODY, "handoff": false}));
+    knotice(a, "2026-11-01T16:19:44.499Z", "[kernel] gate G4 pass for 748f7cafcf3c: gate.g4.no_instrument", json!({"kind": "gate", "gate_kind": "g4",
+        "gate_id": "j-000002", "sha": C_KEPT_BODY, "stage": "G4", "pass": true, "reason": "gate.g4.no_instrument", "score": null, "spent_musd": 0,
+        "wall_ms": 0, "cache_permille": null}));
+    knotice(a, "2026-11-01T16:19:44.663Z", "[kernel] lkg", json!({"kind": "lkg", "sha": C_KEPT_BODY}));
+}
+
+/// Item 3a: the status bar said "body 0f2dc45c1088 lkg" for 10 minutes after "✓ kept 748f7cafcf3c" (30 captures, until
+/// the next message), while the Root's lineage had moved LKG to the kept tuple. The bar's body came from the kernel's
+/// last `state` frame, which no self-change refreshes, and its `lkg` tag from the Root's tuples, which had moved: two
+/// sources, two versions. The body now follows the kernel's gate notices, the Root's status is asked for at once, and
+/// the tag is shown only beside the LKG tuple's own body.
+#[test]
+fn the_bar_follows_a_kept_change_without_a_message() {
+    let (mut a, _r, _rx, prx) = attached_poll();
+    frame(&mut a, json!({"t": "replay_end"}));
+    frame(&mut a, json!({"t": "notice", "level": "info", "src": "root", "text": "[root] attached: slot running, level L0, 0 queued.", "ts": "x"}));
+    a.handle(Ev::Status(c_status("running", "k1", C_GEN, C_GEN, Value::Null)));
+    frame(&mut a, json!({"t": "state", "busy": false, "mode": "normal", "sha12": "0f2dc45c1088", "src": "kernel"}));
+    assert!(bar_text(&a).contains("body 0f2dc45c1088 lkg"), "{}", bar_text(&a));
+    while prx.try_recv().is_ok() {}
+    c_kept(&mut a);
+    let rows = blocks(&a);
+    assert!(a.t.blocks.iter().any(|b| matches!(&b.kind, Kind::Gate(r) if r.outcome == Some(crate::render::gates::Outcome::Kept))), "{rows:#?}");
+    // no message, no `state` frame: the bar names the kept body at once, without the old tuple's `lkg` tag
+    let bar = bar_text(&a);
+    assert!(bar.contains("body 748f7cafcf3c") && !bar.contains("0f2dc45c1088") && !bar.contains("body 748f7cafcf3c lkg"), "{bar}");
+    assert!(std::iter::from_fn(|| prx.try_recv().ok()).any(|c| matches!(c, crate::conn::PollCmd::Status)), "the Root's status is asked for now");
+    // the Root's answer (tuple t561da949c62e formed, LKG): the tag
+    a.handle(Ev::Status(c_status("running", "k1", C_KEPT, C_KEPT, Value::Null)));
+    assert!(bar_text(&a).contains("body 748f7cafcf3c lkg"), "{}", bar_text(&a));
+
+    // a TUI that saw none of the notices (an old `state` frame only) never puts the new tuple's tag beside the old body
+    let (mut b, _r2, _rx2) = live();
+    b.handle(Ev::Status(c_status("running", "k1", C_KEPT, C_KEPT, Value::Null)));
+    frame(&mut b, json!({"t": "state", "busy": false, "mode": "normal", "sha12": "0f2dc45c1088", "src": "kernel"}));
+    let bar = bar_text(&b);
+    assert!(bar.contains("body 0f2dc45c1088") && !bar.contains("0f2dc45c1088 lkg"), "{bar}");
+}
+
+/// Item 3b: after /panic and /resume, `/status` said "sha 0f2dc45c1088 · lkg 748f7cafcf3c" and nothing said how to get
+/// the dropped change back. The panic is the owner's stop, not a failed check, so the Root keeps LKG on the kept tuple
+/// (root/root.md §3.7.2), and `/rollback lkg` runs it again (tests/x3.rs in init-root). `/panic` says so before it asks,
+/// and under the kernel's `/status` line the TUI says which version runs, since when and why, and the way back.
+#[test]
+fn after_panic_and_resume_status_says_how_to_get_the_kept_change_back() {
+    let (mut a, mut r, _rx) = live();
+    a.handle(Ev::Status(c_status("running", "k1", C_GEN, C_GEN, Value::Null)));
+    frame(&mut a, json!({"t": "state", "busy": false, "mode": "normal", "sha12": "0f2dc45c1088", "src": "kernel"}));
+    c_kept(&mut a);
+    a.handle(Ev::Status(c_status("running", "k1", C_KEPT, C_KEPT, Value::Null)));
+    // the kernel's own /status line names the running body as LKG; the Root's line under it agrees, with the version id
+    frame(&mut a, json!({"t": "notice", "level": "info", "src": "kernel", "ts": "2026-11-01T16:25:00Z",
+        "text": "slot running · mode normal · busy false · sha 748f7cafcf3c · lkg 748f7cafcf3c · level L0 · queued 0"}));
+    assert_eq!(blocks(&a).last().map(String::as_str),
+        Some("· The agent runs version t561da949c62e (body 748f7cafcf3c), the newest kept version (the Root's last-known-good)."));
+    // /panic: each version with its body, and the way back
+    enter(&mut a, "/panic");
+    let ask = blocks(&a).last().unwrap().clone();
+    assert!(ask.contains("What you lose: this agent runs your last kept change t561da949c62e (body 748f7cafcf3c), newer than the last \
+        version INIT checked in full t3d78df0047bb (body 0f2dc45c1088), so after /resume the self-changes kept since t3d78df0047bb stop running \
+        (they stay in the lineage, and /rollback lkg after /resume brings your last kept change back; your files are not touched)."), "{ask}");
+    enter(&mut a, "panic");
+    assert_eq!(sent(&mut r), vec![json!({"t": "panic"})]);
+    frame(&mut a, json!({"t": "notice", "level": "alert", "code": "panic", "src": "root", "ts": "2026-11-01T16:32:18.919Z",
+        "text": "PANIC at 2026-11-01T16:32:18.919Z via owner_socket: killed 2 processes in 2 instances; egress closed; level 0→0."}));
+    a.handle(Ev::Status(c_status("panicked", "k1", C_KEPT, C_KEPT, Value::Null)));
+    frame(&mut a, json!({"t": "notice", "level": "alert", "code": "resume", "src": "root", "ts": "2026-11-01T16:32:29.533Z",
+        "text": "[root] resumed after panic at level L0; the zone restarts on the audited-good tuple t3d78df0047bb (body 0f2dc45c1088). \
+            The last-known-good tuple t561da949c62e (body 748f7cafcf3c) no longer runs; /rollback lkg runs it again"}));
+    let rb = json!({"at": "2026-11-01T16:32:29.519Z", "from": C_KEPT, "reason": "panic", "target": "audited", "to": C_GEN});
+    a.handle(Ev::Status(c_status("running", "k2", C_GEN, C_KEPT, rb)));
+    // the resumed kernel's first `state` frame: the running body, and no `lkg` tag (the Root's LKG is the kept change)
+    frame(&mut a, json!({"t": "state", "busy": false, "mode": "normal", "sha12": "0f2dc45c1088", "src": "kernel"}));
+    let bar = bar_text(&a);
+    assert!(bar.contains("body 0f2dc45c1088") && !bar.contains(" lkg"), "{bar}");
+    // /status after the resume (v0.6.0's kernel: its own LKG is the tuple's body after a rollback, lkg.json's)
+    frame(&mut a, json!({"t": "notice", "level": "info", "src": "kernel", "ts": "2026-11-01T16:33:00Z",
+        "text": "slot running · mode normal · busy false · sha 0f2dc45c1088 · lkg 0f2dc45c1088 · level L0 · queued 0"}));
+    assert_eq!(blocks(&a).last().map(String::as_str), Some("· The agent runs version t3d78df0047bb (body 0f2dc45c1088), the version INIT \
+        last checked in full, since /resume after /panic at 16:32:29Z. Your last kept change t561da949c62e (body 748f7cafcf3c), the Root's \
+        last-known-good, does not run; /rollback lkg brings it back."));
+    // a /status line in the attach replay (an earlier launch's) gets no line from today's status
+    let (mut b, _r2, _rx2) = attached();
+    b.handle(Ev::Status(c_status("running", "k2", C_GEN, C_KEPT, json!({"at": "2026-11-01T16:32:29.519Z", "from": C_KEPT, "reason": "panic",
+        "target": "audited", "to": C_GEN}))));
+    frame(&mut b, json!({"t": "notice", "level": "info", "src": "kernel", "ts": "2026-11-01T16:20:00Z",
+        "text": "slot running · mode normal · busy false · sha 748f7cafcf3c · lkg 748f7cafcf3c · level L0 · queued 0"}));
+    frame(&mut b, json!({"t": "replay_end"}));
+    let rows = blocks(&b);
+    assert!(rows.iter().any(|l| l.starts_with("! slot running")) && !rows.iter().any(|l| l.contains("The agent runs version")), "{rows:#?}");
+}
+
+/// v0.6.0 (U9b): a hand-edited `[model] effort` the selected model does not take runs at the model's default, and the
+/// Root's status says so (`effort`). Under the kernel's `/status` line the Root's line names the ignored line, what runs
+/// and the fix; a custom model's says it runs with no effort; a status without the field adds nothing.
+#[test]
+fn status_names_an_ignored_effort_line_and_the_fix() {
+    let (mut a, _r, _rx) = live();
+    let kstatus = |a: &mut App| frame(a, json!({"t": "notice", "level": "info", "src": "kernel", "ts": "2026-11-03T10:00:00Z",
+        "text": "slot running · mode normal · busy false · sha 748f7cafcf3c · lkg 748f7cafcf3c · level L0 · queued 0"}));
+    let mut st = c_status("running", "k1", C_KEPT, C_KEPT, Value::Null);
+    st["effort"] = json!({"configured": "medium", "file": "/Users/o/.init/kernel/config.toml",
+        "fix": "~/.init-root/bin/init-root model use deepseek/deepseek-flash --effort high", "runs": "high"});
+    a.handle(Ev::Status(st.clone()));
+    kstatus(&mut a);
+    assert_eq!(blocks(&a).last().map(String::as_str), Some("· The agent runs version t561da949c62e (body 748f7cafcf3c), the newest kept \
+        version (the Root's last-known-good). The line effort = \"medium\" in /Users/o/.init/kernel/config.toml is ignored: the model runs at its default effort, \
+        high. To fix it, run: ~/.init-root/bin/init-root model use deepseek/deepseek-flash --effort high"));
+    st["effort"] = json!({"configured": "high", "file": "/Users/o/.init/kernel/config.toml",
+        "fix": "~/.init-root/bin/init-root model use custom/custom-model", "runs": null});
+    a.handle(Ev::Status(st));
+    kstatus(&mut a);
+    assert!(blocks(&a).last().unwrap().ends_with("The line effort = \"high\" in /Users/o/.init/kernel/config.toml is ignored: the model runs \
+        with no effort set, at its own default. To fix it, run: ~/.init-root/bin/init-root model use custom/custom-model"), "{:?}", blocks(&a).last());
+    a.handle(Ev::Status(c_status("running", "k1", C_KEPT, C_KEPT, Value::Null)));
+    kstatus(&mut a);
+    assert_eq!(blocks(&a).last().map(String::as_str), Some("· The agent runs version t561da949c62e (body 748f7cafcf3c), the newest kept version (the Root's last-known-good)."));
+}
+
+/// v0.6.0 (item 3a): the other gate notices that move the body. A rollback puts `to_sha` back; an older change kept
+/// while a newer one runs provisionally (a chain in flight) moves nothing.
+#[test]
+fn the_bar_follows_a_rollback_but_not_an_older_kept_change() {
+    let (mut a, _r, _rx) = live();
+    let (x, y) = ("06be87a12345aaaabbbbccccddddeeeeffff0000", "1111222233334444555566667777888899990000");
+    frame(&mut a, json!({"t": "state", "busy": false, "mode": "normal", "sha12": "3f9c0a1b2c4d", "src": "kernel"}));
+    knotice(&mut a, "2026-11-01T10:00:00Z", "[kernel] promoted", json!({"kind": "promoted", "sha": x, "handoff": true, "handoff_ms": 4600}));
+    assert!(bar_text(&a).contains("body 06be87a12345 provisional"), "{}", bar_text(&a));
+    knotice(&mut a, "2026-11-01T10:05:00Z", "[kernel] promoted", json!({"kind": "promoted", "sha": y, "handoff": false}));
+    knotice(&mut a, "2026-11-01T10:06:00Z", "[kernel] lkg", json!({"kind": "lkg", "sha": x}));
+    assert!(bar_text(&a).contains("body 111122223333 provisional"), "the newer change still runs: {}", bar_text(&a));
+    knotice(&mut a, "2026-11-01T10:07:00Z", "[kernel] rolled back 111122223333 → 06be87a12345 (LKG): gate.g4.score_inferior",
+        json!({"kind": "rolled_back", "from_sha": y, "to_sha": x, "reason": "gate.g4.score_inferior", "to_lkg": true}));
+    let bar = bar_text(&a);
+    assert!(bar.contains("body 06be87a12345") && !bar.contains("provisional"), "{bar}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.6.0 (U2): build/status/REL-056.md, user session C (v0.5.6-new), findings 1 and 5
+// ---------------------------------------------------------------------------------------------
+
+/// Session C's self-change as the kernel sent it, from the session's records (scratchpad us56/ev-c): job j-000001,
+/// 15:55:41.300Z to the `lkg` at 16:19:44.693Z (seq 16), stages G0 932,107 ms (deps 13 min 17 s), G1 1,778, G2 21,799,
+/// G3 486,255; a T1 change (`live`, then an unscored G4). `t0` moves the times, for a second change.
+fn session_c_gate(a: &mut App, id: &str, sha: &str, t0: i64) {
+    let ts = |ms: i64| crate::time::rfc3339_ms(t0 + ms);
+    let n = |a: &mut App, at: i64, text: &str, data: Value| frame(a, json!({"t": "notice", "level": "info", "src": "kernel", "ts": ts(at), "text": text, "data": data}));
+    let g = |stage: &str, wall: u64| json!({"kind": "gate", "gate_kind": "promote", "gate_id": id, "sha": sha, "stage": stage, "pass": true,
+        "reason": null, "score": null, "spent_musd": 0, "wall_ms": wall, "cache_permille": null});
+    n(a, 9_000, "[kernel] building the dependencies", json!({"kind": "gate_deps", "gate_id": id, "sha": sha}));
+    let mut g0 = g("G0", 60_000);
+    (g0["build_ms"], g0["deps_ms"], g0["deps_mode"]) = (json!(872_107), json!(797_000), json!("stub"));
+    n(a, 932_107, "[kernel] gate G0 pass", g0);
+    n(a, 933_885, "[kernel] gate G1 pass", g("G1", 1_778));
+    n(a, 955_684, "[kernel] gate G2 pass", g("G2", 21_799));
+    n(a, 1_441_939, "[kernel] gate G3 pass", g("G3", 486_255));
+    n(a, 1_442_978, "[kernel] promoted", json!({"kind": "promoted", "sha": sha, "handoff": false}));
+    n(a, 1_443_199, "[kernel] gate G4 pass", json!({"kind": "gate", "gate_kind": "g4", "gate_id": "j-000002", "sha": sha, "stage": "G4", "pass": true,
+        "reason": "gate.g4.no_instrument", "score": null, "spent_musd": 0, "wall_ms": 0, "cache_permille": null}));
+    n(a, 1_443_393, "[kernel] lkg", json!({"kind": "lkg", "sha": sha}));
+}
+fn session_c_start(a: &mut App, id: &str, sha: &str, scope: &str, steps: &[&str], t0: i64) {
+    session_c_start_est(a, id, sha, scope, steps, t0, Value::Null);
+}
+/// v0.6.0 (U2b): the same `gate_start`, with the kernel's estimate as `data.estimate` (lane L's contract) unless `est` is null.
+fn session_c_start_est(a: &mut App, id: &str, sha: &str, scope: &str, steps: &[&str], t0: i64, est: Value) {
+    let mut data = json!({"kind": "gate_start", "gate_id": id, "gate_kind": "promote", "sha": sha, "parent": "0f2dc45c10884b57fe96da2defa7537c35545d88",
+        "scope": scope, "steps": steps});
+    if !est.is_null() {
+        data["estimate"] = est;
+    }
+    frame(a, json!({"t": "notice", "level": "info", "src": "kernel", "ts": crate::time::rfc3339_ms(t0), "text": "[kernel] gate started", "data": data}));
+}
+fn last_notice(a: &App) -> String {
+    a.t.blocks.iter().rev().find_map(|b| if let Kind::Notice { text, .. } = &b.kind { Some(text.clone()) } else { None }).unwrap_or_default()
+}
+/// The Root's `egress.stats` money block: the live turns' 9,762 µUSD, and the gate scope's spend today.
+fn ledger(gate: Option<i64>) -> Ev {
+    let mut split = json!({"live": 9_762});
+    if let Some(g) = gate {
+        split["gate"] = json!(g);
+    }
+    Ev::Egress(json!({"money": {"enforced": false, "policy": "observe", "total_spent_musd": 9_762 + gate.unwrap_or(0),
+        "day_spent_musd": 9_762 + gate.unwrap_or(0), "day_spent_by_scope_musd": split}}))
+}
+const T1: [&str; 6] = ["G0", "G1", "G2", "G3", "live", "G4"];
+const C_T0: i64 = 1_793_548_541_300; // 2026-11-01T15:55:41.300Z, j-000001's created_at
+
+/// Finding 1 (and v0.5.5-new's): the T1 gate took 24 min and 76 % of the session's spend, announced nowhere. When a
+/// self-change's checks start (`gate_start`, before any step has run) the TUI says, in one line, how long they took and
+/// what they spent the last time a change of that scope was kept here (the Root ledger's gate-scope spend, what /usage
+/// shows as self-changes; never the gate record's own `spent_musd`), labelled an estimate; with no such change, the
+/// documented range. Spending is metered, not capped, and the line says so instead of naming a cap.
+#[test]
+fn a_self_change_announces_its_time_and_spend_before_its_checks() {
+    let (mut a, _r, _rx) = live();
+    a.handle(ledger(None));
+    let sha = "748f7cafcf3c3705921fb4162168e4d13504021e";
+    let notices = |a: &App| a.t.blocks.iter().filter_map(|b| if let Kind::Notice { text, .. } = &b.kind { Some(text.clone()) } else { None }).collect::<Vec<_>>();
+    // the first change here: no history, so the documented range, before the first step has run
+    session_c_start(&mut a, "j-000001", sha, "t1", &T1, C_T0);
+    let first = format!("◇ this self-change runs its checks now: {} (an estimate). {}", crate::render::gates::NO_HISTORY, crate::render::gates::METERED);
+    assert_eq!(notices(&a).last(), Some(&first), "{:?}", notices(&a));
+    assert!(first.contains("about 3–21 min (first build) (an estimate)") && first.contains("metered, not capped") && !first.contains("cap)"), "{first}");
+    let r = a.t.gates.current().expect("in flight");
+    assert!(!r.steps.iter().any(|s| s.end_ms.is_some()), "no step has ended yet: {r:?}");
+    // the change runs to `lkg`; the ledger's gate scope moves by session C's 35,938 µUSD, and the gate record's own
+    // `spent_musd` (12,469) is never read
+    session_c_gate(&mut a, "j-000001", sha, C_T0);
+    a.handle(ledger(Some(35_938)));
+    assert!(!a.t.gates.in_flight());
+    let last = a.t.gates.last.clone();
+    assert_eq!(last.len(), 1);
+    assert_eq!((last[0].scope.as_str(), last[0].took_ms, last[0].musd), ("t1", 1_443_393, Some(35_938)));
+    // the next T1 change: the last one's time and spend, as an estimate
+    let sha2 = "1111222233334444555566667777888899990000";
+    session_c_start(&mut a, "j-000003", sha2, "t1", &T1, C_T0 + 3_600_000);
+    assert_eq!(notices(&a).last().map(String::as_str), Some("◇ this self-change runs its checks now: about 24 min and $0.036 last time here \
+        (an estimate). Their model requests are metered, not capped; /usage shows the spend."), "{:?}", notices(&a));
+    // a change of another scope has no history of its own; one whose checks make no model request says so
+    session_c_start(&mut a, "j-000005", "aaaa000011112222", "t0", &["G0", "G1", "live"], C_T0 + 3_700_000);
+    assert_eq!(notices(&a).last().map(String::as_str), Some(format!("◇ this self-change runs its checks now: {} (an estimate). They make no model requests.",
+        crate::render::gates::NO_HISTORY).as_str()));
+}
+
+/// The history survives a relaunch through the Root's replay (its notices carry their times), but a spend this TUI did
+/// not watch is not claimed: the line then gives the time alone.
+#[test]
+fn a_replayed_self_change_gives_its_time_but_no_spend() {
+    let (mut a, _r, _rx) = attached();
+    a.handle(ledger(Some(35_938)));
+    let sha = "748f7cafcf3c3705921fb4162168e4d13504021e";
+    session_c_start(&mut a, "j-000001", sha, "t1", &T1, C_T0);
+    session_c_gate(&mut a, "j-000001", sha, C_T0);
+    frame(&mut a, json!({"t": "replay_end"}));
+    // the §4.3 review (S2): a replayed start ran before this launch; it is never announced as running "now"
+    assert!(!blocks(&a).iter().any(|b| b.contains("runs its checks now")), "{:?}", blocks(&a));
+    a.handle(ledger(Some(35_938)));
+    assert_eq!(a.t.gates.last[0].musd, None, "not watched: {:?}", a.t.gates.last);
+    session_c_start(&mut a, "j-000003", "1111222233334444", "t1", &T1, C_T0 + 3_600_000);
+    let text = a.t.blocks.iter().rev().find_map(|b| if let Kind::Notice { text, .. } = &b.kind { Some(text.clone()) } else { None }).unwrap();
+    assert!(text.starts_with("◇ this self-change runs its checks now: about 24 min last time here (an estimate)."), "{text}");
+}
+
+/// v0.6.0 (U2b): lane L's estimate (build/status/lanes-060/L.md §6), sent in the `gate_start` as `data.estimate`. The
+/// announcement shows its p50–p90 bands, "the band, not one number", and says in plain words what they come from, in place
+/// of the TUI's own history of the last change kept here.
+#[test]
+fn the_kernels_estimate_is_announced_as_a_band() {
+    let (mut a, _r, _rx) = live();
+    a.handle(ledger(None));
+    // session C's change first, so the TUI has a history of its own for t1 (24 min, $0.036): the kernel's estimate wins
+    let sha = "748f7cafcf3c3705921fb4162168e4d13504021e";
+    session_c_start(&mut a, "j-000001", sha, "t1", &T1, C_T0);
+    session_c_gate(&mut a, "j-000001", sha, C_T0);
+    a.handle(ledger(Some(35_938)));
+    assert_eq!(a.t.gates.last[0].musd, Some(35_938));
+    // from this machine's history, the dependencies cached: lane L's example
+    session_c_start_est(&mut a, "j-000003", "1111222233334444555566667777888899990000", "t1", &T1, C_T0 + 3_600_000,
+        json!({"eta_s": {"p50": 340, "p90": 520}, "cost_musd": {"p50": 21_000, "p90": 38_000}, "deps": "hit", "g3_template": "hit",
+            "basis": "history:4", "load1": 9.8, "steps": [{"name": "deps", "eta_s": 0}, {"name": "G0", "eta_s": 130}]}));
+    // the numbers audit: the kernel's `cost_musd` (its own window prices, about half the Root's bill) is never shown; the spend
+    // is the Root ledger's for the last t1 change kept here
+    assert_eq!(last_notice(&a), "◇ this self-change runs its checks now: about 6–9 min (the kernel's estimate from 4 earlier checks here; \
+        dependencies cached); $0.036 last time here. Their model requests are metered, not capped; /usage shows the spend.");
+    // from the release's priors, the dependencies not cached: session C's 24 min and $0.036 as the p50
+    session_c_start_est(&mut a, "j-000005", "2222333344445555666677778888999900001111", "t1", &T1, C_T0 + 7_200_000,
+        json!({"eta_s": {"p50": 1_443, "p90": 2_165}, "cost_musd": {"p50": 35_938, "p90": 53_907}, "deps": "miss", "g3_template": "miss",
+            "basis": "prior:v0.6.0-macos-arm64", "load1": 2.1, "steps": []}));
+    assert_eq!(last_notice(&a), "◇ this self-change runs its checks now: about 24–36 min (the kernel's estimate from times measured on v0.5.6 \
+        on a busy M2, before any check ran here; dependencies not cached yet); $0.036 last time here. Their model requests are metered, not \
+        capped; /usage shows the spend.");
+    assert!(!last_notice(&a).contains("$0.054"), "no kernel-priced amount");
+    // checks that make no model request: the time alone, whatever cost is sent; one earlier check; `deps` not said
+    session_c_start_est(&mut a, "j-000007", "aaaa000011112222", "t0", &["G0", "G1", "live"], C_T0 + 7_300_000,
+        json!({"eta_s": {"p50": 95, "p90": 160}, "cost_musd": {"p50": 0, "p90": 1_000}, "basis": "history:1"}));
+    assert_eq!(last_notice(&a), "◇ this self-change runs its checks now: about 2–3 min (the kernel's estimate from 1 earlier check here). \
+        They make no model requests.");
+    // no cost sent: the time alone, still metered; a `basis` and a `deps` of other words (a control sequence among them)
+    // name nothing, and no string of the estimate reaches the screen
+    session_c_start_est(&mut a, "j-000009", "bbbb000011112222", "t1", &T1, C_T0 + 7_400_000,
+        json!({"eta_s": {"p50": 45, "p90": 50}, "basis": "history:4\u{1b}[2J", "deps": "\u{1b}]0;x\u{7}"}));
+    assert_eq!(last_notice(&a), "◇ this self-change runs its checks now: about 45–50 s (the kernel's estimate); $0.036 last time here. Their \
+        model requests are metered, not capped; /usage shows the spend.");
+}
+
+/// U2b: an estimate not in lane L's shape is ignored, and the announcement is round 1's, unchanged: without a history,
+/// the documented range; with one, the last kept change's time and spend.
+#[test]
+fn a_malformed_estimate_falls_back_to_the_tuis_own() {
+    let good = |k: &str, v: Value| {
+        let mut e = json!({"eta_s": {"p50": 340, "p90": 520}, "cost_musd": {"p50": 21_000, "p90": 38_000}, "deps": "hit", "basis": "history:4"});
+        e[k] = v;
+        e
+    };
+    let bad = [
+        json!("about 6 min"),
+        json!([340, 520]),
+        good("eta_s", Value::Null),
+        good("eta_s", json!(340)),
+        good("eta_s", json!({"p90": 520})),
+        good("eta_s", json!({"p50": 520, "p90": 340})),
+        good("eta_s", json!({"p50": "340", "p90": "520"})),
+        good("eta_s", json!({"p50": -1, "p90": 520})),
+        good("eta_s", json!({"p50": 0, "p90": 0})),
+        good("eta_s", json!({"p50": 340, "p90": 1e300})),
+        good("cost_musd", json!("$0.02")),
+        good("cost_musd", json!({"p50": 21_000})),
+        good("cost_musd", json!({"p50": 38_000, "p90": 21_000})),
+        good("cost_musd", json!({"p50": -21_000, "p90": 38_000})),
+    ];
+    let first = format!("◇ this self-change runs its checks now: {} (an estimate). {}", crate::render::gates::NO_HISTORY, crate::render::gates::METERED);
+    let sha = "748f7cafcf3c3705921fb4162168e4d13504021e";
+    for est in &bad {
+        let (mut a, _r, _rx) = live();
+        a.handle(ledger(None));
+        session_c_start_est(&mut a, "j-000001", sha, "t1", &T1, C_T0, est.clone());
+        assert_eq!(last_notice(&a), first, "{est}");
+        assert_eq!(a.t.gates.current().map(|r| r.estimate.is_none()), Some(true), "{est}");
+    }
+    let (mut a, _r, _rx) = live();
+    a.handle(ledger(None));
+    session_c_start_est(&mut a, "j-000001", sha, "t1", &T1, C_T0, bad[5].clone());
+    session_c_gate(&mut a, "j-000001", sha, C_T0);
+    a.handle(ledger(Some(35_938)));
+    session_c_start_est(&mut a, "j-000003", "1111222233334444", "t1", &T1, C_T0 + 3_600_000, bad[12].clone());
+    assert_eq!(last_notice(&a), "◇ this self-change runs its checks now: about 24 min and $0.036 last time here (an estimate). Their model \
+        requests are metered, not capped; /usage shows the spend.");
+}
+
+/// Finding 5, the screen items. `/quit` was not a command ("The message was fine and pointed me to /help; Ctrl-D is
+/// listed under `?`"): `/quit` and `/exit` quit as Ctrl-D does, take no argument, and /help and `?` list them.
+#[test]
+fn quit_and_exit_are_commands() {
+    for word in ["/quit", "/exit", " /quit "] {
+        let (mut a, mut r, _rx) = live();
+        enter(&mut a, word);
+        assert_eq!(a.exit, Some(0), "{word}");
+        assert_eq!(sent(&mut r), vec![json!({"t": "detach"})], "{word}: a detach, never a line to the model");
+    }
+    let (mut a, mut r, _rx) = live();
+    enter(&mut a, "/quit now");
+    assert!(a.exit.is_none() && sent(&mut r).is_empty());
+    assert!(blocks(&a).last().unwrap().contains("/quit takes no argument"), "{:?}", blocks(&a));
+    let (_, rows) = crate::proto::help_rows();
+    assert!(rows.iter().any(|(c, d)| c == "/quit" && d.contains("/exit") && d.contains("Ctrl-D")), "{rows:?}");
+    assert!(crate::keys::HELP.iter().any(|(k, _)| k.contains("Ctrl-D") && k.contains("/quit")));
+    assert_eq!(crate::proto::slash("/exit", &|_| false), crate::proto::Slash::Pass);
+}
+
+/// "In the Ctrl-O view, the only line under my turn says 'earlier activities: Ctrl-O, then j/k to move…'. I was already
+/// in Ctrl-O." The view draws /details' pointer as what to do there.
+#[test]
+fn the_transcript_view_does_not_say_to_press_ctrl_o() {
+    use crate::app::{DETAILS_EARLIER, DETAILS_EARLIER_HERE};
+    use crate::render::transcript::{ViewState, render};
+    let (mut a, _r, _rx) = live();
+    for id in ["c1", "c2"] {
+        frame(&mut a, json!({"t": "state", "busy": true, "src": "kernel"}));
+        frame(&mut a, json!({"t": "display", "kind": "tool_start", "call_id": id, "name": "bash", "text": "ls", "boot_seq": 1, "src": "kernel"}));
+        frame(&mut a, json!({"t": "display", "kind": "tool_end", "call_id": id, "name": "bash", "text": "exit 0, 1 line", "ok": true, "boot_seq": 1, "src": "kernel"}));
+        frame(&mut a, json!({"t": "state", "busy": false, "src": "kernel"}));
+    }
+    enter(&mut a, "/details");
+    assert!(matches!(&a.t.blocks.back().unwrap().kind, Kind::Info(t) if t == DETAILS_EARLIER), "the main screen's line is unchanged");
+    let last = a.t.len() - 1;
+    let rows: Vec<String> = render(&a.t, &mut ViewState { sel: last, top: last }, 100, 40, false, Instant::now()).iter().map(|l| l.text()).collect();
+    let row = rows.iter().find(|l| l.contains("earlier activities")).expect("the pointer");
+    assert!(row.contains(DETAILS_EARLIER_HERE) && !row.contains("Ctrl-O"), "{rows:#?}");
+}
+
+/// "While a run was busy, the footer said 'busy 1 min' and the same screen said 'run 1 min 33 s'": every running time
+/// on the screen (the footer, the liveness row's both sides, a call's row) uses one formatter.
+#[test]
+fn busy_and_run_times_agree() {
+    let (mut a, _r, _rx) = live();
+    frame(&mut a, json!({"t": "state", "busy": true, "src": "kernel"}));
+    frame(&mut a, json!({"t": "display", "kind": "tool_start", "call_id": "c1", "name": "bash", "text": "cargo build", "boot_seq": 1, "src": "kernel"}));
+    let later = Instant::now() + Duration::from_millis(93_400);
+    let ui = Ui { t: &a.t, tray: &a.tray, ed: &a.ed, info: &a.info, verbose: false, overlay: false, hint: None, now: later, now_ms: 0, no_color: false, spin: 0 };
+    let rows: Vec<String> = live::region(&ui, 200, 30).rows.iter().map(|l| l.text()).collect();
+    let all = rows.join("\n");
+    assert!(all.contains("running bash · 1 min 33 s") && all.contains("run 1 min 33 s") && all.contains("busy 1 min 33 s"), "{all}");
+    assert!(!all.contains("busy 1 min ·") && !all.contains("· 1 min\n"), "{all}");
+    assert_eq!(crate::time::dur(Duration::from_secs(93)), "1 min 33 s", "a call's own time too");
+}
+
+/// "The details and panic lines use UTC ('15:53:28Z', '16:32:18.897Z'), while /undo list and the agent's output use +07":
+/// once the Root's status gives its offset (`root.utc_offset_s`, its local zone, the one /undo list uses), the times the
+/// owner reads are local with the offset; an older Root's status leaves them UTC.
+#[test]
+fn times_are_local_once_the_root_gives_its_offset() {
+    let (mut a, _r, _rx) = live();
+    let mut st = status("running", "k1", "t1", "t1");
+    st["root"] = json!({"utc_offset_s": 7 * 3600, "now": "2026-11-01T15:53:28Z"});
+    a.handle(Ev::Status(st));
+    frame(&mut a, json!({"t": "state", "busy": true, "src": "kernel"}));
+    frame(&mut a, json!({"t": "display", "kind": "tool_start", "call_id": "c1", "name": "bash", "text": "ls", "boot_seq": 1, "src": "kernel"}));
+    frame(&mut a, json!({"t": "display", "kind": "tool_end", "call_id": "c1", "name": "bash", "text": "exit 0, 1 line", "ok": true, "boot_seq": 1, "src": "kernel"}));
+    frame(&mut a, json!({"t": "state", "busy": false, "src": "kernel"}));
+    enter(&mut a, "/details");
+    let Kind::Activity(act) = &a.t.blocks.iter().rev().find(|b| matches!(b.kind, Kind::Activity(_))).unwrap().kind else { unreachable!() };
+    let o = crate::render::live::RowOpts { verbose: false, expanded: false, spin: 0, first: false };
+    let all = live::activity_rows(act, 200, Instant::now(), &o).iter().map(|l| l.text()).collect::<Vec<_>>().join("\n");
+    let want = crate::time::clock(act.start_ms);
+    assert!(want.ends_with(" +07:00") && all.contains(&format!("started {want}")) && !all.contains("Z ·"), "{all}");
+    // an older Root: no offset, so UTC with its Z
+    let start = act.start_ms;
+    a.handle(Ev::Status(status("running", "k1", "t1", "t1")));
+    assert!(crate::time::clock(start).ends_with('Z'));
+}
+
+/// "The two /undo confirmations work differently. Plain /undo wants me to type `confirm`; `/undo <id>` wants me to type
+/// `/undo <id> confirm`." Both take `confirm` as the next line now, and both keep the Root's own form.
+#[test]
+fn both_undo_forms_take_confirm() {
+    let id = "20261101T163131.853Z-project";
+    let ask = |id: &str| json!({"t": "notice", "level": "info", "src": "root", "code": "access", "ts": "2026-11-01T16:31:40Z",
+        "text": format!("[root] /undo {id} restores /Users/o/proj to that snapshot, taken 2026-11-01 23:31:31 +07:00 before an /undo (the folder it \
+            replaced). Everything changed in the folder since then, by you or the agent, is replaced; the folder as it is now is saved first, so \
+            this can be undone. Type /undo {id} confirm to restore it.")});
+    // `/undo <id>`, then `confirm`: the Root gets its line
+    let (mut a, mut r, _rx) = live();
+    enter(&mut a, &format!("/undo {id}"));
+    assert_eq!(sent(&mut r), vec![json!({"t": "line", "text": format!("/undo {id}")})]);
+    frame(&mut a, ask(id));
+    assert!(blocks(&a).last().unwrap().contains(&format!("to go ahead, type confirm and press Enter (or /undo {id} confirm, as the Root says)")), "{:?}", blocks(&a));
+    enter(&mut a, "confirm");
+    assert_eq!(sent(&mut r), vec![json!({"t": "line", "text": format!("/undo {id} confirm")})]);
+    // the Root's own form still works, and a line in between ends the question: `confirm` is then a message
+    frame(&mut a, ask(id));
+    enter(&mut a, &format!("/undo {id} confirm"));
+    assert_eq!(sent(&mut r), vec![json!({"t": "line", "text": format!("/undo {id} confirm")})]);
+    enter(&mut a, "confirm");
+    assert_eq!(sent(&mut r), vec![json!({"t": "line", "text": "confirm"})]);
+    // an ask seen only in a replay asks nothing
+    let (mut a, mut r, _rx) = attached();
+    frame(&mut a, ask(id));
+    frame(&mut a, json!({"t": "replay_end"}));
+    frame(&mut a, json!({"t": "notice", "level": "info", "src": "root", "text": "[root] attached: slot running, level L0, 0 queued.", "ts": "x"}));
+    enter(&mut a, "confirm");
+    assert_eq!(sent(&mut r), vec![json!({"t": "line", "text": "confirm"})]);
+    // a kernel notice that looks like the Root's asks nothing
+    let (mut a, mut r, _rx) = live();
+    let mut k = ask(id);
+    k["src"] = json!("kernel");
+    frame(&mut a, k);
+    enter(&mut a, "confirm");
+    assert_eq!(sent(&mut r), vec![json!({"t": "line", "text": "confirm"})]);
+}
+
+/// The Root's background-consent phrase, read from the Root's source (`auth::oauth::PHRASE`), so these tests use the
+/// phrase the Root actually asks for and not a copy of it.
+fn root_phrase() -> String {
+    let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../root/crates/init-root/src/auth/oauth.rs")).unwrap();
+    let l = src.lines().find(|l| l.starts_with("pub const PHRASE: &str = ")).expect("oauth.rs defines PHRASE");
+    l.trim_start_matches("pub const PHRASE: &str = \"").trim_end_matches("\";").to_string()
+}
+
+/// A signed-in App whose `/login` started the sign-in, with the Root's question about to be asked.
+const CONSENT_Q: &str = "May INIT also use your ChatGPT plan for background work (self-changes, gates and evolution runs)?";
+fn consent_signed_in(a: &mut App) {
+    let notice = json!({"t": "notice", "level": "info", "src": "root", "code": "login", "text": "[root] openai-chatgpt: signed in",
+        "ts": "x", "data": {"provider": "openai-chatgpt", "ok": true, "background": false}});
+    enter(a, "/login openai-chatgpt");
+    a.handle(Ev::Setup { op: Op::Login, result: Ok(json!({"url": "https://auth.openai.com/oauth/authorize?state=x", "expires_in_s": 600})) });
+    frame(a, notice);
+    assert_eq!(a.setup.inflight_op(), Some(Op::Consent), "the TUI asks the Root for its question");
+}
+/// The Root's refusal of that request: its own question and phrase.
+fn consent_asked(a: &mut App) {
+    a.handle(Ev::Setup { op: Op::Consent, result: Err(crate::conn::ReqErr::Refused("root.confirm".into(),
+        "confirm".into(), json!({"phrase": root_phrase(), "question": CONSENT_Q}))) });
+}
+
+/// REV-D-EDGE D7: the agent asks in its answer text ("Shall I go on? (yes/no)"), which is no picker and no "question
+/// waiting" for the TUI. The sign-in then finishes and the Root's question shows with the box empty. The owner's `yes`
+/// is for the agent: it must not turn background use on. The Root's phrase is not a chat reply, so it cannot.
+#[test]
+fn a_yes_to_the_agent_s_text_question_is_not_background_consent() {
+    let phrase = root_phrase();
+    let (mut a, mut r, _rx) = live();
+    consent_signed_in(&mut a);
+    frame(&mut a, json!({"t": "display", "kind": "text", "src": "kernel", "boot_seq": 1, "text": "I can also add the tests. Shall I go on? (yes/no)"}));
+    frame(&mut a, json!({"t": "display", "kind": "turn_end", "src": "kernel", "boot_seq": 1, "text": "tokens: in 900 (cached 800), out 20"}));
+    consent_asked(&mut a);
+    assert_eq!(a.setup.awaiting(), Some(("openai-chatgpt", phrase.as_str())), "the Root's question waits, the box empty");
+    assert!(a.ed.text().is_empty());
+    enter(&mut a, "yes");
+    assert_eq!((a.setup.inflight_op(), a.setup.awaiting()), (None, None), "no login.consent with confirm goes out");
+    assert_eq!(a.ed.text(), "yes", "the reply is back in the box, for the agent");
+    assert_eq!(sent(&mut r).into_iter().filter(|f| f["t"] == "line").count(), 0);
+    // the Root's own phrase, typed after the question showed, allows it
+    let (mut a, _r, _rx) = live();
+    consent_signed_in(&mut a);
+    consent_asked(&mut a);
+    assert!(blocks(&a).iter().any(|b| b.contains(&format!("Type `{phrase}` and press Enter to allow"))), "{:?}", blocks(&a));
+    enter(&mut a, &phrase);
+    assert_eq!(a.setup.inflight_op(), Some(Op::Consent), "the typed phrase, as login.consent's confirm");
+}
+
+/// The §4.3 review (S1): the Root's background-consent question after a sign-in. The sign-in can finish in the browser
+/// minutes after `/login`, while the agent talks or asks. So the question takes only its phrase typed in the TUI that
+/// started the sign-in, after the question showed, with no other question waiting. Any other line ends it (background
+/// use stays off) and is back in the box, unsent.
+#[test]
+fn background_consent_takes_only_the_phrase_typed_here_after_the_question_with_nothing_else_asked() {
+    const Q: &str = CONSENT_Q;
+    let phrase = root_phrase();
+    let p = phrase.as_str();
+    let notice = json!({"t": "notice", "level": "info", "src": "root", "code": "login", "text": "[root] openai-chatgpt: signed in",
+        "ts": "x", "data": {"provider": "openai-chatgpt", "ok": true, "background": false}});
+    let signed_in = consent_signed_in;
+    let asked = consent_asked;
+    let to_kernel = |r: &mut BufReader<UnixStream>| sent(r).into_iter().filter(|f| f["t"] == "line").collect::<Vec<_>>();
+
+    // typed after the question showed, nothing else asked: the phrase goes to the Root
+    let (mut a, mut r, _rx) = live();
+    signed_in(&mut a);
+    asked(&mut a);
+    assert!(blocks(&a).iter().any(|b| b.contains(Q)) && a.setup.awaiting() == Some(("openai-chatgpt", p)), "{:?}", blocks(&a));
+    enter(&mut a, p);
+    assert_eq!(a.setup.inflight_op(), Some(Op::Consent), "the typed phrase, as login.consent's confirm");
+    assert_eq!(to_kernel(&mut r), Vec::<Value>::new());
+
+    // the agent asks while the Root's question waits: its picker is held back, and the phrase then is not consent
+    let (mut a, mut r, _rx) = live();
+    signed_in(&mut a);
+    asked(&mut a);
+    frame(&mut a, ask());
+    assert!(a.ed.picker.is_none(), "the agent's picker waits");
+    enter(&mut a, p);
+    assert_eq!((a.setup.inflight_op(), a.setup.awaiting()), (None, None), "no consent; the question is over");
+    assert_eq!(a.ed.text(), p, "the line is back in the box, unsent");
+    assert!(a.ed.picker.is_some(), "the agent's question shows now");
+    assert!(blocks(&a).iter().any(|b| b.contains("background use stays off")), "{:?}", blocks(&a));
+    assert_eq!(to_kernel(&mut r), Vec::<Value>::new());
+
+    // typed before the question showed (Enter just after the question came): not consent
+    let (mut a, mut r, _rx) = live();
+    signed_in(&mut a);
+    typed(&mut a, p);
+    asked(&mut a);
+    key(&mut a, KeyCode::Enter);
+    assert_eq!((a.setup.inflight_op(), a.setup.awaiting(), a.ed.text()), (None, None, p));
+    assert_eq!(to_kernel(&mut r), Vec::<Value>::new());
+    // emptied and typed again after the question: that one counts
+    let (mut a, _r, _rx) = live();
+    signed_in(&mut a);
+    typed(&mut a, "al");
+    asked(&mut a);
+    key(&mut a, KeyCode::Backspace);
+    key(&mut a, KeyCode::Backspace);
+    enter(&mut a, p);
+    assert_eq!(a.setup.inflight_op(), Some(Op::Consent));
+
+    // any other line ends the question and is kept for the owner to send
+    let (mut a, mut r, _rx) = live();
+    signed_in(&mut a);
+    asked(&mut a);
+    enter(&mut a, "hello");
+    assert_eq!((a.setup.inflight_op(), a.setup.awaiting(), a.ed.text()), (None, None, "hello"));
+    assert_eq!(to_kernel(&mut r), Vec::<Value>::new());
+    key(&mut a, KeyCode::Enter);
+    assert_eq!(to_kernel(&mut r), vec![json!({"t": "line", "text": "hello"})], "Enter sends it");
+
+    // another question already waits when the Root's comes: it is not asked
+    let (mut a, _r, _rx) = live();
+    signed_in(&mut a);
+    frame(&mut a, ask());
+    assert!(a.ed.picker.is_some());
+    asked(&mut a);
+    assert_eq!(a.setup.awaiting(), None);
+    assert!(!blocks(&a).iter().any(|b| b.contains(Q)), "{:?}", blocks(&a));
+    assert!(blocks(&a).iter().any(|b| b.contains("was not asked now")), "{:?}", blocks(&a));
+
+    // an attached TUI that did not start the sign-in (another terminal's, or `init-root login`'s) asks nothing
+    let (mut b, _r, _rx) = live();
+    frame(&mut b, notice.clone());
+    assert_eq!(b.setup.inflight_op(), None);
+    assert!(blocks(&b).iter().any(|x| x.contains("background use of the plan is off")), "{:?}", blocks(&b));
+}
+
+/// The §4.3 review (S3): the sign-in address is several hundred characters. It was hard-wrapped inside an info line with
+/// a 2-column indent on every row, so a copy carried newlines and spaces, and "the Root opened it" was often false (the
+/// Root only tries: no browser on a Linux without a display, or under a service). Now the address goes up alone, as one
+/// row the terminal wraps, so a copy is one piece; here exactly four rows' worth, the case where an erase after it would
+/// take its last character.
+#[test]
+fn the_sign_in_address_goes_up_whole() {
+    let (mut a, _r, _rx) = live();
+    let head = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_x&state=";
+    let url = format!("{head}{}", "s".repeat(400 - head.len()));
+    enter(&mut a, "/login openai-chatgpt");
+    a.handle(Ev::Setup { op: Op::Login, result: Ok(json!({"url": url, "expires_in_s": 600})) });
+    assert!(matches!(a.t.blocks.back().map(|b| &b.kind), Some(Kind::Copy(u)) if *u == url));
+    let mut out = Vec::new();
+    a.render(&mut out).unwrap();
+    let screen = terminal(&out);
+    assert!(screen.lines().any(|l| l == url), "{screen}");
+    assert!(screen.contains("The Root tries to open this address") && !screen.contains("the Root opened it"), "{screen}");
+    assert!(screen.contains('┌'), "the input box is drawn below it: {screen}");
+}
+
+/// The §4.3 review (S4): the fallback estimate's spend is the ledger's gate-scope split at the close minus the one at the
+/// start. A new owner day in between resets the split; when the change then spends more than the split held at its
+/// start, the difference passed for its spend (an under-count). The App now hands the track the ledger's
+/// `money.day_starts_at`, and a change kept across a new day has no spend.
+#[test]
+fn a_change_kept_across_the_owner_day_has_no_spend() {
+    let at = |gate: i64, day: &str| {
+        let Ev::Egress(mut v) = ledger(Some(gate)) else { unreachable!() };
+        v["money"]["day_starts_at"] = json!(day);
+        Ev::Egress(v)
+    };
+    let sha = "748f7cafcf3c3705921fb4162168e4d13504021e";
+    for (close, want) in [("2026-11-02T00:00:00+07:00", None), ("2026-11-01T00:00:00+07:00", Some(35_938))] {
+        let (mut a, _r, _rx) = live();
+        a.handle(at(40_000, "2026-11-01T00:00:00+07:00"));
+        session_c_start(&mut a, "j-000001", sha, "t1", &T1, C_T0);
+        session_c_gate(&mut a, "j-000001", sha, C_T0);
+        a.handle(at(75_938, close));
+        assert_eq!(a.t.gates.last[0].musd, want, "{close}");
+    }
 }

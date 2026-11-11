@@ -198,15 +198,20 @@ fn rr17_a_torn_tail_after_an_abort_is_repaired_at_start() {
     assert_eq!(o.status.code(), None, "aborted by the fault point");
     let torn = fs::read_to_string(h.rh.join("lineage/lineage.jsonl")).unwrap();
     assert!(torn.starts_with(&before) && !torn.ends_with('\n'));
+    // ROOTFIX2: until the next start the audit checks the complete records and reports the incomplete append plainly
     let o = h.run(&["audit", "verify"]);
-    assert_eq!(o.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("torn tail"));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    assert!(out.contains("lineage ok: ") && out.contains("the last append is incomplete"), "{out}");
     let d = h.daemon(&[]);
     let files: Vec<String> = fs::read_dir(h.rh.join("lineage")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert!(files.iter().any(|f| f.starts_with("torn-") && f.ends_with(".bin")), "{files:?}");
     assert!(fs::read_to_string(h.rh.join("lineage/lineage.jsonl")).unwrap().starts_with(&before));
     drop(d);
     h.r4_verify();
+    let o = h.run(&["audit", "verify", "--full"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("set aside at a Root start: lineage/torn-"), "the audit names what the start did: {}",
+        String::from_utf8_lossy(&o.stdout));
 }
 
 /// §3.10.4: the lineage thread verifies the whole chain once a day; a corrupt complete line drops the

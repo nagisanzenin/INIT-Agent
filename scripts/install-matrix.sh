@@ -10,13 +10,16 @@
 #
 #   NEW_TARBALL  the release under test, its .sha256 next to it
 #   NEW_GET_SH   the get.sh the release will publish as its asset (default: this tree's scripts/get.sh); the uninstaller
-#                under test is this tree's scripts/uninstall.sh (the one the printed command fetches from main)
+#                under test is this tree's scripts/uninstall.sh (v0.6.0: the release asset the printed line downloads,
+#                and NEW_GET_SH's UNINSTALL_TAG and UNINSTALL_SHA256 pin; NEW's scripts/uninstall.sh must be it too)
 #   --old V      an older release to start from (repeatable; default: every public release from 0.3.1 on, except
 #                NEW). Its bundle, .sha256 and get.sh come from `gh release download v<V>-preview` into
 #                MX_CACHE (default /private/tmp/i5-mx-cache, reused across runs, sha256-checked)
 #   --keep       keep the test homes (MX_DIR, default /private/tmp/i5-mx/run)
 #   --published  no installs: the release's get.sh asset (releases/latest/download/get.sh) must be NEW_GET_SH byte for
-#                byte, and the uninstaller the printed command fetches (main's scripts/uninstall.sh) must be this tree's;
+#                byte, and the uninstaller the printed command fetches (the uninstall.sh asset of the release NEW_GET_SH
+#                pins) must be this tree's, with the pinned sha256, listed in the signed SHA256SUMS (and main's
+#                scripts/uninstall.sh, which the lines printed before v0.6.0 run, this tree's too);
 #                from v0.5.3 the release has SHA256SUMS and SHA256SUMS.sig, lists that get.sh, and the published get.sh
 #                downloads, verifies and unpacks it (--unpack-only, in a scratch home: about 60 MB, nothing installed)
 #
@@ -28,7 +31,8 @@
 #            message must take the branch get.sh promises and every command it prints must exist in that state:
 #              V < 0.4.1   names V, prints the uninstall command; `--upgrade` refuses before any download; the printed
 #                          command (its curl replaced by a copy of this tree's uninstall.sh, recorded in the verdict)
-#                          refuses while the Root runs and moves nothing, then, after Ctrl-C to the Root, moves
+#                          refuses a changed copy and runs nothing (v0.6.0), refuses while the Root runs and moves
+#                          nothing, then, after Ctrl-C to the Root, moves
 #                          ROOT_HOME, INIT_HOME and INIT's launchers to the test home's Trash; a fresh NEW install in the
 #                          same home answers, and init-tui is NEW's
 #              V >= 0.4.1  prints the one-time safe line `/usr/bin/curl -q … | /bin/bash -p -s -- --upgrade` (0.4.1, 0.5.0) or,
@@ -61,16 +65,22 @@ while [ $# -gt 0 ]; do
     --old) OLDS+=("$2"); shift 2 ;;
     --keep) KEEP=1; shift ;;
     --published) PUBLISHED=1; shift ;;
-    -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,52p' "$0"; exit 0 ;; # the whole header (it stopped mid-sentence before v0.6.0)
     *) echo "install-matrix.sh: unknown argument $1 (see --help)" >&2; exit 64 ;;
   esac
 done
 log() { printf '[mx %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die() { log "FAIL: $*"; exit 1; }
 sha() { /usr/bin/shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
-UNI_URL="https://raw.githubusercontent.com/nagisanzenin/INIT-Agent/main/scripts/uninstall.sh"
 GET_URL="https://github.com/nagisanzenin/INIT-Agent/releases/latest/download/get.sh"
 [ -f "$GET_NEW" ] || die "no get.sh at $GET_NEW"
+# v0.6.0: the uninstaller the printed line downloads, the release asset NEW_GET_SH pins by tag and sha256 (until v0.5.6,
+# main's scripts/uninstall.sh, unsigned)
+UNI_TAG="$(sed -n 's/^UNINSTALL_TAG=\([0-9A-Za-z.-]*\)$/\1/p' "$GET_NEW")"
+UNI_SHA="$(sed -n 's/^UNINSTALL_SHA256=\([0-9a-f]\{64\}\)$/\1/p' "$GET_NEW")"
+[ -n "$UNI_TAG" ] && [ -n "$UNI_SHA" ] || die "$GET_NEW pins no uninstaller (UNINSTALL_TAG, UNINSTALL_SHA256)"
+UNI_URL="https://github.com/nagisanzenin/INIT-Agent/releases/download/$UNI_TAG/uninstall.sh"
+[ "$(sha "$MX_REPO/scripts/uninstall.sh")" = "$UNI_SHA" ] || die "$GET_NEW pins uninstall.sh $UNI_SHA, and this tree's is $(sha "$MX_REPO/scripts/uninstall.sh")"
 
 # ---------------------------------------------------------------- --published: the URLs users run serve what we tested
 if [ $PUBLISHED = 1 ]; then
@@ -80,8 +90,13 @@ if [ $PUBLISHED = 1 ]; then
   rc=0
   if cmp -s "$T/get.sh" "$GET_NEW"; then log "PASS published get.sh == $GET_NEW ($(sha "$GET_NEW"))"
   else log "FAIL published get.sh ($(sha "$T/get.sh")) != $GET_NEW ($(sha "$GET_NEW"))"; rc=1; fi
-  if cmp -s "$T/uninstall.sh" "$MX_REPO/scripts/uninstall.sh"; then log "PASS main's uninstall.sh == this tree's ($(sha "$T/uninstall.sh"))"
-  else log "FAIL main's uninstall.sh ($(sha "$T/uninstall.sh")) != this tree's ($(sha "$MX_REPO/scripts/uninstall.sh"))"; rc=1; fi
+  if cmp -s "$T/uninstall.sh" "$MX_REPO/scripts/uninstall.sh"; then log "PASS $UNI_TAG's uninstall.sh == this tree's ($(sha "$T/uninstall.sh"), the sha256 get.sh pins)"
+  else log "FAIL $UNI_TAG's uninstall.sh ($(sha "$T/uninstall.sh")) != this tree's ($(sha "$MX_REPO/scripts/uninstall.sh"))"; rc=1; fi
+  # the lines that v0.5.5 and v0.5.6 printed (installs' scrollback, their release notes) still run main's copy
+  OLD_UNI_URL="https://raw.githubusercontent.com/nagisanzenin/INIT-Agent/main/scripts/uninstall.sh"
+  /usr/bin/curl -fsSL "$OLD_UNI_URL" -o "$T/uninstall-main.sh" || { log "FAIL cannot fetch $OLD_UNI_URL"; rc=1; }
+  if cmp -s "$T/uninstall-main.sh" "$MX_REPO/scripts/uninstall.sh"; then log "PASS main's uninstall.sh (what the lines before v0.6.0 run) == this tree's"
+  else log "FAIL main's uninstall.sh ($(sha "$T/uninstall-main.sh")), which the lines before v0.6.0 run, != this tree's"; rc=1; fi
   # v0.5.3 (docs/release-signing.md): the release is signed, and the published get.sh installs it through its own check
   # (the download, ssh-keygen -Y verify, the sha256, the unpack; --unpack-only, in a scratch home, nothing installed)
   for f in SHA256SUMS SHA256SUMS.sig; do
@@ -91,6 +106,8 @@ if [ $PUBLISHED = 1 ]; then
     mkdir -p "$T/assets" && cp "$T/get.sh" "$T/SHA256SUMS" "$T/SHA256SUMS.sig" "$T/assets/"
     grep -q "^[0-9a-f]\{64\}  get.sh\$" "$T/SHA256SUMS" && (cd "$T/assets" && /usr/bin/shasum -a 256 -c --ignore-missing --quiet SHA256SUMS) \
       && log "PASS the published get.sh is listed in the signed SHA256SUMS" || { log "FAIL get.sh is not the one SHA256SUMS lists"; rc=1; }
+    grep -qx "$UNI_SHA  uninstall.sh" "$T/SHA256SUMS" \
+      && log "PASS uninstall.sh is listed in the signed SHA256SUMS with the sha256 get.sh pins" || { log "FAIL the signed SHA256SUMS does not list uninstall.sh as $UNI_SHA"; rc=1; }
     if env -i HOME="$T/h" PATH=/usr/bin:/bin:/usr/sbin:/sbin INIT_APP_DIR="$T/h/app" /bin/sh "$T/get.sh" --unpack-only >"$T/unpack.log" 2>&1 \
       && grep -q '  ok  signature: INIT ' "$T/unpack.log"; then log "PASS the published get.sh verifies and unpacks the release: $(grep '  ok  signature' "$T/unpack.log")"
     else log "FAIL the published get.sh does not verify the release: $(tail -3 "$T/unpack.log" | tr '\n' ' ')"; rc=1; fi
@@ -106,6 +123,8 @@ fi
 [ -x "$T1_PW_HOME/.cargo/bin/rustup" ] || die "no rustup at $T1_PW_HOME/.cargo/bin"
 member() { /usr/bin/tar -xzOf "$1" "$(basename "$1" .tar.gz)/$2"; }
 NV="$(member "$NEW" VERSION | tr -d '\n')"; NVN="${NV%%-*}"
+[ "$UNI_TAG" = "v$NV" ] || die "$GET_NEW pins the uninstaller of $UNI_TAG, not of NEW (v$NV)"
+[ "$(member "$NEW" scripts/uninstall.sh | /usr/bin/shasum -a 256 | cut -d' ' -f1)" = "$UNI_SHA" ] || die "NEW's scripts/uninstall.sh is not the one $GET_NEW pins ($UNI_SHA)"
 case "$(uname -s)/$(uname -m)" in
   Darwin/arm64) TARGET=macos-arm64 ;;
   Linux/x86_64) TARGET=linux-x86_64 ;;
@@ -128,6 +147,7 @@ mkdir -p "$MX_DIR" "$MX_CACHE"
 W="$MX_DIR/w"; mkdir -p "$W"
 STEPS="$W/steps.jsonl"; : >"$STEPS"
 cp "$MX_REPO/scripts/uninstall.sh" "$W/uninstall.sh"   # a path without spaces, for the substituted command
+{ cat "$W/uninstall.sh"; echo 'echo CHANGED'; } >"$W/uninstall-changed.sh" # v0.6.0: what the pinned line must refuse
 member "$NEW" init-mockllm >"$W/init-mockllm"; chmod 700 "$W/init-mockllm"
 NEW_TUI="$(member "$NEW" init-tui | /usr/bin/shasum -a 256 | cut -d' ' -f1)"
 NEW_ROOT="$(member "$NEW" init-root | /usr/bin/shasum -a 256 | cut -d' ' -f1)"
@@ -225,15 +245,66 @@ first_line() { head -n 1 "$1" | cut -c1-200; }
 # answers. The state is the test home's, in a new terminal on a fresh Mac (v0.5.3): `~/` is the test home, and PATH
 # lacks the bin dir, so a bare `init-agent` does not count (get.sh prints `~/.local/bin/init-agent …`).
 printed_commands_exist() { # LOG
-  /usr/bin/python3 -I - "$1" "/usr/bin:/bin:/usr/sbin:/sbin" "$H" <<'PY'
+  /usr/bin/python3 -I - "$1" "/usr/bin:/bin:/usr/sbin:/sbin" "$H" "$UNI_URL" <<'PY'
 import os, re, shlex, subprocess, sys
-text, path, home = open(sys.argv[1]).read(), sys.argv[2].split(":"), sys.argv[3]
+text, path, home, unpublished = open(sys.argv[1]).read(), sys.argv[2].split(":"), sys.argv[3], sys.argv[4]
 lines = [l.strip() for l in text.splitlines() if l.startswith("  ") and l.strip()]
 if not lines:
     print("no command line in the message"); sys.exit(1)
-bad = []
-for l in lines:
-    for part in re.split(r"&&|\|\||\||;", l):
+# v0.6.0: the split is quote-aware (the pinned-uninstaller line is the first printed command with a quoted `;`), and
+# it looks inside: the payload of `bash -c '…'` / `sh -c '…'` and every `$(…)` are checked the same way.
+SHELLS = {"bash", "sh", "zsh", "dash"}
+SEPS = ("&&", "||", ";", "|")
+def scan(s):  # yields (i, depth, kind): each `$(` ("open") and its `)` ("close"), and each char outside quotes and $(…)
+    st, i = [], 0
+    while i < len(s):
+        top = st[-1] if st else None
+        c = s[i]
+        if top == "'":
+            if c == "'": st.pop()
+            i += 1; continue
+        if c == "\\":
+            i += 2; continue
+        if top == '"':
+            if c == '"': st.pop()
+            elif s.startswith("$(", i):
+                yield i, sum(1 for x in st if x == "$("), "open"
+                st.append("$("); i += 2; continue
+            i += 1; continue
+        if c in "'\"":
+            st.append(c); i += 1; continue
+        if s.startswith("$(", i):
+            yield i, sum(1 for x in st if x == "$("), "open"
+            st.append("$("); i += 2; continue
+        if c == ")" and top == "$(":
+            st.pop(); yield i, sum(1 for x in st if x == "$("), "close"; i += 1; continue
+        if not st:
+            yield i, 0, None
+        i += 1
+def split_cmds(s):  # the commands of a line: split on && || ; | outside quotes and $(…)
+    parts, start, skip = [], 0, -1
+    for i, depth, kind in scan(s):
+        if kind or i < skip:
+            continue
+        for sep in SEPS:
+            if s.startswith(sep, i):
+                parts.append(s[start:i]); start = i + len(sep); skip = start; break
+    parts.append(s[start:])
+    return parts
+def substs(s):  # the contents of each top-level $(…) in s
+    out, begin = [], None
+    for i, depth, kind in scan(s):
+        if kind == "open" and depth == 0: begin = i + 2
+        elif kind == "close" and depth == 0 and begin is not None: out.append(s[begin:i]); begin = None
+    return out
+bad, n = [], 0
+def check(s, line, level=0):
+    global n
+    if level > 8:
+        bad.append(f"nested too deep (in: {line})"); return
+    for part in split_cmds(s):
+        for sub in substs(part):
+            check(sub, line, level + 1)
         try:
             w = shlex.split(part)
         except ValueError:
@@ -242,15 +313,32 @@ for l in lines:
             w = w[1:]
         if not w:
             continue
+        if re.fullmatch(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", w[0]):
+            continue  # a command held in a variable (`/bin/bash -p -c "$s"`): its text is checked where it is printed
+        n += 1
         c = home + w[0][1:] if w[0].startswith("~/") else w[0]
         ok = os.access(c, os.X_OK) if "/" in c else any(os.access(os.path.join(d, c), os.X_OK) for d in path)
         if not ok:
-            bad.append(f"{c!r} (in: {l})")
+            bad.append(f"{c!r} (in: {line})")
+        if os.path.basename(c) in SHELLS:
+            for j, a in enumerate(w[1:], 1):
+                if a == "--" or not a.startswith("-"):
+                    break
+                if "c" in a[1:] and not a.startswith("--"):
+                    if j + 1 < len(w):
+                        check(w[j + 1], line, level + 1)
+                    else:
+                        bad.append(f"{c} -c with no command (in: {line})")
+                    break
+for l in lines:
+    check(l, l)
 for u in sorted(set(re.findall(r"https://[^\s\"')]+", text))):  # v0.5.5: the uninstall line ends its URL with `)`
+    if u == unpublished:  # v0.6.0: NEW's own uninstall.sh asset exists from the publish on; --published checks it then
+        continue
     r = subprocess.run(["/usr/bin/curl", "-fsSIL", "-o", "/dev/null", "-w", "%{http_code}", u], capture_output=True, text=True)
     if r.stdout.strip() != "200":
         bad.append(f"{u} answers {r.stdout.strip() or r.returncode}")
-print("; ".join(bad) if bad else f"{len(lines)} command line(s), every command and URL exists")
+print("; ".join(bad) if bad else f"{len(lines)} command line(s), {n} commands, every command and URL exists")
 sys.exit(1 if bad else 0)
 PY
 }
@@ -286,7 +374,7 @@ row_old() { # V DIR
   rc=$(run_get "$T1_DIR/get-plain.log")
   if ver_lt "$v" 0.4.1; then
     [ "$rc" = 1 ] && grep -q "INIT $v is installed" "$T1_DIR/get-plain.log" && grep -q "before 0.4.1 is not supported" "$T1_DIR/get-plain.log" \
-      && grep -qF "$UNI_URL" "$T1_DIR/get-plain.log" && ! grep -q 'init-agent upgrade' "$T1_DIR/get-plain.log" \
+      && grep -qF "$UNI_URL" "$T1_DIR/get-plain.log" && grep -qF " $UNI_SHA " "$T1_DIR/get-plain.log" && ! grep -q 'init-agent upgrade' "$T1_DIR/get-plain.log" \
       && step "get.sh: names $v, prints the uninstall" 1 "$(first_line "$T1_DIR/get-plain.log")" || step "get.sh: names $v, prints the uninstall" 0 "rc $rc: $(cat "$T1_DIR/get-plain.log")"
   elif ver_lt "$v" 0.5.1; then
     # 0.4.1 has no init-agent upgrade, and 0.5.0's runs 0.5.0's own get.sh: both get the one-time safe line (v0.5.1)
@@ -306,13 +394,17 @@ row_old() { # V DIR
     rc=$(run_get "$T1_DIR/get-upgrade.log" --upgrade)
     [ "$rc" = 1 ] && grep -q "before 0.4.1 is not supported" "$T1_DIR/get-upgrade.log" && [ ! -e "$RH/cache/upgrade" ] \
       && step "--upgrade refuses, nothing downloaded" 1 "" || step "--upgrade refuses, nothing downloaded" 0 "rc $rc: $(cat "$T1_DIR/get-upgrade.log")"
-    # v0.5.5: the line keeps the download in memory, `s="$(/usr/bin/curl -q -fsSL <URL>)" && /bin/bash -p -c "$s" …`
-    cmd="$(grep -E '^  (INIT_ROOT_HOME=[^ ]+ )?/bin/bash -p -c .*/usr/bin/curl -q -fsSL [^ ]*uninstall\.sh\)' "$T1_DIR/get-plain.log" | sed 's/^  //')"
+    # v0.5.5: the line keeps the download in memory, `s="$(/usr/bin/curl -q -fsSL <URL>)" && /bin/bash -p -c "$s" …`;
+    # v0.6.0: <URL> is the release's uninstall.sh asset, run only when its sha256 is the pinned one
+    cmd="$(grep -E '^  (INIT_ROOT_HOME=[^ ]+ )?/bin/bash -p -c .*/usr/bin/curl -q -fsSL https://github\.com/[^ ]*/releases/download/v[^ /]*/uninstall\.sh\)" && printf "%s\\n" "\$s" \| /usr/bin/python3 -Ic .* [0-9a-f]{64} .* && /bin/bash -p -c "\$s" uninstall\.sh'"'"'$' "$T1_DIR/get-plain.log" | sed 's/^  //')"
     [ -n "$cmd" ] || step "the uninstall command line" 0 "not found in the message"
     local pat="/usr/bin/curl -q -fsSL $UNI_URL" with="/bin/cat $W/uninstall.sh"
     cmd2="${cmd//"$pat"/$with}"
     [ "$cmd2" != "$cmd" ] || step "substitute the uninstaller's download" 0 "$cmd"
     step "the printed uninstall command, its curl replaced by a copy of this tree's uninstall.sh" 1 "$cmd2"
+    set +e; printf 'uninstall\n' | "${GET_ENV[@]}" /bin/bash -c "${cmd//"$pat"//bin/cat $W/uninstall-changed.sh}" >"$T1_DIR/uninstall-0.log" 2>&1; rc=$?; set -e
+    [ "$rc" != 0 ] && grep -q ': nothing ran$' "$T1_DIR/uninstall-0.log" && ! grep -q 'Type uninstall' "$T1_DIR/uninstall-0.log" && [ -d "$RH" ] && [ -d "$IH" ] \
+      && step "the printed uninstall command refuses a changed uninstaller; nothing ran" 1 "" || step "the printed uninstall command refuses a changed uninstaller; nothing ran" 0 "rc $rc: $(cat "$T1_DIR/uninstall-0.log")"
     set +e; printf 'uninstall\n' | "${GET_ENV[@]}" /bin/bash -c "$cmd2" >"$T1_DIR/uninstall-1.log" 2>&1; rc=$?; set -e
     [ "$rc" != 0 ] && grep -q 'still running without the service' "$T1_DIR/uninstall-1.log" && [ -d "$RH" ] && [ -d "$IH" ] \
       && step "uninstall refuses while the Root runs; nothing moved" 1 "" || step "uninstall refuses while the Root runs; nothing moved" 0 "rc $rc: $(cat "$T1_DIR/uninstall-1.log")"

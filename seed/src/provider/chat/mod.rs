@@ -1,39 +1,41 @@
-//! DeepSeek Chat Completions adapter (body/provider.md §3.8.1): request bytes, stream decoder,
-//! finish-reason and usage mapping, error classification, and the foreign-turn flatten fallback
-//! (§3.10). Also serves `mock` (`mock-frontier-1` speaks the DeepSeek wire format).
+//! The Chat Completions codec (body/provider.md §3.8.1; providers-v2 §3.3.6): request bytes, stream
+//! decoder, finish-reason and usage mapping, error classification, and the foreign-turn flatten
+//! fallback (§3.10). DeepSeek first; every Chat server goes through it, adjusted by its dialect row
+//! (`dialects`): where reasoning travels, call-id rules, constant `extra` objects, think-tag splitting,
+//! the output-limit field, usage and overflow wording.
+
+pub mod dialects;
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
+use dialects::{FinishMeaning, Undocumented};
+use super::dialect::{ChatDialect, EffortParam, ReasoningField, Toggle};
 use super::http::HttpRequest;
 use super::sse::SseEvent;
-use super::{
-    Decoder, Prompt, Provider, base_kind, effort_wire, handoff, jstr, ju64, mentions_overflow,
-};
+use super::{Decoder, Prompt, Provider, base_kind, handoff, jstr, ju64, mentions_overflow};
 use crate::log::icj;
 use crate::model::{
     Api, AssistantMessage, ContentBlock, ErrorKind, Message, ModelInfo, Origin, ProviderError,
-    StopReason, StreamEvent, Thinking, ToolCall, ToolResult, Usage,
+    Replay, StopReason, StreamEvent, Thinking, ToolCall, ToolResult, Usage,
 };
 
-/// The proxy path: `/<provider id>/chat/completions` (`mock` is routed by the proxy in test mode).
-pub fn path(info: &ModelInfo) -> String {
-    format!("/{}/chat/completions", info.provider)
-}
-
-pub struct DeepSeek {
+pub struct Chat {
     info: &'static ModelInfo,
+    d: &'static ChatDialect,
 }
 
-impl DeepSeek {
-    pub fn new(info: &'static ModelInfo) -> Self {
-        DeepSeek { info }
+impl Chat {
+    pub fn new(info: &'static ModelInfo, d: &'static ChatDialect) -> Self {
+        Chat { info, d }
     }
 }
 
-/// The fallback causes recorded for the loop's `error` event, in the order they are tried.
-/// First: add `"reasoning_content": ""` to every assistant message without it and keep the tool
+/// The fallback causes recorded for the loop's `error` event, in the order they are tried, for every
+/// model whose reasoning is mandatory with tools in a plain field (providers-v2 §3.3.8 rule 3; the
+/// cause names keep DeepSeek's, where they were found). First: add `"reasoning_content": ""` (the
+/// dialect's field) to every assistant message without it and keep the tool
 /// calls (live V-DS-3, 2026-10-20: DeepSeek accepts a foreign tool turn with an empty
 /// `reasoning_content`, and the model then uses the foreign tool result as given). The request
 /// builders already send `""` on every assistant message without thinking (provider.md §3.8.1),
@@ -43,7 +45,7 @@ pub const EMPTY_REASONING_CAUSE: &str = "deepseek_empty_reasoning_foreign_turns"
 /// accepted but the model re-runs the flattened tool call (V-DS-3b), so it is the last resort.
 pub const FLATTEN_CAUSE: &str = "deepseek_flatten_foreign_turns";
 
-impl Provider for DeepSeek {
+impl Provider for Chat {
     fn info(&self) -> &ModelInfo {
         self.info
     }
@@ -54,14 +56,16 @@ impl Provider for DeepSeek {
 
     fn wire(&self, body: Vec<u8>) -> HttpRequest {
         HttpRequest {
-            path: path(self.info),
+            path: self.info.route.into(),
             headers: Vec::new(),
             body,
         }
     }
 
     fn decoder(&self) -> Box<dyn Decoder> {
-        Box::new(DsDecoder::new(self.info.provider, self.info.id))
+        let mut d = ChatDecoder::new(self.info.provider, self.info.id);
+        d.dialect = self.d;
+        Box::new(d)
     }
 
     fn classify(
@@ -71,8 +75,10 @@ impl Provider for DeepSeek {
         _body: Option<&Value>,
         message: &str,
     ) -> ErrorKind {
+        let lower = message.to_ascii_lowercase();
+        let dialect_says = self.d.overflow.iter().any(|p| lower.contains(p));
         match status {
-            400 | 422 if mentions_overflow(message) => ErrorKind::ContextOverflow,
+            400 | 422 if mentions_overflow(message) || dialect_says => ErrorKind::ContextOverflow,
             s => base_kind(s),
         }
     }
@@ -87,10 +93,12 @@ impl Provider for DeepSeek {
         err: &ProviderError,
         used: &[&'static str],
     ) -> Option<(HttpRequest, &'static str)> {
-        // Generic OpenAI-compatible/local servers must never receive DeepSeek recovery fields.
-        if !matches!(self.info.provider, "deepseek" | "mock") {
+        // Only where the reasoning field is mandatory: a server that takes no reasoning back
+        // (`generic`) must never receive these recovery fields.
+        if self.info.replay != Replay::MandatoryWithTools {
             return None;
         }
+        let field = self.d.reasoning_out.key()?;
         let is_400 = matches!(
             err,
             ProviderError::Http {
@@ -103,29 +111,29 @@ impl Provider for DeepSeek {
             return None;
         }
         if !used.contains(&EMPTY_REASONING_CAUSE)
-            && let Some(body) = add_empty_reasoning(&req.body)
+            && let Some(body) = add_empty_reasoning(&req.body, field)
         {
             return Some((self.wire(body), EMPTY_REASONING_CAUSE));
         }
         if used.contains(&FLATTEN_CAUSE) {
             return None;
         }
-        let body = flatten_foreign(&req.body)?;
+        let body = flatten_foreign(&req.body, field)?;
         Some((self.wire(body), FLATTEN_CAUSE))
     }
 }
 
-/// The first fallback: `"reasoning_content": ""` on every assistant message that has none, every
-/// other byte kept (the tool calls stay structured). None when every assistant message has one.
-pub fn add_empty_reasoning(body: &[u8]) -> Option<Vec<u8>> {
+/// The first fallback: `"<field>": ""` on every assistant message that has none, every other byte
+/// kept (the tool calls stay structured). None when every assistant message has one.
+pub fn add_empty_reasoning(body: &[u8], field: &str) -> Option<Vec<u8>> {
     let mut v: Value = serde_json::from_slice(body).ok()?;
     let mut changed = false;
     for m in v.get_mut("messages")?.as_array_mut()? {
         if m.get("role").and_then(Value::as_str) == Some("assistant")
-            && m.get("reasoning_content").is_none()
+            && m.get(field).is_none()
             && let Some(o) = m.as_object_mut()
         {
-            o.insert("reasoning_content".into(), Value::String(String::new()));
+            o.insert(field.into(), Value::String(String::new()));
             changed = true;
         }
     }
@@ -179,49 +187,108 @@ fn content(blocks: &[ContentBlock], sep: &str, info: &ModelInfo) -> Value {
 }
 
 /// One `Message` → its Chat Completions wire messages (provider.md §3.8.1 field rules).
-pub fn wire_messages(m: &Message, info: &ModelInfo) -> Vec<Value> {
+pub fn wire_messages(m: &Message, info: &ModelInfo, d: &ChatDialect) -> Vec<Value> {
     match m {
         Message::User { content: c } => vec![json!({"content": content(c, "\n\n", info), "role": "user"})],
         Message::Note { text } => vec![json!({"content": text, "role": "user"})],
         Message::Assistant(a) => {
             let mut text = String::new();
-            let mut reasoning: Option<String> = None;
+            let mut own = OwnReasoning::default();
             let mut calls = Vec::new();
             for b in &a.content {
                 match b {
                     ContentBlock::Text { text: t } => text.push_str(t),
                     ContentBlock::Thinking(t) if t.provider == info.provider && t.model == info.id => {
-                        reasoning.get_or_insert_with(String::new).push_str(&t.text);
+                        own.add(&t.text, t.native.as_ref());
                     }
                     ContentBlock::ToolCall(c) => {
                         let args = match (&c.raw_arguments, info.cache.replay_raw_arguments) {
                             (Some(r), true) => r.clone(),
                             _ => icj::to_string(&Value::Object(c.input.clone())).unwrap_or_default(),
                         };
-                        calls.push(json!({"function": {"arguments": args, "name": c.name}, "id": c.id, "type": "function"}));
+                        calls.push(tool_call(d, &c.id, &c.name, args));
                     }
                     _ => {} // foreign thinking, images, opaque blocks: not on this wire
                 }
             }
-            let mut o = Map::new();
-            o.insert("content".into(), text.into());
-            o.insert("role".into(), "assistant".into());
-            // Required on every assistant message in tool mode: "" when the message has none of
-            // this model's thinking (a pause before the first token, an empty-reasoning reply, a
-            // foreign turn; live V-DS-3). Generic Chat servers have it removed in `build_body`.
-            o.insert("reasoning_content".into(), reasoning.unwrap_or_default().into());
-            if !calls.is_empty() {
-                o.insert("tool_calls".into(), Value::Array(calls));
-            }
-            vec![Value::Object(o)]
+            vec![assistant_message(d, text, own, calls)]
         }
         Message::ToolResults(rs) => rs
             .iter()
-            .map(|r: &ToolResult| {
-                json!({"content": content(&r.content, "\n", info), "role": "tool", "tool_call_id": r.call_id})
-            })
+            .map(|r: &ToolResult| tool_message(d, &r.call_id, content(&r.content, "\n", info)))
             .collect(),
     }
+}
+
+/// This model's own reasoning on one assistant message, as the decoder stored it: the text, and the
+/// native `reasoning_details` array where the carrier has one (OpenRouter).
+#[derive(Debug, Default)]
+pub struct OwnReasoning {
+    pub text: Option<String>,
+    pub details: Vec<Value>,
+}
+
+impl OwnReasoning {
+    pub fn add(&mut self, text: &str, native: Option<&Value>) {
+        self.text.get_or_insert_with(String::new).push_str(text);
+        if let Some(Value::Array(d)) = native {
+            self.details.extend(d.iter().cloned());
+        }
+    }
+}
+
+/// One tool call object, its id under the dialect's rule.
+pub fn tool_call(d: &ChatDialect, id: &str, name: &str, args: String) -> Value {
+    json!({"function": {"arguments": args, "name": name}, "id": d.call_ids.apply(id), "type": "function"})
+}
+
+/// One tool result message, its id under the dialect's rule.
+pub fn tool_message(d: &ChatDialect, call_id: &str, content: Value) -> Value {
+    json!({"content": content, "role": "tool", "tool_call_id": d.call_ids.apply(call_id)})
+}
+
+/// An assistant message with this model's reasoning where the dialect replays it (shared by both Chat
+/// renderers): a plain field (`""` when there is none and the dialect wants the field anyway; live
+/// V-DS-3: DeepSeek refuses a tool-mode message without it), OpenRouter's `reasoning_details`, or
+/// Mistral's thinking chunk ahead of the text.
+pub fn assistant_message(d: &ChatDialect, text: String, own: OwnReasoning, calls: Vec<Value>) -> Value {
+    let mut o = Map::new();
+    let mut content = Value::String(text.clone());
+    match d.reasoning_out {
+        ReasoningField::ThinkChunks => {
+            if let Some(r) = own.text.filter(|r| !r.is_empty()) {
+                let mut chunks = vec![json!({"thinking": [{"text": r, "type": "text"}], "type": "thinking"})];
+                if !text.is_empty() {
+                    chunks.push(json!({"text": text, "type": "text"}));
+                }
+                content = Value::Array(chunks);
+            }
+        }
+        ReasoningField::Details => {
+            if !own.details.is_empty() {
+                o.insert("reasoning_details".into(), Value::Array(own.details));
+            }
+        }
+        out => {
+            if let Some(field) = out.key() {
+                match own.text {
+                    Some(r) => {
+                        o.insert(field.into(), r.into());
+                    }
+                    None if d.empty_reasoning => {
+                        o.insert(field.into(), String::new().into());
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    o.insert("content".into(), content);
+    o.insert("role".into(), "assistant".into());
+    if !calls.is_empty() {
+        o.insert("tool_calls".into(), Value::Array(calls));
+    }
+    Value::Object(o)
 }
 
 pub fn chat_tool(name: &str, description: &str, parameters: &Value) -> Value {
@@ -231,51 +298,97 @@ pub fn chat_tool(name: &str, description: &str, parameters: &Value) -> Value {
 /// The full request body (ICJ bytes). The handoff filter is applied here too (it is idempotent),
 /// so a caller cannot replay foreign thinking by mistake.
 pub fn build_body(p: &Prompt, info: &ModelInfo) -> Result<Vec<u8>, ProviderError> {
+    let d = info
+        .dialect
+        .chat()
+        .ok_or_else(|| proto("not a Chat Completions model"))?;
     let msgs = handoff::filter(p.messages, info);
     let mut messages =
         vec![json!({"content": format!("{}\n{}", p.head.core, p.head.self_), "role": "system"})];
     for m in &msgs {
-        messages.extend(wire_messages(m, info));
+        messages.extend(wire_messages(m, info, d));
     }
     let tools: Vec<Value> = p
         .tools
         .iter()
         .map(|t| chat_tool(&t.name, &t.description, &t.input_schema))
         .collect();
-    let mut body = json!({
-        "max_tokens": super::models::request_tokens(info.provider, info.id, p.max_tokens),
-        "messages": messages,
-        "model": info.id,
-        "reasoning_effort": effort_wire(Api::ChatCompletions, p.effort),
-        "stream": true,
-        "thinking": {"type": "enabled"},
-        "tools": tools,
-    });
-    if !matches!(info.provider, "deepseek" | "mock") {
-        let fields = body.as_object_mut().expect("request is an object");
-        fields.remove("reasoning_effort");
-        fields.remove("thinking");
-        // Standard Chat streaming reports usage in a final empty-choices chunk only
-        // when requested. Keep missing usage unknown in Root if a server omits it.
-        if super::models::chat_stream_usage(info.provider, info.id) {
-            fields.insert("stream_options".into(), json!({"include_usage": true}));
+    let mut body = params(
+        d,
+        info.effort.wire(p.effort),
+        super::models::chat_stream_usage(info.provider, info.id),
+        info.extra,
+    );
+    body.insert(
+        d.max_tokens_field.into(),
+        super::models::request_tokens(info.provider, info.id, p.max_tokens).into(),
+    );
+    body.insert("messages".into(), messages.into());
+    body.insert("model".into(), info.id.into());
+    body.insert("stream".into(), true.into());
+    body.insert("tools".into(), tools.into());
+    icj::to_vec(&Value::Object(body)).map_err(|e| ProviderError::Protocol(format!("request: {e}")))
+}
+
+/// The request fields a dialect adds (the context's renderer sends the same ones): DeepSeek's
+/// thinking toggle and the effort, the standard usage request (a server then reports usage in a final
+/// empty-choices chunk; without it the Root books an estimate), `parallel_tool_calls`, the dialect's
+/// constant `extra` object and the model's (`ModelInfo::extra`, e.g. OpenRouter's routing object).
+/// `stream_usage` is the model descriptor's `chat_stream_usage` (default true), for servers that reject
+/// `stream_options`.
+pub fn params(
+    d: &ChatDialect,
+    effort: Option<&str>,
+    stream_usage: bool,
+    model_extra: &str,
+) -> Map<String, Value> {
+    let mut m = Map::new();
+    if d.thinking_toggle == Toggle::DeepSeekObject {
+        m.insert("thinking".into(), json!({"type": "enabled"}));
+    }
+    match (d.effort_param, effort) {
+        (EffortParam::ReasoningEffort, Some(e)) => {
+            m.insert("reasoning_effort".into(), e.into());
         }
-        for message in fields.get_mut("messages").and_then(Value::as_array_mut).expect("messages is an array") {
-            if let Some(message) = message.as_object_mut() {
-                message.remove("reasoning_content");
+        (EffortParam::OpenRouterReasoning, Some(e)) => {
+            m.insert("reasoning".into(), json!({ "effort": e }));
+        }
+        _ => {}
+    }
+    if d.include_usage && stream_usage {
+        m.insert("stream_options".into(), json!({"include_usage": true}));
+    }
+    if let Some(v) = d.parallel_tool_calls {
+        m.insert("parallel_tool_calls".into(), v.into());
+    }
+    for extra in [d.extra, model_extra] {
+        if let Ok(Value::Object(x)) = serde_json::from_str::<Value>(extra) {
+            merge(&mut m, x);
+        }
+    }
+    m
+}
+
+/// Merges `from` into `into`, objects key by key (so a dialect's constant and a model's object can
+/// both add to `reasoning` or `provider`), anything else replaced.
+fn merge(into: &mut Map<String, Value>, from: Map<String, Value>) {
+    for (k, v) in from {
+        match (into.get_mut(&k), v) {
+            (Some(Value::Object(a)), Value::Object(b)) => merge(a, b),
+            (_, v) => {
+                into.insert(k, v);
             }
         }
     }
-    icj::to_vec(&body).map_err(|e| ProviderError::Protocol(format!("request: {e}")))
 }
 
-/// §3.10 flatten: every assistant turn with `tool_calls` and no (or an empty) `reasoning_content`
-/// becomes one text message (`[called <name> <arguments>]` per call), and its tool results become user
-/// messages `[result of <name> (<id>)]\n<content>`. Every assistant message that lacks
-/// `reasoning_content` gets `"reasoning_content": ""` (deviation: DeepSeek requires the field on
-/// every assistant message in tool mode, so a bare flattened turn would 400 again). None when there
-/// is nothing to change.
-pub fn flatten_foreign(body: &[u8]) -> Option<Vec<u8>> {
+/// §3.10 flatten: every assistant turn with `tool_calls` and no (or an empty) reasoning `field`
+/// (DeepSeek's `reasoning_content`) becomes one text message (`[called <name> <arguments>]` per call),
+/// and its tool results become user messages `[result of <name> (<id>)]\n<content>`. Every assistant
+/// message that lacks the field gets it as `""` (deviation: DeepSeek requires the field on every
+/// assistant message in tool mode, so a bare flattened turn would 400 again). None when there is
+/// nothing to change.
+pub fn flatten_foreign(body: &[u8], field: &str) -> Option<Vec<u8>> {
     let mut v: Value = serde_json::from_slice(body).ok()?;
     let msgs = v.get_mut("messages")?.as_array_mut()?;
     let mut out = Vec::with_capacity(msgs.len());
@@ -285,7 +398,7 @@ pub fn flatten_foreign(body: &[u8]) -> Option<Vec<u8>> {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "assistant"
             && m.get("tool_calls").is_some()
-            && m.get("reasoning_content")
+            && m.get(field)
                 .and_then(Value::as_str)
                 .is_none_or(str::is_empty)
         {
@@ -304,9 +417,9 @@ pub fn flatten_foreign(body: &[u8]) -> Option<Vec<u8>> {
                 lines.push(format!("[called {name} {args}]"));
                 names.insert(id, name);
             }
-            out.push(
-                json!({"content": lines.join("\n"), "reasoning_content": "", "role": "assistant"}),
-            );
+            let mut flat = json!({"content": lines.join("\n"), "role": "assistant"});
+            flat[field] = Value::String(String::new());
+            out.push(flat);
             changed = true;
         } else if role == "tool" && names.contains_key(jstr(&m, "/tool_call_id").unwrap_or("")) {
             let id = jstr(&m, "/tool_call_id").unwrap_or("").to_string();
@@ -321,9 +434,9 @@ pub fn flatten_foreign(body: &[u8]) -> Option<Vec<u8>> {
                 other => Value::String(format!("{tag}\n{other}")),
             };
             out.push(json!({"content": c, "role": "user"}));
-        } else if role == "assistant" && m.get("reasoning_content").is_none() {
+        } else if role == "assistant" && m.get(field).is_none() {
             let mut m = m;
-            m["reasoning_content"] = Value::String(String::new());
+            m[field] = Value::String(String::new());
             out.push(m);
             changed = true;
         } else {
@@ -348,7 +461,7 @@ struct PartialCall {
     args: String,
 }
 
-pub struct DsDecoder {
+pub struct ChatDecoder {
     provider: String,
     model: String,
     id: Option<String>,
@@ -359,13 +472,103 @@ pub struct DsDecoder {
     usage: Option<Usage>,
     done: bool,
     ready_sent: bool,
+    /// The dialect: where reasoning arrives, think tags, synthesized call ids.
+    pub dialect: &'static ChatDialect,
+    /// OpenRouter `reasoning_details` entries, in order (replayed whole).
+    details: Vec<Value>,
+    /// The inline `<think>` splitter's state (think-tag dialects).
+    tags: ThinkTags,
+    /// Wire `index` → the call it now continues, after a split (`SPLIT_BASE`; REV-D P-4).
+    alias: BTreeMap<u32, u32>,
+    splits: u32,
 }
 
-impl DsDecoder {
+/// Keys of calls split off a reused `index` (REV-D P-4): above any wire index, so they sort after the calls the
+/// server indexed and in the order they arrived.
+const SPLIT_BASE: u32 = 1 << 24;
+
+/// Splits a leading `<think>…</think>` out of streamed content, across any delta boundaries.
+#[derive(Debug, Default)]
+struct ThinkTags {
+    state: TagState,
+    /// Bytes held back because they may be the start of a tag.
+    held: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum TagState {
+    /// Nothing but whitespace seen yet: the content may still open with `<think>`.
+    #[default]
+    Start,
+    Inside,
+    After,
+}
+
+const OPEN: &str = "<think>";
+const CLOSE: &str = "</think>";
+
+impl ThinkTags {
+    /// Feeds one content delta; returns (reasoning, text) to emit now.
+    fn feed(&mut self, c: &str) -> (String, String) {
+        let (mut reasoning, mut text) = (String::new(), String::new());
+        self.held.push_str(c);
+        loop {
+            match self.state {
+                TagState::Start => {
+                    let t = self.held.trim_start();
+                    if let Some(rest) = t.strip_prefix(OPEN) {
+                        self.held = rest.to_string();
+                        self.state = TagState::Inside;
+                    } else if OPEN.starts_with(t) {
+                        return (reasoning, text); // maybe a tag still arriving
+                    } else {
+                        text.push_str(&std::mem::take(&mut self.held));
+                        self.state = TagState::After;
+                    }
+                }
+                TagState::Inside => {
+                    if let Some(i) = self.held.find(CLOSE) {
+                        reasoning.push_str(&self.held[..i]);
+                        self.held = self.held[i + CLOSE.len()..].to_string();
+                        self.state = TagState::After;
+                    } else {
+                        // Keep a tail that may be the start of the closing tag.
+                        let keep = (1..CLOSE.len())
+                            .rev()
+                            .find(|&k| self.held.ends_with(&CLOSE[..k]))
+                            .unwrap_or(0);
+                        let cut = self.held.len() - keep;
+                        reasoning.push_str(&self.held[..cut]);
+                        self.held = self.held[cut..].to_string();
+                        return (reasoning, text);
+                    }
+                }
+                TagState::After => {
+                    text.push_str(&std::mem::take(&mut self.held));
+                    return (reasoning, text);
+                }
+            }
+        }
+    }
+
+    /// The stream ended: what is still held back.
+    fn flush(&mut self) -> (String, String) {
+        let held = std::mem::take(&mut self.held);
+        match self.state {
+            TagState::Inside => (held, String::new()),
+            _ => (String::new(), held),
+        }
+    }
+}
+
+impl ChatDecoder {
     pub fn new(provider: &str, model: &str) -> Self {
-        DsDecoder {
+        ChatDecoder {
             provider: provider.into(),
             model: model.into(),
+            dialect: &dialects::DEEPSEEK,
+            details: Vec::new(),
+            tags: ThinkTags::default(),
             id: None,
             reasoning: String::new(),
             text: String::new(),
@@ -374,6 +577,8 @@ impl DsDecoder {
             usage: None,
             done: false,
             ready_sent: false,
+            alias: BTreeMap::new(),
+            splits: 0,
         }
     }
 
@@ -388,12 +593,12 @@ impl DsDecoder {
 
     fn head_blocks(&self) -> Vec<ContentBlock> {
         let mut c = Vec::new();
-        if !self.reasoning.is_empty() {
+        if !self.reasoning.is_empty() || !self.details.is_empty() {
             c.push(ContentBlock::Thinking(Thinking {
                 provider: self.provider.clone(),
                 model: self.model.clone(),
                 text: self.reasoning.clone(),
-                native: None,
+                native: (!self.details.is_empty()).then(|| Value::Array(self.details.clone())),
             }));
         }
         if !self.text.is_empty() {
@@ -402,6 +607,37 @@ impl DsDecoder {
             });
         }
         c
+    }
+
+    /// Calls the server sent without an id get a deterministic one (§3.3.9 `synth_call_ids`): the
+    /// index and a digest of the response, so a replay of the same response gets the same ids.
+    fn fill_ids(&mut self) {
+        if !self.dialect.synth_call_ids {
+            return;
+        }
+        let seed = format!("{}\n{}\n{}", self.id.as_deref().unwrap_or(""), self.reasoning, self.text);
+        for (i, p) in self.calls.iter_mut() {
+            if p.id.is_empty() {
+                let d = crate::sha256::digest(format!("{seed}\n{i}\n{}\n{}", p.name, p.args).as_bytes());
+                p.id = format!("call_{i}_{}", &crate::sha256::hex(&d)[..12]);
+            }
+        }
+    }
+
+    /// One reasoning delta: kept and shown.
+    fn think(&mut self, r: &str, out: &mut Vec<StreamEvent>) {
+        if !r.is_empty() {
+            self.reasoning.push_str(r);
+            out.push(StreamEvent::ThinkingDelta(r.to_string()));
+        }
+    }
+
+    /// One text delta: kept and shown.
+    fn say(&mut self, t: &str, out: &mut Vec<StreamEvent>) {
+        if !t.is_empty() {
+            self.text.push_str(t);
+            out.push(StreamEvent::TextDelta(t.to_string()));
+        }
     }
 
     fn call(p: &PartialCall) -> ToolCall {
@@ -414,7 +650,8 @@ impl DsDecoder {
     }
 }
 
-/// DeepSeek `usage` → `Usage` (provider.md §3.8.1 usage table).
+/// Chat Completions `usage` → `Usage` (provider.md §3.8.1 usage table; providers-v2 §3.3.10): DeepSeek's
+/// hit tokens, else `prompt_tokens_details.cached_tokens`; `prompt_tokens` counts all prompt tokens.
 pub fn map_usage(u: &Value) -> Usage {
     let cache_read = match u.get("prompt_cache_hit_tokens").and_then(Value::as_u64) {
         Some(n) => n,
@@ -423,7 +660,8 @@ pub fn map_usage(u: &Value) -> Usage {
     Usage {
         input: ju64(u, "/prompt_tokens"),
         cache_read,
-        cache_write: 0,
+        // Kimi and OpenRouter report writes apart (W-B-10, W-B-39); the others have none.
+        cache_write: ju64(u, "/prompt_tokens_details/cache_write_tokens"),
         output: ju64(u, "/completion_tokens"),
         reasoning: ju64(u, "/completion_tokens_details/reasoning_tokens"),
     }
@@ -432,6 +670,10 @@ pub fn map_usage(u: &Value) -> Usage {
 fn proto(m: impl Into<String>) -> ProviderError {
     ProviderError::Protocol(m.into())
 }
+
+/// OpenAI's `finish_reason` enum (its OpenAPI document, `CreateChatCompletionStreamResponse`), shared by every
+/// dialect; a dialect's own values are in its row (`ChatDialect::finish_reasons`).
+const OPENAI_FINISH: [&str; 5] = ["stop", "length", "tool_calls", "content_filter", "function_call"];
 
 /// Sets a first-value field: Protocol when a later chunk carries a different non-empty value.
 fn first_value(slot: &mut String, v: Option<&str>, what: &str) -> Result<(), ProviderError> {
@@ -448,13 +690,16 @@ fn first_value(slot: &mut String, v: Option<&str>, what: &str) -> Result<(), Pro
     }
 }
 
-impl Decoder for DsDecoder {
+impl Decoder for ChatDecoder {
     fn feed(&mut self, ev: &SseEvent, out: &mut Vec<StreamEvent>) -> Result<(), ProviderError> {
         if self.done {
             return Err(proto("event after [DONE]"));
         }
         if ev.data.trim() == "[DONE]" {
             self.done = true;
+            let (r, t) = self.tags.flush();
+            self.think(&r, out);
+            self.say(&t, out);
             return Ok(());
         }
         let v: Value =
@@ -480,33 +725,68 @@ impl Decoder for DsDecoder {
         if let Some(choice) = choices.first() {
             let delta = choice.get("delta").filter(|d| d.is_object());
             if let Some(d) = delta {
-                if let Some(r) = d
-                    .get("reasoning_content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                let keys = self.dialect.reasoning_in.stream_keys();
+                if let Some(r) = keys
+                    .iter()
+                    .find_map(|k| d.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
                 {
-                    self.reasoning.push_str(r);
-                    out.push(StreamEvent::ThinkingDelta(r.to_string()));
+                    self.think(r, out);
                 }
-                if let Some(c) = d
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                if let Some(ds) = d.get("reasoning_details").and_then(Value::as_array)
+                    && self.dialect.reasoning_in == ReasoningField::Details
                 {
-                    self.text.push_str(c);
-                    out.push(StreamEvent::TextDelta(c.to_string()));
+                    self.details.extend(ds.iter().cloned());
+                }
+                match d.get("content") {
+                    Some(Value::String(c)) if self.dialect.think_tags => {
+                        let (r, t) = self.tags.feed(c);
+                        self.think(&r, out);
+                        self.say(&t, out);
+                    }
+                    Some(Value::String(c)) => self.say(c, out),
+                    // Mistral with reasoning on: a list of chunks (W-B-36).
+                    Some(Value::Array(chunks)) => {
+                        for ch in chunks {
+                            match ch.get("type").and_then(Value::as_str) {
+                                Some("thinking") => {
+                                    for t in ch.get("thinking").and_then(Value::as_array).into_iter().flatten() {
+                                        self.think(jstr(t, "/text").unwrap_or(""), out);
+                                    }
+                                }
+                                Some("text") => self.say(jstr(ch, "/text").unwrap_or(""), out),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 match d.get("tool_calls") {
                     None | Some(Value::Null) => {}
                     Some(Value::Array(tcs)) => {
                         for tc in tcs {
-                            let index = tc
+                            let wire = tc
                                 .get("index")
                                 .and_then(Value::as_u64)
                                 .and_then(|i| u32::try_from(i).ok())
+                                .filter(|i| *i < SPLIT_BASE)
                                 .ok_or_else(|| proto("tool call delta without index"))?;
+                            let mut index = self.alias.get(&wire).copied().unwrap_or(wire);
+                            let id = jstr(tc, "/id").filter(|x| !x.is_empty());
+                            // REV-D P-4: some local servers send every parallel call whole, each on `index` 0 with its
+                            // own id. On the dialects that may (`synth_call_ids`), a new id on an index whose call
+                            // already has an id and a name starts the next call; elsewhere it stays a protocol error.
+                            if self.dialect.synth_call_ids
+                                && let (Some(p), Some(id)) = (self.calls.get(&index), id)
+                                && !p.id.is_empty()
+                                && !p.name.is_empty()
+                                && p.id != id
+                            {
+                                index = SPLIT_BASE + self.splits;
+                                self.splits += 1;
+                                self.alias.insert(wire, index);
+                            }
                             let p = self.calls.entry(index).or_default();
-                            first_value(&mut p.id, jstr(tc, "/id"), "id")?;
+                            first_value(&mut p.id, id, "id")?;
                             first_value(&mut p.name, jstr(tc, "/function/name"), "name")?;
                             if let Some(a) = jstr(tc, "/function/arguments") {
                                 p.args.push_str(a);
@@ -518,6 +798,10 @@ impl Decoder for DsDecoder {
             }
             match choice.get("finish_reason") {
                 None | Some(Value::Null) => {}
+                // Not finished yet (REV-F F-S1): servers that serialise an empty string (or the text "null") on
+                // intermediate chunks, as Gemini's decoder skips FINISH_REASON_UNSPECIFIED. A stream that never sends
+                // a real reason stays a protocol error at [DONE].
+                Some(Value::String(f)) if f.is_empty() || f == "null" => {}
                 Some(Value::String(f)) => {
                     match f.as_str() {
                         "insufficient_system_resource" => {
@@ -534,7 +818,43 @@ impl Decoder for DsDecoder {
                         }
                         _ => {}
                     }
+                    let known = OPENAI_FINISH.contains(&f.as_str());
+                    match self.dialect.finish_meaning(f) {
+                        Some(FinishMeaning::ServerError) if !known => {
+                            return Err(ProviderError::Stream {
+                                kind: ErrorKind::Server,
+                                message: format!("finish_reason {f} (server side)"),
+                            });
+                        }
+                        // A value neither OpenAI nor this dialect's vendor documents: read conservatively by its
+                        // name (REV-F F-S1; `dialects::undocumented`), said once in the session log.
+                        None if !known => {
+                            let reading = dialects::undocumented(f);
+                            if self.finish.as_deref() != Some(f.as_str()) {
+                                let as_ = match reading {
+                                    Undocumented::Failure => "a server failure (retried)",
+                                    Undocumented::Filtered => "a refusal",
+                                    Undocumented::Stop => "\"stop\"",
+                                };
+                                out.push(StreamEvent::Warning {
+                                    code: "unknown_finish_reason",
+                                    detail: format!(
+                                        "finish_reason {f:?} is not documented for dialect {}; read as {as_}",
+                                        self.dialect.id
+                                    ),
+                                });
+                            }
+                            if reading == Undocumented::Failure {
+                                return Err(ProviderError::Stream {
+                                    kind: ErrorKind::Server,
+                                    message: format!("finish_reason {f} (undocumented; read as a server failure)"),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
                     self.finish = Some(f.clone());
+                    self.fill_ids();
                     if !self.ready_sent {
                         self.ready_sent = true;
                         for p in self
@@ -577,16 +897,46 @@ impl Decoder for DsDecoder {
             content.push(ContentBlock::ToolCall(Self::call(p)));
         }
         let has_calls = !self.calls.is_empty();
+        let natural = if has_calls { StopReason::ToolUse } else { StopReason::EndTurn };
         let stop = match finish.as_str() {
-            "tool_calls" if has_calls => StopReason::ToolUse,
-            "tool_calls" => return Err(proto("finish_reason tool_calls without a tool call")),
-            "stop" if has_calls => StopReason::ToolUse,
-            "stop" => StopReason::EndTurn,
+            // `function_call` is OpenAI's deprecated name for the same end (the kernel's tap reads both as ToolUse).
+            "tool_calls" | "function_call" if has_calls => StopReason::ToolUse,
+            "tool_calls" | "function_call" => {
+                return Err(proto(format!("finish_reason {finish} without a tool call")));
+            }
+            "stop" => natural,
             "length" => StopReason::MaxTokens,
             "content_filter" => StopReason::Refusal {
                 category: Some("content_filter".into()),
             },
-            other => return Err(proto(format!("unknown finish_reason {other:?}"))),
+            // The dialect's own values; an undocumented one is read by its name (warned when it arrived, in `feed`):
+            // a failure never gets here (`feed` returned the error), a filter is a refusal, anything else a stop.
+            other => match self.dialect.finish_meaning(other) {
+                None => match dialects::undocumented(other) {
+                    Undocumented::Stop => natural,
+                    Undocumented::Filtered => StopReason::Refusal {
+                        category: Some(other.to_string()),
+                    },
+                    Undocumented::Failure => {
+                        return Err(ProviderError::Stream {
+                            kind: ErrorKind::Server,
+                            message: format!("finish_reason {other} (undocumented; read as a server failure)"),
+                        });
+                    }
+                },
+                Some(FinishMeaning::Stop) => natural,
+                Some(FinishMeaning::Length) => StopReason::MaxTokens,
+                Some(FinishMeaning::ContextWindow) => StopReason::ContextWindow,
+                Some(FinishMeaning::Refusal(c)) => StopReason::Refusal {
+                    category: Some(c.into()),
+                },
+                Some(FinishMeaning::ServerError) => {
+                    return Err(ProviderError::Stream {
+                        kind: ErrorKind::Server,
+                        message: format!("finish_reason {other} (server side)"),
+                    });
+                }
+            },
         };
         Ok(AssistantMessage {
             content,
@@ -621,11 +971,12 @@ impl Decoder for DsDecoder {
 pub(crate) mod tests {
     use super::*;
     use crate::model::{Effort, ToolMeta, ToolSpec};
+    use crate::provider::dialect::{self, Dialect};
     use crate::provider::models;
     use crate::provider::testutil::{decode, fixture};
 
     fn dec() -> Box<dyn Decoder> {
-        Box::new(DsDecoder::new("deepseek", "deepseek-flash"))
+        Box::new(ChatDecoder::new("deepseek", "deepseek-flash"))
     }
 
     fn run(name: &str) -> (Vec<StreamEvent>, Result<AssistantMessage, ProviderError>) {
@@ -811,13 +1162,21 @@ pub(crate) mod tests {
             "data: {\"choices\":[{},{}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"x\"}]}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\"}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b\"}]}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"weird\"}]}\n\ndata: [DONE]\n\n",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"function_call\"}]}\n\ndata: [DONE]\n\n",
             "data: [DONE]\n\n",
         ] {
             let (_, r) = decode(dec(), bad.as_bytes());
             assert!(matches!(r, Err(ProviderError::Protocol(_))), "{bad}: {r:?}");
         }
+        // An undocumented finish_reason is no longer a protocol error (REV-D P-1): `stop`, with a Warning
+        // (dialect_tests.rs `unknown_finish_reason_is_stop_with_a_warning` has the full rule).
+        let (evs, r) = decode(
+            dec(),
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"weird\"}]}\n\ndata: [DONE]\n\n",
+        );
+        assert_eq!(r.unwrap().stop, StopReason::EndTurn);
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Warning { code: "unknown_finish_reason", .. })));
         // "aborted" server-side is retryable Stream{Server}.
         let (_, r) = decode(
             dec(),
@@ -843,7 +1202,7 @@ pub(crate) mod tests {
         let text = String::from_utf8(bytes.clone()).unwrap();
         let last_event = text.rfind("finish_reason\":\"").unwrap();
         let head = &text[..text[..last_event].rfind("data:").unwrap()];
-        let mut d = DsDecoder::new("deepseek", "deepseek-flash");
+        let mut d = ChatDecoder::new("deepseek", "deepseek-flash");
         let mut r = crate::provider::sse::SseReader::new(head.as_bytes());
         let mut out = Vec::new();
         while let Some(ev) = r.next_event().unwrap() {
@@ -974,6 +1333,9 @@ pub(crate) mod tests {
         let mut info = models::lookup("deepseek", "deepseek-flash").unwrap().clone();
         info.provider = "local";
         info.id = "custom-model";
+        info.route = "/local/chat/completions";
+        info.dialect = Dialect::Chat(&dialect::GENERIC);
+        info.replay = Replay::None;
         let ts = tools();
         let msgs = six();
         let p = prompt(&msgs, &ts);
@@ -984,8 +1346,8 @@ pub(crate) mod tests {
         assert!(body.get("reasoning_effort").is_none());
         assert!(body["messages"].as_array().unwrap().iter().all(|m| m.get("reasoning_content").is_none()));
         assert!(body["messages"].as_array().unwrap().iter().any(|m| m.get("tool_calls").is_some()));
-        assert_eq!(path(&info), "/local/chat/completions");
-        let provider = DeepSeek::new(Box::leak(Box::new(info)));
+        let provider = Chat::new(Box::leak(Box::new(info)), &dialect::GENERIC);
+        assert_eq!(provider.wire(Vec::new()).path, "/local/chat/completions");
         let req = provider.wire(icj::to_vec(&body).unwrap());
         let err = ProviderError::Http {
             status: 400, kind: ErrorKind::InvalidRequest, message: "unsupported parameter".into(),
@@ -996,7 +1358,7 @@ pub(crate) mod tests {
 
     #[test]
     fn generic_chat_usage_only_tail_preserves_tool_call_and_totals() {
-        let mut decoder = DsDecoder::new("local", "custom-model");
+        let mut decoder = ChatDecoder::new("local", "custom-model");
         let mut events = Vec::new();
         for data in [
             json!({"id":"chat-local","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]},"finish_reason":null}],"usage":null}).to_string(),
@@ -1254,7 +1616,7 @@ pub(crate) mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         // The foreign turn carries `"reasoning_content": ""` from the start (§3.8.1).
         assert_eq!(v["messages"][2]["reasoning_content"], "");
-        let flat = flatten_foreign(&body).unwrap();
+        let flat = flatten_foreign(&body, "reasoning_content").unwrap();
         let f: Value = serde_json::from_slice(&flat).unwrap();
         assert_eq!(
             f["messages"][2],
@@ -1264,10 +1626,10 @@ pub(crate) mod tests {
             f["messages"][3],
             json!({"content": "[result of bash (toolu_01)]\na\nb", "role": "user"})
         );
-        assert_eq!(flatten_foreign(&flat), None);
-        assert_eq!(flatten_foreign(&flat), flatten_foreign(&flat)); // deterministic
+        assert_eq!(flatten_foreign(&flat, "reasoning_content"), None);
+        assert_eq!(flatten_foreign(&flat, "reasoning_content"), flatten_foreign(&flat, "reasoning_content")); // deterministic
         // The provider applies it once, on a 400 only.
-        let p = DeepSeek::new(info);
+        let p = Chat::new(info, &dialect::DEEPSEEK);
         let req = p.wire(body);
         let e400 = ProviderError::Http {
             status: 400,
@@ -1347,7 +1709,7 @@ pub(crate) mod tests {
         let ts = tools();
         let built = build_body(&prompt(&msgs, &ts), info).unwrap();
         let body = strip_reasoning(&built);
-        let p = DeepSeek::new(info);
+        let p = Chat::new(info, &dialect::DEEPSEEK);
         let e400 = ProviderError::Http {
             status: 400,
             kind: p.classify(
@@ -1373,15 +1735,48 @@ pub(crate) mod tests {
             .unwrap()
             .remove("reasoning_content");
         assert_eq!(icj::to_vec(&v).unwrap(), body);
-        assert_eq!(add_empty_reasoning(&r1.body), None);
+        assert_eq!(add_empty_reasoning(&r1.body, "reasoning_content"), None);
         assert_eq!(r1.body, built, "the fallback's body is what the builder sends");
         // A second 400 flattens; nothing after that.
         let (r2, c2) = p.fallback(&r1, &e400, &[c1]).unwrap();
         assert_eq!(
             (c2, r2.body.clone()),
-            (FLATTEN_CAUSE, flatten_foreign(&body).unwrap())
+            (FLATTEN_CAUSE, flatten_foreign(&body, "reasoning_content").unwrap())
         );
         assert!(p.fallback(&r2, &e400, &[c1, c2]).is_none());
+    }
+
+    /// CDX-06: the foreign-turn recovery follows the replay rule, not DeepSeek's name (providers-v2
+    /// §3.3.8 rule 3): any model whose reasoning is mandatory with tools in a plain field gets it,
+    /// in its dialect's field; a model that only recommends replay, or takes none back, never does.
+    #[test]
+    fn cdx_06_foreign_turn_recovery_per_replay_rule() {
+        let msgs = vec![user("run it"), ds_assistant("", "", &[("toolu_01X", "bash", "{}")]), Message::ToolResults(vec![result("toolu_01X", "ok", false)])];
+        let ts = tools();
+        let e400 = ProviderError::Http {
+            status: 400, kind: ErrorKind::InvalidRequest, message: String::new(),
+            retry_after: None, request_id: None,
+        };
+        let mut host = models::lookup("deepseek", "deepseek-flash").unwrap().clone();
+        (host.provider, host.id, host.route) = ("acme", "deepseek-v4.1", "/acme/chat/completions");
+        for (replay, d, recovers) in [
+            (Replay::MandatoryWithTools, &dialect::DEEPSEEK, true),
+            (Replay::Recommended, &dialect::DEEPSEEK, false),
+            (Replay::None, &dialect::GENERIC, false),
+        ] {
+            let mut info = host.clone();
+            (info.replay, info.dialect) = (replay, Dialect::Chat(d));
+            let info: &'static ModelInfo = Box::leak(Box::new(info));
+            let body = strip_reasoning(&build_body(&prompt(&msgs, &ts), info).unwrap());
+            let p = Chat::new(info, d);
+            let got = p.fallback(&p.wire(body), &e400, &[]);
+            assert_eq!(got.as_ref().map(|(_, c)| *c), recovers.then_some(EMPTY_REASONING_CAUSE), "{replay:?}");
+            if let Some((r, _)) = got {
+                assert_eq!(r.path, "/acme/chat/completions");
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                assert_eq!(v["messages"][2]["reasoning_content"], "");
+            }
+        }
     }
 
     /// Live DeepSeek streams recorded by S-REAL (V-DS-1/2/4/5, 2026-10-20, `deepseek-flash`,
@@ -1428,7 +1823,7 @@ pub(crate) mod tests {
 
     #[test]
     fn classify_errors() {
-        let p = DeepSeek::new(models::lookup("deepseek", "deepseek-flash").unwrap());
+        let p = Chat::new(models::lookup("deepseek", "deepseek-flash").unwrap(), &dialect::DEEPSEEK);
         let k = |s, m: &str| p.classify(s, &[], None, m);
         assert_eq!(k(400, "Invalid format"), ErrorKind::InvalidRequest);
         // V-DS-6 (live, 2026-10-20): the parameter-error text is not an overflow.

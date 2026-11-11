@@ -8,15 +8,26 @@ use serde_json::{Value, json};
 
 use super::http::HttpRequest;
 use super::sse::SseEvent;
-use super::{Decoder, Prompt, Provider, base_kind, effort_wire, handoff, jstr, ju64};
+use super::dialect::{Dialect, ResponsesDialect};
+use super::{Decoder, Prompt, Provider, base_kind, handoff, jstr, ju64};
 use crate::log::icj;
 use crate::model::{
     Api, AssistantMessage, ContentBlock, ErrorKind, Message, ModelInfo, Origin, ProviderError,
     StopReason, StreamEvent, Thinking, ToolCall, Usage,
 };
 
+/// OpenAI's own route (`ModelInfo.route` of the `openai` rows).
 pub const PATH: &str = "/openai/v1/responses";
 
+/// The model's Responses dialect (a `ModelInfo` of this api always has one; `openai` otherwise).
+pub fn responses_dialect(info: &ModelInfo) -> &'static ResponsesDialect {
+    match info.dialect {
+        Dialect::Responses(d) => d,
+        _ => &super::dialect::OPENAI,
+    }
+}
+
+/// The dialect's row is `info.dialect` (`responses_dialect`).
 pub struct OpenAi {
     info: &'static ModelInfo,
 }
@@ -150,14 +161,33 @@ pub fn build_body(p: &Prompt, info: &ModelInfo) -> Result<Vec<u8>, ProviderError
         "model": info.id,
         "parallel_tool_calls": true,
         "prompt_cache_key": p.session,
-        "reasoning": {"effort": effort_wire(Api::Responses, p.effort)},
         "store": false,
         "stream": true,
         "tools": tools,
     });
-    if !super::models::native_extensions(info) {
-        let fields = body.as_object_mut().expect("request object");
-        for key in ["include", "reasoning", "prompt_cache_key"] { fields.remove(key); }
+    let mut reasoning = serde_json::Map::new();
+    if let Some(e) = info.effort.wire(p.effort) {
+        reasoning.insert("effort".into(), e.into());
+    }
+    if let Some(c) = info.reasoning_context {
+        reasoning.insert("context".into(), c.into());
+    }
+    if !reasoning.is_empty() {
+        body["reasoning"] = Value::Object(reasoning);
+    }
+    let d = responses_dialect(info);
+    let fields = body.as_object_mut().expect("request object");
+    for (key, on) in [
+        ("include", d.include),
+        ("reasoning", d.effort),
+        ("prompt_cache_key", d.cache_key),
+        ("max_output_tokens", d.max_output_tokens),
+    ] {
+        if !on {
+            fields.remove(key);
+        }
+    }
+    if !d.breakpoint {
         for item in fields.get_mut("input").and_then(Value::as_array_mut).into_iter().flatten() {
             for part in item.get_mut("content").and_then(Value::as_array_mut).into_iter().flatten() {
                 if let Some(part) = part.as_object_mut() { part.remove("prompt_cache_breakpoint"); }
@@ -185,7 +215,7 @@ impl Provider for OpenAi {
 
     fn wire(&self, body: Vec<u8>) -> HttpRequest {
         HttpRequest {
-            path: if self.info.provider == "openai" { PATH.into() } else { format!("/{}/v1/responses", self.info.provider) },
+            path: self.info.route.into(),
             headers: Vec::new(),
             body,
         }
@@ -585,7 +615,7 @@ impl Decoder for OaDecoder {
 mod tests {
     use super::*;
     use crate::model::Effort;
-    use crate::provider::deepseek::tests::{ds_assistant, result, tools, user};
+    use crate::provider::chat::tests::{ds_assistant, result, tools, user};
     use crate::provider::testutil::{decode, fixture};
     use crate::provider::{PromptHead, models};
 
@@ -606,6 +636,9 @@ mod tests {
     fn custom_route_keeps_provider_identity() {
         let mut info = models::lookup("openai", "gpt-6-astra").unwrap().clone();
         info.provider = "custom_proxy";
+        // A descriptor model on a compatible host (`models::register`): its route and dialect.
+        info.route = "/custom_proxy/v1/responses";
+        info.dialect = crate::provider::dialect::Dialect::Responses(&crate::provider::dialect::RESPONSES_COMPAT);
         let info = Box::leak(Box::new(info));
         let adapter = OpenAi::new(info);
         assert_eq!(adapter.wire(b"{}".to_vec()).path, "/custom_proxy/v1/responses");
@@ -890,5 +923,43 @@ mod tests {
         let (i1, i2) = (v1["input"].as_array().unwrap(), v2["input"].as_array().unwrap());
         assert!(i2.len() > i1.len());
         assert_eq!(&i2[..i1.len()], &i1[..], "request 2 must start with request 1's input items");
+    }
+
+    /// The PV-18 conformance transcript for Responses (copied from kernel/crates/init-testkit/fixtures/
+    /// conformance/responses.jsonl; synthetic, recorded against init-mockllm): every 200 reply decodes, and
+    /// our replay of each turn carries the reasoning items verbatim and the calls the runner sent next (the
+    /// runner also echoes the items' `id` and `status` and the text's `annotations`; INIT sends a call as
+    /// `call_id`, `name`, `arguments`, and a message as its text).
+    #[test]
+    fn conformance_transcript_decodes_and_replays() {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/testdata/conformance/responses.jsonl")).unwrap();
+        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let info = models::lookup("openai", "gpt-6.1-sol").unwrap();
+        let key = |v: &Value| -> Value {
+            match v["type"].as_str() {
+                Some("function_call") => json!([v["call_id"], v["name"], v["arguments"]]),
+                Some("reasoning") => v.clone(),
+                // The runner echoes `annotations: []` on output text; the text is what is replayed.
+                _ => json!([v["type"], v["content"].as_array().map(|c| c.iter().map(|p| p["text"].clone()).collect::<Vec<_>>())]),
+            }
+        };
+        let mut checked = 0;
+        for (i, l) in lines.iter().enumerate() {
+            if l["status"] != 200 {
+                continue;
+            }
+            let mut d = OaDecoder::new(l["request"]["model"].as_str().unwrap());
+            d.provider = "openai".into();
+            let m = decode(Box::new(d), l["response"].as_str().unwrap().as_bytes()).1;
+            let m = m.unwrap_or_else(|e| panic!("{} step {}: {e:?}", l["case"], l["step"]));
+            let Some(next) = lines.get(i + 1).filter(|n| n["case"] == l["case"]) else { continue };
+            let items = next["request"]["input"].as_array().unwrap();
+            let end = items.iter().rposition(|x| x["type"] != "function_call_output").unwrap() + 1;
+            let ours: Vec<Value> = input_items(&Message::Assistant(m), info).iter().map(key).collect();
+            let theirs: Vec<Value> = items[end - ours.len()..end].iter().map(key).collect();
+            assert_eq!(ours, theirs, "{} step {}", l["case"], l["step"]);
+            checked += 1;
+        }
+        assert!(checked >= 8, "{checked} replays checked");
     }
 }

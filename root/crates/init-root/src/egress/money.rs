@@ -3,7 +3,9 @@
 //! usage ledger `ROOT_HOME/egress/usage/<UTC date>.jsonl` with its rebuild at start.
 
 use super::classes::{Class, Model};
-use super::tap;
+use super::tap::{self, Family};
+use crate::catalog::floors::Floors;
+use crate::catalog::price::{self, Calendar, Ctx, Mode, Prices, Rate, Schedule, Tokens};
 use crate::charter::{self, Charter};
 use crate::util::{self, icj, rfc3339};
 use serde_json::{Value, json};
@@ -53,33 +55,179 @@ pub fn dearest(md: &Model) -> u64 {
     md.input.max(md.cache_read).max(md.cache_write).max(md.cache_write_1h).max(md.output)
 }
 
-/// v0.5.3 L6: what one settled metered request books, and its ledger flags (root/egress.md §3.4). `hold` is its
-/// reservation, `max_out` its wire output cap and `ok` a 2xx answer.
-/// - Usage with every class priced: its list price (`Usage::cost`). It is never clamped to the hold, so a provider
-///   that bills more than the Root held is still booked in full: the meter never under-counts.
+const PPM: u64 = 1_000_000;
+
+/// PV-04: what a metered request is priced with (providers-v2 §3.2.4, §3.9 S1): the charter's tariff, when the charter
+/// prices the model, which the Root reserves and bills exactly as v0.5.6 did, or the model's catalog row.
+#[derive(Clone, Debug)]
+pub struct Priced {
+    pub rate: Rate,
+    /// The charter's tariff (its `Rate` is `catalog::owner_rate`).
+    pub owner: Option<Model>,
+    /// The catalog row (`<provider>/<model>`), when there is one: its floors (§3.2.6) and the ledger.
+    pub row: Option<String>,
+    /// The price lists OpenAI's 12-hour writes; otherwise they book as v0.5.6 booked them, as an unknown write.
+    pub ttl12: bool,
+    /// `tokens`, `plan` or `local` (providers-v2 §3.2.2).
+    pub billing: &'static str,
+    /// A catalog row's schedule and doubt calendar (the conservative window rule).
+    pub sched: Option<Schedule>,
+    pub cal: Option<Calendar>,
+    pub version: String,
+    /// The charter's `meter.window` (providers-v2 §4.2): the conservative rule, or the dearest window always.
+    pub mode: Mode,
+    /// The endpoint factor (`regional_endpoint`, `us_data_zone`, `data_residency`) the provider's params select, ppm.
+    pub endpoint_ppm: u64,
+}
+
+/// Providers v2 §3.9 S1: a charter tariff as a catalog price block. The single write price is the 5-minute one and
+/// OpenAI's 30-minute one (the tap books Responses writes there); 12-hour writes, which a charter cannot price, at the
+/// model's dearest price, where v0.5.6's drift rule booked them.
+pub fn owner_block(md: &Model) -> Prices {
+    Prices { input: md.input, cached: md.cache_read, w5: md.cache_write, w30: md.cache_write, w60: md.cache_write_1h, w720: dearest(md), output: md.output }
+}
+
+impl Priced {
+    /// A charter tariff over the model's catalog row, if it has one (whose multipliers stay): v0.5.6's bills.
+    pub fn owner(md: &Model, row: Option<&crate::catalog::Model>, version: &str, billing: &'static str) -> Priced {
+        Priced { rate: crate::catalog::owner_rate(row, owner_block(md)), owner: Some(md.clone()), row: row.map(|r| r.key.clone()), ttl12: false,
+            billing, sched: None, cal: None, version: version.to_string(), mode: Mode::Conservative, endpoint_ppm: PPM }
+    }
+
+    /// The admission hold (§3.4): v0.5.6's for a charter tariff, §3.2.4's for a catalog row; the most a valid wire cap
+    /// allows, and `u64::MAX` without one (inspection refuses those first).
+    pub fn hold(&self, body_len: u64, max_out: Option<u64>, mods: &[String], now: i64) -> u64 {
+        match (&self.owner, max_out.filter(|n| (1..=MAX_OUT_TOKENS).contains(n))) {
+            (Some(md), _) => reservation(body_len, max_out, md).0,
+            (None, Some(out)) => price::reserve(&self.rate, now, body_len, out, mods, self.endpoint_ppm).unwrap_or(u64::MAX),
+            (None, None) => u64::MAX,
+        }
+    }
+}
+
+/// A settlement's inputs besides the usage: the request's interval, its modifiers and the response's, its hold, wire
+/// cap and status, the clock check, and the decrease floors.
+pub struct Ask<'a> {
+    pub family: Family,
+    pub t_admit: i64,
+    pub t_end: i64,
+    pub mods: &'a [String],
+    pub reported: &'a [String],
+    pub hold: u64,
+    pub max_out: u64,
+    pub ok: bool,
+    pub clock_ok: bool,
+    pub floors: Option<&'a Floors>,
+    /// Review §4.3 S6: the request asked for 12-hour writes (classes.rs `Inspected.ttl12`) and the response did not break
+    /// its writes down by TTL (tap.rs `ttl_split`): its writes bill at the dearer of the 30-minute and 12-hour prices.
+    pub w12: bool,
+}
+
+/// What a settled request books and what its ledger record says about it (providers-v2 §4.7).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settled {
+    pub cost: u64,
+    pub flags: Vec<&'static str>,
+    pub window: String,
+    pub reason: &'static str,
+    pub tier: Option<u64>,
+    pub factor_ppm: u64,
+    /// A floor kept a decreased price (§3.2.6).
+    pub floored: bool,
+    /// The prices metered with, floors included: the floors' next record.
+    pub prices: Prices,
+    /// The Root's own figure, before a gateway's reported cost raised it.
+    pub own: u64,
+}
+
+/// The usage split into price classes as v0.5.6's `Usage::cost_with` split it: writes the response did not split by
+/// TTL (and, with `uw_in`, the unknown writes) in the dearer write class; each class at most what is left of the input;
+/// the rest uncached. A Responses write is the 30-minute class, a Chat or Messages write the 5-minute one.
+fn split(u: &tap::Usage, family: Family, p: &Prices, uw_in: bool) -> Tokens {
+    let responses = family == Family::Responses;
+    let extra = u.cache_write_unsplit.saturating_add(if uw_in { u.unknown_write } else { 0 });
+    let (a, b) = if (if responses { p.w30 } else { p.w5 }) > p.w60 { (u.cache_write.saturating_add(extra), u.cache_write_1h) }
+        else { (u.cache_write, u.cache_write_1h.saturating_add(extra)) };
+    let cr = u.cache_read.min(u.input);
+    let uw = if uw_in { 0 } else { u.unknown_write.min(u.input - cr) };
+    let w60 = b.min(u.input - cr - uw);
+    let w720 = u.cache_write_12h.min(u.input - cr - uw - w60);
+    let wa = a.min(u.input - cr - uw - w60 - w720);
+    let rest = u.input - cr - uw - w60 - w720 - wa;
+    Tokens { u: rest, r: cr, w5: if responses { 0 } else { wa }, w30: if responses { wa } else { 0 }, w60, w720, o: u.output }
+}
+
+/// The settlement of a charter tariff (PV-04) in v0.5.6's `book` signature, for the tests written against it.
+#[cfg(test)]
+pub fn book_owner(usage: Option<&tap::Usage>, md: &Model, hold: u64, max_out: u64, ok: bool) -> (u64, Vec<&'static str>) {
+    let s = book(usage, &Priced::owner(md, None, "test", "tokens"), &Ask { family: Family::Chat, t_admit: 0, t_end: 0, mods: &[], reported: &[],
+        hold, max_out, ok, clock_ok: false, floors: None, w12: false });
+    (s.cost, s.flags)
+}
+
+/// v0.5.3 L6 and PV-04: what one settled metered request books (root/egress.md §3.4, providers-v2 §3.2.4):
+/// - Usage with every class priced: the price (dated change, window, tier, factor) times each class, rounded once. It
+///   is never clamped to the hold, so a provider that bills more than the Root held is still booked in full.
 /// - A stream cut before its final usage (`partial`): the input classes as reported and the output at the wire cap,
 ///   which the provider may have generated in full (`usage_partial`).
-/// - Usage in a class the Root has no price for (`unknown`): those tokens at the model's dearest price, at most the
-///   hold, which is what the Root books when a request reports no usage at all, and never below the priced classes
-///   (`price_drift`; the egress also raises an alert).
+/// - Usage in a class the price has no entry for (`unknown`; 12-hour writes where the price lists none): those tokens
+///   at the dearest price, at most the hold, and never below the priced classes (`price_drift`).
 /// - No usage: the hold on a 2xx answer (`usage_estimated`, RT-C7); 0 when the provider refused the request.
-pub fn book(usage: Option<&tap::Usage>, md: &Model, hold: u64, max_out: u64, ok: bool) -> (u64, Vec<&'static str>) {
-    let Some(u) = usage else {
-        return if ok { (hold, vec!["usage_estimated"]) } else { (0, Vec::new()) };
+/// - A catalog row's price below its floor: the floor (`floored`, §3.2.6). A gateway's reported cost above the Root's
+///   by more than 2 %: the reported cost (`reported_above`); below by more than 2 %: the Root's (`reported_below`).
+///
+/// For a charter tariff the result is v0.5.6's `book`, to the µUSD (egress/meter_tests.rs checks it).
+pub fn book(usage: Option<&tap::Usage>, p: &Priced, q: &Ask) -> Settled {
+    let mut s = Settled { window: p.rate.dearest.clone(), reason: "no_usage", factor_ppm: PPM, ..Settled::default() };
+    let Some(u0) = usage else {
+        (s.cost, s.flags) = if q.ok { (q.hold, vec!["usage_estimated"]) } else { (0, Vec::new()) };
+        return s;
     };
-    let mut flags = Vec::new();
-    let mut priced = *u;
+    let mut u = if p.ttl12 { *u0 } else { u0.v056() };
     if u.partial {
-        priced.output = u.output.max(max_out);
-        flags.push("usage_partial");
+        u.output = u.output.max(q.max_out);
+        s.flags.push("usage_partial");
     }
-    let known = priced.cost(md);
-    if u.unknown == 0 {
-        return (known, flags);
+    let cr = u.cache_read.min(u.input);
+    let writes = [u.cache_write, u.cache_write_1h, u.cache_write_unsplit, u.cache_write_12h, u.unknown_write].iter().fold(0u64, |a, b| a.saturating_add(*b));
+    let uncached = u.input - cr - writes.min(u.input - cr);
+    let cx = Ctx { sched: p.sched.as_ref(), cal: p.cal.as_ref(), mode: p.mode, clock_ok: q.clock_ok };
+    let b = match price::resolve(&p.rate, cx, q.t_admit, q.t_end, u.input, uncached, q.mods, q.reported, p.endpoint_ppm) {
+        Ok(b) => b,
+        Err(_) => { // the row lost its price while the request ran (a promotion ended): the hold, at least
+            s.flags.push("unpriced");
+            s.cost = q.hold;
+            return s;
+        }
+    };
+    (s.window, s.reason, s.tier, s.factor_ppm) = (b.window.clone(), b.reason, b.tier, b.factor_ppm);
+    if b.unpriced_modifier {
+        s.flags.push("unpriced_modifier");
     }
-    flags.push("price_drift");
-    let with = priced.cost_with(md, &[(u.unknown, dearest(md))]);
-    (known.max(with.min(hold)), flags)
+    if p.rate.zero {
+        return s; // plan and local rows: priced at zero money
+    }
+    (s.prices, s.floored) = match (q.floors, &p.row, &p.owner) {
+        (Some(f), Some(row), None) => f.apply(row, &p.version, &b.window, b.tier, b.prices),
+        _ => (b.prices, false),
+    };
+    // review §4.3 S6: writes a 12-hour request reports without a TTL breakdown may all be 12-hour ones (D-facts W-A-22: else
+    // under-metered by half); a row that prices them lists them in every block (catalog.rs CAT-4)
+    let u = if q.w12 && p.ttl12 && s.prices.w720 > s.prices.w30 {
+        tap::Usage { cache_write_12h: u.cache_write_12h.saturating_add(u.cache_write), cache_write: 0, ..u }
+    } else { u };
+    let (pr, f) = (&s.prices, b.factor_ppm);
+    let known = price::charge(pr, f, &split(&u, q.family, pr, true));
+    s.own = if u.unknown == 0 { known } else {
+        s.flags.push("price_drift");
+        known.max(price::charge_with(pr, f, &split(&u, q.family, pr, false), &[(u.unknown, pr.dearest())]).min(q.hold))
+    };
+    s.cost = match u.reported_musd.map(u128::from) {
+        Some(r) if r * 100 > u128::from(s.own) * 102 => { s.flags.push("reported_above"); u64::try_from(r).unwrap_or(u64::MAX) }
+        Some(r) if r * 100 < u128::from(s.own) * 98 => { s.flags.push("reported_below"); s.own }
+        _ => s.own,
+    };
+    s
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -167,8 +315,9 @@ impl TokenTotals {
             cache_read: e["usage"]["cache_read"].as_u64().unwrap_or(0),
             cache_write: e["usage"]["cache_write"].as_u64().unwrap_or(0), cache_write_1h: e["usage"]["cache_write_1h"].as_u64().unwrap_or(0),
             cache_write_unsplit: e["usage"]["cache_write_unsplit"].as_u64().unwrap_or(0),
+            cache_write_12h: e["usage"]["cache_write_12h"].as_u64().unwrap_or(0),
             unknown: e["usage"]["unknown"].as_u64().unwrap_or(0), unknown_write: e["usage"]["unknown_write"].as_u64().unwrap_or(0),
-            partial: e["usage"]["partial"] == true,
+            partial: e["usage"]["partial"] == true, reported_musd: None,
         }));
         self.observe(usage);
     }
@@ -620,7 +769,8 @@ mod tests {
         let mut ch = crate::charter::Charter { schema_version: 1, purpose: Default::default(), constitution: Default::default(),
             autonomy: Default::default(), money: Default::default(), quotas: Default::default(), actions: Default::default(),
             sandbox: Default::default(), panic: Default::default(), notify: Default::default(), mirror: Default::default(),
-            ladder: Default::default(), sealed: Default::default(), root: Default::default(), extend: Default::default() };
+            ladder: Default::default(), sealed: Default::default(), root: Default::default(), extend: Default::default(), keys: Default::default(),
+            providers: Default::default(), meter: Default::default(), catalog: Default::default() };
         ch.money.day_starts_at_utc_offset = "-03:30".into();
         let l = Limits::of(&ch);
         assert_eq!((l.day, l.total, l.reserve, l.offset_ms), (5_000_000, 25_000_000, 3_000_000, -12_600_000));
@@ -686,22 +836,22 @@ mod tests {
         let md = sonnet();
         let u = tap::Usage { input: 1_000, cache_read: 600, cache_write: 100, output: 50, ..tap::Usage::default() };
         let list = tap::musd(&[(300, 2_000_000), (600, 100_000), (100, 2_500_000), (50, 10_000_000)]);
-        assert_eq!(book(Some(&u), &md, 1_000_000, 4_096, true), (list, vec![]));
-        assert_eq!(book(Some(&u), &md, 1, 4_096, true), (list, vec![]), "a bill above the hold is booked in full");
+        assert_eq!(book_owner(Some(&u), &md, 1_000_000, 4_096, true), (list, vec![]));
+        assert_eq!(book_owner(Some(&u), &md, 1, 4_096, true), (list, vec![]), "a bill above the hold is booked in full");
         let cut = tap::Usage { partial: true, ..u };
-        assert_eq!(book(Some(&cut), &md, 1_000_000, 4_096, true).0, tap::musd(&[(300, 2_000_000), (600, 100_000), (100, 2_500_000), (4_096, 10_000_000)]));
-        assert_eq!(book(Some(&cut), &md, 1_000_000, 4_096, true).1, vec!["usage_partial"]);
-        assert_eq!(book(Some(&tap::Usage { output: 9_000, ..cut }), &md, 1_000_000, 4_096, true).0, tap::musd(&[(300, 2_000_000), (600, 100_000),
+        assert_eq!(book_owner(Some(&cut), &md, 1_000_000, 4_096, true).0, tap::musd(&[(300, 2_000_000), (600, 100_000), (100, 2_500_000), (4_096, 10_000_000)]));
+        assert_eq!(book_owner(Some(&cut), &md, 1_000_000, 4_096, true).1, vec!["usage_partial"]);
+        assert_eq!(book_owner(Some(&tap::Usage { output: 9_000, ..cut }), &md, 1_000_000, 4_096, true).0, tap::musd(&[(300, 2_000_000), (600, 100_000),
             (100, 2_500_000), (9_000, 10_000_000)]), "never below what was reported");
         let drift = tap::Usage { unknown: 20, ..u };
         let with = tap::musd(&[(300, 2_000_000), (600, 100_000), (100, 2_500_000), (50, 10_000_000), (20, 10_000_000)]);
         assert_eq!(dearest(&md), 10_000_000);
-        assert_eq!(book(Some(&drift), &md, 1_000_000, 4_096, true), (with, vec!["price_drift"]));
-        assert_eq!(book(Some(&drift), &md, list + 3, 4_096, true).0, list + 3, "at most the hold");
-        assert_eq!(book(Some(&drift), &md, 1, 4_096, true).0, list, "never below the priced classes");
-        assert_eq!(book(None, &md, 777, 4_096, true), (777, vec!["usage_estimated"]));
-        assert_eq!(book(None, &md, 777, 4_096, false), (0, vec![]));
-        assert_eq!(book(Some(&tap::Usage { unknown: 5, ..cut }), &md, u64::MAX, 4_096, true).1, vec!["usage_partial", "price_drift"]);
+        assert_eq!(book_owner(Some(&drift), &md, 1_000_000, 4_096, true), (with, vec!["price_drift"]));
+        assert_eq!(book_owner(Some(&drift), &md, list + 3, 4_096, true).0, list + 3, "at most the hold");
+        assert_eq!(book_owner(Some(&drift), &md, 1, 4_096, true).0, list, "never below the priced classes");
+        assert_eq!(book_owner(None, &md, 777, 4_096, true), (777, vec!["usage_estimated"]));
+        assert_eq!(book_owner(None, &md, 777, 4_096, false), (0, vec![]));
+        assert_eq!(book_owner(Some(&tap::Usage { unknown: 5, ..cut }), &md, u64::MAX, 4_096, true).1, vec!["usage_partial", "price_drift"]);
     }
 
     /// v0.5.3 L6: the hold's price per byte covers a charter whose cache price is above 2× its input price; the

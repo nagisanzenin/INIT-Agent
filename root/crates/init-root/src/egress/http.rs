@@ -33,8 +33,16 @@ fn line(r: &mut impl BufRead, cap: usize) -> io::Result<Vec<u8>> {
     Ok(v)
 }
 
-/// One request; `Ok(None)` when the peer closed the connection between requests.
+/// One request; `Ok(None)` when the peer closed the connection between requests (`conn` reads the head first).
 pub fn read_request(r: &mut impl BufRead) -> io::Result<Option<(Head, Vec<u8>)>> {
+    let Some(head) = read_head(r)? else { return Ok(None) };
+    let body = read_body(r, &head)?;
+    Ok(Some((head, body)))
+}
+
+/// A request's head; `Ok(None)` when the peer closed the connection between requests. Its body is still to read
+/// ([`read_body`]), or to leave unread (REV-D-ROOT RD-N2: a peer refused after its head).
+pub fn read_head(r: &mut impl BufRead) -> io::Result<Option<Head>> {
     let mut raw = Vec::new();
     loop {
         let l = line(r, HEAD_MAX)?;
@@ -62,6 +70,11 @@ pub fn read_request(r: &mut impl BufRead) -> io::Result<Option<(Head, Vec<u8>)>>
         .map(|h| (h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).trim().to_string())).collect();
     let mut head = Head { method: req.method.unwrap_or("").to_string(), target: req.path.unwrap_or("").to_string(), headers, close: req.version == Some(0) };
     head.close |= head.get("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
+    Ok(Some(head))
+}
+
+/// The body of the request whose head is `head`, by `content-length` or chunked, at most [`BODY_MAX`] bytes.
+pub fn read_body(r: &mut impl BufRead, head: &Head) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     if head.get("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
         loop {
@@ -88,7 +101,7 @@ pub fn read_request(r: &mut impl BufRead) -> io::Result<Option<(Head, Vec<u8>)>>
         body.resize(n, 0);
         r.read_exact(&mut body)?;
     }
-    Ok(Some((head, body)))
+    Ok(body)
 }
 
 fn reason(status: u16) -> &'static str {

@@ -244,7 +244,12 @@ class InMemory(unittest.TestCase):
             self.script = f.read()
         with open(os.path.join(self.t, "uninstall.sh.net"), "wb") as f:
             f.write(self.script)
-        with open(self.curl, "w") as f:  # MODE: whole (default), fail, cut (exit 18), cut0 (exit 0)
+        # the §4.3 review (B1): the signed bytes re-encoded for an echo that decodes escapes, as one comment line, then
+        # `\c` (such an echo stops there) and a harmless marker command
+        self.forged = self.script.replace(b"\\", b"\\\\").replace(b"\n", b"\\n") + b"\\c\necho FORGED-RAN\n"
+        with open(os.path.join(self.t, "uninstall.sh.net.forged"), "wb") as f:
+            f.write(self.forged)
+        with open(self.curl, "w") as f:  # MODE: whole (default), fail, cut (exit 18), cut0 (exit 0), changed, appended, blank, forged
             f.write("""#!/bin/sh
 src='%s'; out=""
 while [ $# -gt 0 ]; do [ "$1" = -o ] && { out="$2"; shift; }; shift; done
@@ -252,6 +257,10 @@ case "${MODE:-whole}" in
   fail) exit 22 ;;
   cut|cut0) n=$(($(wc -c <"$src") / 2)); if [ -n "$out" ]; then head -c $n "$src" >"$out"; else head -c $n "$src"; fi
             [ "$MODE" = cut0 ] || exit 18 ;;
+  changed) sed 's/Type uninstall to continue/Type uninstall to go on/' "$src" ;;
+  appended) cat "$src"; echo 'echo APPENDED-RAN' ;;
+  blank) cat "$src"; printf '\\n\\n\\n' ;;
+  forged) cat "$src.forged" ;;
   *) if [ -n "$out" ]; then cat "$src" >"$out"; else cat "$src"; fi ;;
 esac
 """ % os.path.join(self.t, "uninstall.sh.net"))
@@ -265,12 +274,12 @@ esac
         with open(os.path.join(self.rh, "install.json"), "w") as f:
             json.dump({"init_home": self.ih, "bin_dir": os.path.join(self.home, ".local", "bin"), "v": 1}, f)
 
-    def run_line(self, mode="whole", answer="uninstall\n", watch=None):
+    def run_line(self, mode="whole", answer="uninstall\n", watch=None, env=None):
         run = self.line.replace("/usr/bin/curl ", self.curl + " ", 1)
         self.assertNotEqual(run, self.line, "the line runs no /usr/bin/curl")
         sh = "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh"
         return subprocess.run([sh, "-c", run], input=answer, capture_output=True, text=True, timeout=120, cwd=self.cwd,
-                              env={"PATH": "/usr/bin:/bin", "HOME": self.home, "TMPDIR": self.tmp, "LANG": "C", "MODE": mode})
+                              env=dict(env or {}, PATH="/usr/bin:/bin", HOME=self.home, TMPDIR=self.tmp, LANG="C", MODE=mode))
 
     def test_a_watcher_has_nothing_to_replace(self):
         import threading
@@ -317,6 +326,44 @@ esac
                 self.assertNotIn("This moves", p.stdout)
                 self.assertNotIn("Type uninstall", p.stdout)
                 self.assertTrue(os.path.isdir(self.rh), "something moved")
+
+    def test_a_changed_download_runs_nothing(self):
+        # v0.6.0 (REL-056 N2): the line runs the download only when its sha256 is the one the release signed, so a
+        # server, a takeover of the release page or a middlebox that changes one word or appends a line runs nothing
+        for mode in ("changed", "appended"):
+            with self.subTest(mode=mode):
+                p = self.run_line(mode)
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertRegex(p.stderr, r"^the download is not the uninstall\.sh of INIT v[0-9A-Za-z.-]+: nothing ran\n$")
+                self.assertEqual(p.stdout, "")
+                self.assertTrue(os.path.isdir(self.rh), "something moved")
+        # what $(…) drops anyway (newlines at the end) changes nothing that runs: still the signed script
+        p = self.run_line("blank")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("INIT is uninstalled.", p.stdout)
+
+    def test_posixly_correct_changes_nothing_it_checks(self):
+        # the §4.3 review (B1): with POSIXLY_CORRECT set, macOS's /bin/bash -p runs in POSIX mode, where echo decodes
+        # `\\`, `\n`, `\0nnn` and `\c` (shopt xpg_echo still reads off). The line hashed `echo "$s"`: the genuine file,
+        # backslashes on many lines, was refused as "not the uninstall.sh", and the forged one (setUp) hashed as the
+        # signed bytes and ran its command. The line now hashes `printf "%s\n" "$s"`, which decodes nothing
+        posix = {"POSIXLY_CORRECT": "1"}
+        self.assertIn(b"\\", self.script, "the case needs a file with backslashes")
+        e = subprocess.run(["/bin/bash", "-p", "-c", 's="$(/bin/cat "$1")" && echo "$s"', "bash",
+                            os.path.join(self.t, "uninstall.sh.net.forged")], env=dict(posix, PATH="/usr/bin:/bin"),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        if platform.system() == "Darwin":  # the fixture is the attack there: such an echo gives back the signed bytes
+            self.assertEqual(e.stdout, self.script)
+        p = self.run_line("forged", env=posix)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertRegex(p.stderr, r"^the download is not the uninstall\.sh of INIT v[0-9A-Za-z.-]+: nothing ran\n$")
+        self.assertNotIn("FORGED-RAN", p.stdout + p.stderr)
+        self.assertNotIn("Type uninstall", p.stdout)
+        self.assertTrue(os.path.isdir(self.rh), "something moved")
+        p = self.run_line(env=posix)  # and the genuine file uninstalls
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("INIT is uninstalled.", p.stdout)
+        self.assertFalse(os.path.exists(self.rh), "the uninstall did not run")
 
     def test_help_reads_no_file(self):
         with open(os.path.join(self.cwd, "uninstall.sh"), "w") as f:

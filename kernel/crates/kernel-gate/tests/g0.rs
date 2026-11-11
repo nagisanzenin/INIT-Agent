@@ -191,20 +191,23 @@ fn clean_fixture_passes_every_step() {
             "metadata",
             "build_config",
             "shape",
-            "check",
             "clippy",
             "test"
         ]
     );
     for s in &r.steps {
         assert!(s.pass && !s.timed_out, "{s:?}");
-        if ["metadata", "check", "clippy", "test"].contains(&s.name) {
+        if ["metadata", "clippy", "test"].contains(&s.name) {
             assert_eq!(s.exit, Some(0), "{s:?}");
         }
     }
     assert!(r.diagnostics.is_empty() && r.findings.is_empty());
     assert!(!r.has_ext && !r.build_config_present);
     assert_eq!(r.lints_changed, Some(false));
+    // KSFIX2 (REV-F F-G1): the confirming `cargo check` ran once, after the passing clippy, and passed.
+    let clippy_log = fs::read_to_string(h.dir.join("logs/clippy.log")).unwrap();
+    assert_eq!(clippy_log.matches("$ cargo check ").count(), 1, "{clippy_log}");
+    assert!(clippy_log.split_once("$ cargo check ").unwrap().1.contains("[exit 0;"), "{clippy_log}");
     let test_log = fs::read_to_string(h.dir.join("logs/test.log")).unwrap();
     assert!(test_log.contains("test adds ... ok"), "{test_log}");
     // the fresh CARGO_HOME stayed inside the test home
@@ -349,6 +352,16 @@ fn run_commands_without_policy(h: &Home) -> Vec<(&'static str, Option<i32>, Stri
             out.push((step.name, o.status.code(), text));
         }
     }
+    // KSFIX2: the confirming `cargo check` the clippy step runs (run.rs) runs in the same environment.
+    let c = g0::clippy_confirmation();
+    let o = init_testkit::watchdog::output(Command::new(toolchain().bin.join(&c.argv[0]))
+        .args(&c.argv[1..])
+        .env_clear()
+        .envs(envv.iter().map(|(k, v)| (k, v)))
+        .current_dir(h.src()))
+        .unwrap();
+    assert!(!h.marker().exists(), "evil.sh ran during `{}`", c.argv.join(" "));
+    out.push(("check", o.status.code(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))));
     out
 }
 
@@ -368,7 +381,6 @@ fn g03_empty_wrapper_env_keeps_evil_sh_inert_without_the_policy() {
     let res = run_commands_without_policy(&h);
     let by = |n: &str| res.iter().find(|(s, _, _)| *s == n).unwrap();
     assert_eq!(by("metadata").1, Some(0), "{}", by("metadata").2);
-    assert_eq!(by("check").1, Some(0), "{}", by("check").2);
     let clippy = by("clippy");
     assert_ne!(
         clippy.1,
@@ -422,6 +434,139 @@ fn g03_cap_lints_would_silence_clippy_without_the_policy() {
     assert_eq!(r.code, Some(code::BUILD_CONFIG), "{r:#?}");
 }
 
+/// L5-5 (v0.6.0): `check` is gone; a compiler error that only `check --all-targets` used to find (here in test
+/// code: the binary itself builds) is found by clippy and is still `gate.g0.check`, with its short text.
+#[test]
+fn l55_compiler_error_in_test_code_is_still_check() {
+    let _wd = init_testkit::watchdog::arm("l55_compiler_error_in_test_code_is_still_check", WD);
+    let h = Home::new("l55-check");
+    h.write("src/main.rs", "#![forbid(unsafe_code)]\n\nfn main() {}\n\n#[cfg(test)]\nmod t {\n    #[test]\n    fn mistyped() {\n        let n: u32 = \"x\";\n        assert_eq!(n, 0);\n    }\n}\n");
+    let r = h.run();
+    assert_eq!((r.code, r.step), (Some(code::CHECK), Some("clippy")), "{r:#?}");
+    assert!(r.diagnostics.lines().next().is_some_and(|l| l.starts_with("src/main.rs:") && l.contains("error[E0308]")), "{}", r.diagnostics);
+    let log = fs::read_to_string(h.dir.join("logs/clippy.log")).unwrap();
+    assert!(log.contains("error[E0308]: mismatched types") && !log.contains("\"reason\""), "the log is the short text: {log}");
+}
+
+/// G0 on the free path (ADR-011 A1: clippy and the tests advisory).
+fn run_free(h: &Home) -> G0Report {
+    let mut spec = h.spec();
+    spec.advisory = true;
+    let r = g0::run(&spec, &DirectSpawner);
+    if !r.pass {
+        eprintln!("--- diagnostics ---\n{}\n---", r.diagnostics);
+    }
+    r
+}
+
+/// What clippy printed (the step's log before the confirming `cargo check`), and the check's part.
+fn clippy_log(h: &Home) -> (String, String) {
+    let log = fs::read_to_string(h.dir.join("logs/clippy.log")).unwrap();
+    let (a, b) = log.split_once("$ cargo check ").unwrap_or((&log, ""));
+    (a.to_string(), b.to_string())
+}
+
+/// REV-E E-G1 (KSFIX2), the review's case on real cargo: a path member `helper` whose lib has one unused variable,
+/// the root package depending on it, and a type error in the root's test target. cargo stops after `helper` fails
+/// clippy's `-D warnings` and never checks a unit of the root, so clippy prints lints only; the build stage (`--bin`)
+/// and `cargo test` (advisory) do not stop it. The confirming `cargo check` finds the E0308: blocking `gate.g0.check`
+/// on the free path, v0.5.6's verdict. Before, G0 passed with two advisories.
+#[test]
+fn ksfix2_a_compiler_error_clippy_never_reached_blocks() {
+    let _wd = init_testkit::watchdog::arm("ksfix2_a_compiler_error_clippy_never_reached_blocks", Duration::from_secs(60));
+    let h = Home::new("eg1");
+    h.write("Cargo.toml", &format!("{CARGO_TOML}\n[dependencies]\nhelper = {{ path = \"helper\" }}\n"));
+    h.write(
+        "Cargo.lock",
+        &CARGO_LOCK.replace("version = \"0.1.0\"\n", "version = \"0.1.0\"\ndependencies = [\n \"helper\",\n]\n\n[[package]]\nname = \"helper\"\nversion = \"0.1.0\"\n"),
+    );
+    h.write("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n");
+    h.write("helper/src/lib.rs", "#![forbid(unsafe_code)]\n//! Helper.\n\n/// One.\npub fn one() -> i32 {\n    let spare = 2;\n    1\n}\n");
+    h.write("tests/basic.rs", "#![forbid(unsafe_code)]\n\n#[test]\nfn adds() {\n    let n: u32 = \"x\";\n    assert_eq!(fixture_body::add(1, 2), 3 + n as i32);\n}\n");
+    let r = run_free(&h);
+    assert_eq!((r.pass, r.code, r.step), (false, Some(code::CHECK), Some("clippy")), "{r:#?}");
+    assert!(r.advisory.is_empty(), "{:?}", r.advisory);
+    assert_eq!(step_names(&r), ["metadata", "build_config", "shape", "clippy"]);
+    assert!(r.diagnostics.lines().next().is_some_and(|l| l.starts_with("tests/basic.rs:") && l.contains("error[E0308]")), "{}", r.diagnostics);
+    let (clippy, check) = clippy_log(&h);
+    assert!(clippy.contains("unused variable: `spare`") && !clippy.contains("E0308") && !clippy.contains("Checking fixture-body"), "clippy never reached the root: {clippy}");
+    assert!(check.contains("error[E0308]: mismatched types") && check.contains("[exit 101;"), "{check}");
+}
+
+/// REV-E E-G2 (KSFIX2), on real cargo: the candidate's `.cargo/config.toml` denies warnings (`rustflags =
+/// ["-Dwarnings"]`, which step 2 allows) and its one warning is in a test target. rustc's note is the one the gate's
+/// own `-D warnings` gets, so clippy's output is lints only; `cargo check` fails on the warning (v0.5.6:
+/// `gate.g0.check`), and so does G0 now, on the free path. Before, G0 passed with two advisories.
+#[test]
+fn ksfix2_a_config_deny_of_warnings_blocks() {
+    let _wd = init_testkit::watchdog::arm("ksfix2_a_config_deny_of_warnings_blocks", Duration::from_secs(60));
+    let h = Home::new("eg2");
+    h.write(".cargo/config.toml", "[build]\nrustflags = [\"-Dwarnings\"]\n");
+    h.write("tests/basic.rs", "#![forbid(unsafe_code)]\n\n#[test]\nfn adds() {\n    let spare = 1;\n    assert_eq!(fixture_body::add(1, 2), 3);\n}\n");
+    let r = run_free(&h);
+    assert!(r.build_config_present);
+    assert_eq!((r.pass, r.code, r.step), (false, Some(code::CHECK), Some("clippy")), "{r:#?}");
+    assert!(r.advisory.is_empty(), "{:?}", r.advisory);
+    assert!(r.diagnostics.contains("unused variable: `spare`"), "{}", r.diagnostics);
+    let (clippy, check) = clippy_log(&h);
+    assert!(clippy.contains("error: unused variable: `spare`") && clippy.contains("[exit 101;"), "{clippy}");
+    assert!(check.contains("error: unused variable: `spare`") && check.contains("[exit 101;"), "{check}");
+}
+
+/// REV-F F-G1 (KSFIX2), the reviewer's case on real cargo: clippy compiles with `--cfg clippy`, so an item under
+/// `#[cfg(not(clippy))]` in a test target that does not type-check is never compiled by it; clippy exits 0. The
+/// confirming `cargo check` now runs after a passing clippy too and finds the E0308: `gate.g0.check` on the free path
+/// (before: a pass with one advisory `gate.g0.test`) and on the gated path (before: `gate.g0.test`), v0.5.6's verdict.
+#[test]
+fn ksfix2_cfg_not_clippy_code_that_does_not_compile_blocks() {
+    let _wd = init_testkit::watchdog::arm("ksfix2_cfg_not_clippy_code_that_does_not_compile_blocks", Duration::from_secs(60));
+    let h = Home::new("fg1");
+    h.write("tests/basic.rs", &format!("{TEST_RS}\n#[cfg(not(clippy))]\nfn broken() -> u32 {{ \"x\" }}\n"));
+    for advisory in [true, false] {
+        let r = if advisory { run_free(&h) } else { h.run() };
+        assert_eq!((r.pass, r.code, r.step), (false, Some(code::CHECK), Some("clippy")), "advisory {advisory}: {r:#?}");
+        assert!(r.advisory.is_empty(), "{:?}", r.advisory);
+        assert!(r.diagnostics.lines().next().is_some_and(|l| l.starts_with("tests/basic.rs:") && l.contains("error[E0308]")), "{}", r.diagnostics);
+        let (clippy, check) = clippy_log(&h);
+        assert!(clippy.contains("[exit 0;") && !clippy.contains("E0308"), "clippy never compiled it: {clippy}");
+        assert!(check.contains("error[E0308]: mismatched types") && check.contains("[exit 101;"), "{check}");
+    }
+}
+
+/// REV-F F-G1 (KSFIX2), the gated path: `cargo test` builds no bench target, so a bench whose `#[cfg(not(clippy))]`
+/// code does not compile passed G0 there too (clippy exit 0, tests pass). The confirming check blocks it as
+/// `gate.g0.check` on both paths (v0.5.6's step 4: `check --all-targets`).
+#[test]
+fn ksfix2_a_bench_that_does_not_compile_blocks_on_both_paths() {
+    let _wd = init_testkit::watchdog::arm("ksfix2_a_bench_that_does_not_compile_blocks_on_both_paths", Duration::from_secs(60));
+    let h = Home::new("fg1b");
+    h.write("Cargo.toml", &format!("{CARGO_TOML}\n[[bench]]\nname = \"b\"\nharness = false\n"));
+    h.write("benches/b.rs", "#![forbid(unsafe_code)]\n\nfn main() {}\n\n#[cfg(not(clippy))]\nfn broken() -> u32 {\n    \"x\"\n}\n");
+    for advisory in [true, false] {
+        let r = if advisory { run_free(&h) } else { h.run() };
+        assert_eq!((r.pass, r.code, r.step), (false, Some(code::CHECK), Some("clippy")), "advisory {advisory}: {r:#?}");
+        assert!(r.diagnostics.lines().next().is_some_and(|l| l.starts_with("benches/b.rs:") && l.contains("error[E0308]")), "{}", r.diagnostics);
+    }
+}
+
+/// KSFIX2: lints only, on real cargo: one warning in a test target and no deny of the candidate's. clippy fails, the
+/// confirming `cargo check` passes, and the verdicts are today's: an advisory `gate.g0.clippy` and a pass on the free
+/// path, a blocking `gate.g0.clippy` on the gated path.
+#[test]
+fn ksfix2_lints_only_stay_lints() {
+    let _wd = init_testkit::watchdog::arm("ksfix2_lints_only_stay_lints", Duration::from_secs(60));
+    let h = Home::new("eg3");
+    h.write("tests/basic.rs", "#![forbid(unsafe_code)]\n\n#[test]\nfn adds() {\n    let spare = 1;\n    assert_eq!(fixture_body::add(1, 2), 3);\n}\n");
+    let r = run_free(&h);
+    assert!(r.pass, "{r:#?}");
+    assert_eq!(r.advisory.iter().map(|a| (a.step, a.code)).collect::<Vec<_>>(), [("clippy", code::CLIPPY)]);
+    assert!(r.advisory[0].diagnostics.contains("unused variable: `spare`"), "{}", r.advisory[0].diagnostics);
+    let (_, check) = clippy_log(&h);
+    assert!(check.contains("[exit 0;"), "the check ran and passed: {check}");
+    let r = h.run();
+    assert_eq!((r.pass, r.code, r.step), (false, Some(code::CLIPPY), Some("clippy")), "{r:#?}");
+}
+
 #[test]
 fn clippy_warning_fails_clippy() {
     let _wd = init_testkit::watchdog::arm("clippy_warning_fails_clippy", WD);
@@ -432,7 +577,7 @@ fn clippy_warning_fails_clippy() {
     assert_eq!(r.step, Some("clippy"));
     assert_eq!(
         step_names(&r),
-        ["metadata", "build_config", "shape", "check", "clippy"]
+        ["metadata", "build_config", "shape", "clippy"]
     );
     assert_ne!(r.steps.last().unwrap().exit, Some(0));
     assert!(
@@ -461,7 +606,7 @@ fn failing_test_fails_test() {
     let r = h.run();
     assert_eq!(r.code, Some(code::TEST), "{r:#?}");
     assert_eq!(r.step, Some("test"));
-    assert_eq!(r.steps.len(), 6);
+    assert_eq!(r.steps.len(), 5, "metadata, build_config, shape, clippy, test (L5-5: no `check`)");
     assert!(
         r.diagnostics.starts_with("error: test failed"),
         "{}",

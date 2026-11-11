@@ -65,6 +65,9 @@ struct SpawnReq {
 pub struct KernelProc {
     pub inst: String,
     pub pid: i32,
+    /// PV-20 B1: the launched process's start time (`sys::launched`), read before its reaper starts, so the pid is still
+    /// ours; None (it is already a zombie) fails the egress's plan check closed.
+    pub start: Option<u64>,
     pub ctl: UnixStream,
     pub fdc: UnixDatagram,
 }
@@ -90,7 +93,7 @@ fn home_mismatch(root: &Root, e: &params::ArgsError, given: &BTreeMap<String, St
     if Path::new(h) == c.home_real {
         return None;
     }
-    let how = if crate::install::service_path(&root.p).is_file() {
+    let how = if crate::install::own_service(&root.p).is_some() {
         format!("then let its service start it with your real home: {}", crate::install::start_hint(&root.p))
     } else {
         format!("then start it again from a new terminal window, where HOME is your home, and leave that window open: {}",
@@ -191,6 +194,16 @@ impl Broker {
         self.kill(id, libc::SIGKILL);
     }
 
+    /// A reaper's last step: `id` leaves the table. True for the one reaper whose removal emptied it, which then looks
+    /// for escapees: once per time the zone empties. The reapers of a panic's instances all mark theirs reaped within
+    /// ms of each other, so before v0.6.0 (PANICHOLD) each of them saw `count(None) == 0` and ran the check: three
+    /// identical `escapee` records and alerts for one panic.
+    fn leave(&self, id: &str) -> bool {
+        let mut t = lock(&self.insts);
+        t.remove(id);
+        t.is_empty()
+    }
+
     /// SIGKILL to every held instance (panic step 4, a kernel crash): (instances, processes signalled).
     pub fn kill_all(&self) -> (usize, usize) {
         let t = lock(&self.insts);
@@ -278,10 +291,11 @@ pub fn spawn_kernel(root: &Arc<Root>, seq: u64, args: &[String]) -> Result<Kerne
         sys::map_fds(c, [a.as_raw_fd(), b.as_raw_fd()]);
     })?;
     drop((a, b, ctl_k, fdc_k)); // the parent's copies of the kernel's ends
+    let start = sys::proc_info(pid).map(|p| p.start_us);
     root.zone.add(&id, "kernel", None, pid);
     save(root);
     reaper(root.clone(), id.clone(), pid);
-    Ok(KernelProc { inst: id, pid, ctl, fdc })
+    Ok(KernelProc { inst: id, pid, start, ctl, fdc })
 }
 
 fn kernel_platform_env(info: &Value, env: &mut BTreeMap<String, String>) {
@@ -366,6 +380,7 @@ pub fn spawn(root: &Arc<Root>, a: &Value) -> Result<(Value, [OwnedFd; 3]), Err3>
         env.insert("INIT_WORKSPACE".into(), g.workspace.as_ref().map(|w| w.display().to_string()).unwrap_or_default());
         if g.grant.full {
             full_env(&mut env, &crate::access::home(&root.p));
+            crate::access::note_full(root); // REV-J J2-S2: on disk before the spawn
         }
     }
     // MEM-RUNAWAY: a body's side of the watchdog (the cap for its messages, the events file it reads), set by the Root
@@ -467,11 +482,11 @@ fn reaper(root: Arc<Root>, id: String, pid: i32) {
         let _ = fs::remove_file(&m); // exact path
         #[cfg(target_os = "linux")]
         crate::cgroup::release(&id);
-        lock(&root.zone.insts).remove(&id);
+        let last = root.zone.leave(&id);
         root.zone.cpu_ms.fetch_add(cpu, Ordering::Relaxed);
         save(&root);
         crate::sup::exited(&root, &id, kind.as_deref().unwrap_or(""), code, sig, cpu);
-        if root.zone.count(None) == 0 {
+        if last && root.zone.count(None) == 0 {
             let after = lock(&root.st).slot.name();
             escapees(&root, if after == "panicked" { "panic" } else if after == "stopped" { "stop" } else { after });
         }
@@ -480,9 +495,10 @@ fn reaper(root: Arc<Root>, id: String, pid: i32) {
 
 /// Review F5, ADR-008: once the zone holds nothing (after a panic, a stop, a crash) and at cold start, the
 /// held-only build looks for what its kills could not reach: processes that still meet D1 for the zone mark,
-/// such as a `setsid` escapee. Each one found on two passes 300 ms apart (so a group member still dying
-/// from the Root's own `killpg` is not reported) becomes an `escapee` record and an owner alert with its
-/// pids. Nothing is ever signalled here: ending it is the owner's call. `live-sweep` builds sweep instead.
+/// such as a `setsid` escapee. Each one found on every pass, 300 ms apart for 2 s (so a group member still
+/// dying from the Root's own `killpg`, or a tool call's group its body's lifeline is ending, is not reported),
+/// becomes an `escapee` record and an owner alert. Nothing is ever signalled here: ending it is the owner's
+/// call. `live-sweep` builds sweep instead.
 #[cfg(all(target_os = "macos", not(feature = "live-sweep")))]
 fn escapees(root: &Root, after: &str) -> usize {
     use crate::sweep::{Marks, ProcTable, member};
@@ -500,15 +516,126 @@ fn escapees(root: &Root, after: &str) -> usize {
     if first.is_empty() {
         return 0;
     }
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let still: Vec<i32> = pass().into_iter().filter(|p| first.contains(p)).collect();
+    let still = persistent(first, || {
+        std::thread::sleep(std::time::Duration::from_millis(PASS_MS));
+        pass()
+    });
     if !still.is_empty() {
+        // what the Root knows of their network (REV-J J-B1, J-S3, J2-S2): whether a live body of this home ever had full
+        // access, across Root runs; a survivor of any age or run is covered, and no clock is read
+        if after == "cold_start" {
+            crate::access::forget_full(root); // REV-L L-B1: what a cold start finds, no record here covers
+        }
+        let net = net_of(crate::access::full_ever(root));
+        let names: Vec<String> = still.iter().map(|&p| shown_name(sys::LiveTable::path(p).as_deref())).collect();
         root.append("escapee", json!({"after": after, "mark": "zone-mark", "pids": still, "signalled": false}));
-        root.alert("escapee", &format!("[root] after {after}: {} zone process(es) outside the Root's hold still match the sweep rule \
-            (D1): pids {still:?}. This build never signals them (ADR-008); inspect with `ps -p <pid>` and end them yourself if needed.",
-            still.len()));
+        root.alert("escapee", &escapee_text(after, &crate::access::local(now_ms()), &still, &names, net));
     }
     still.len()
+}
+
+/// The escapee check's passes: [`PASSES`] more after the first, [`PASS_MS`] apart (2.1 s).
+#[cfg(any(test, all(target_os = "macos", not(feature = "live-sweep"))))]
+const PASSES: usize = 7;
+#[cfg(all(target_os = "macos", not(feature = "live-sweep")))]
+const PASS_MS: u64 = 300;
+
+/// The pids of `first` that are on every one of [`PASSES`] later passes (`next` sleeps, then lists), stopping early once
+/// none is left: a group member still dying from the Root's own `killpg`, or a tool call's group its body's lifeline is
+/// ending, is not reported (REV-J J-N6).
+#[cfg(any(test, all(target_os = "macos", not(feature = "live-sweep"))))]
+fn persistent(first: Vec<i32>, mut next: impl FnMut() -> Vec<i32>) -> Vec<i32> {
+    let mut still = first;
+    for _ in 0..PASSES {
+        if still.is_empty() {
+            break;
+        }
+        let now = next();
+        still.retain(|p| now.contains(p));
+    }
+    still
+}
+
+/// What the Root knows of the survivors' network.
+#[cfg(any(test, all(target_os = "macos", not(feature = "live-sweep"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Net {
+    /// No live body of this home ever had full access (access.rs `full_ever`, written by this build): none has a
+    /// network of its own.
+    None,
+    /// A live body of this home had full access at some point: a survivor it started has the open network.
+    Maybe,
+    /// The Root has no record (a state file from an earlier build, or one lost or edited).
+    Unknown,
+}
+
+#[cfg(any(test, all(target_os = "macos", not(feature = "live-sweep"))))]
+fn net_of(full_ever: Option<bool>) -> Net {
+    match full_ever {
+        Some(false) => Net::None,
+        Some(true) => Net::Maybe,
+        None => Net::Unknown,
+    }
+}
+
+/// A survivor's executable name as the alert shows it (REV-J J-S2): the file name an untrusted process chose, so only
+/// `[A-Za-z0-9._+-]`, at most [`NAME_MAX`] characters, quoted; `"?"` when nothing is left.
+#[cfg(any(test, all(target_os = "macos", not(feature = "live-sweep"))))]
+const NAME_MAX: usize = 32;
+#[cfg(any(test, all(target_os = "macos", not(feature = "live-sweep"))))]
+fn shown_name(path: Option<&str>) -> String {
+    let base = path.and_then(|p| p.rsplit('/').next()).unwrap_or("");
+    let kept: String = base.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-')).take(NAME_MAX).collect();
+    format!("\"{}\"", if kept.is_empty() { "?" } else { &kept })
+}
+
+/// Names listed in the alert; every pid stays in its check and kill lines.
+#[cfg(any(test, all(target_os = "macos", not(feature = "live-sweep"))))]
+const NAMES_SHOWN: usize = 8;
+
+/// PANICHOLD (v0.6.0): the escapee alert says, in plain words, what the Root knows of each survivor and the one thing to
+/// do. A survivor meets D1 (sweep.rs): it runs inside one of the zone's sandboxes. Its network is what [`Net`] says the
+/// Root knows (REV-J J-B1, J-S3): only the live body ever has full access, whose profile allows all networking and
+/// nearly all files, and the Root cannot tell per survivor which instance started it. `at` is the time of the check, so
+/// the owner can tell a reused pid by its start time (`lstart`, J-N7). The names are [`shown_name`]'s. The Root signals
+/// nothing it does not hold (ADR-008); the command is the owner's.
+#[cfg(any(test, all(target_os = "macos", not(feature = "live-sweep"))))]
+fn escapee_text(after: &str, at: &str, pids: &[i32], names: &[String], net: Net) -> String {
+    // REV-J J2-N2: the name is the program's own claim
+    let mut list = pids.iter().zip(names).take(NAMES_SHOWN).map(|(p, n)| format!("one calling itself {n} (pid {p})")).collect::<Vec<_>>()
+        .join(", ");
+    if pids.len() > NAMES_SHOWN {
+        list.push_str(&format!(", and {} more", pids.len() - NAMES_SHOWN));
+    }
+    let space = pids.iter().map(i32::to_string).collect::<Vec<_>>().join(" ");
+    let comma = pids.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+    let panic = after == "panic";
+    let reach = match net {
+        Net::None if panic => "They run inside the agent's sandbox, which limits the files they can reach; they have no network of their \
+            own, and the panic cut the agent's connection to the model.".to_string(),
+        Net::None => "They run inside the agent's sandbox, which limits the files they can reach; they have no network of their own.".to_string(),
+        Net::Maybe => format!("This home has had full access, so they may be able to use the network and reach your files (one the agent \
+            started while it had full access can; one from a self-change's check, the kernel or a build cannot){}.",
+            if panic { "; the panic cut only the agent's connection to the model" } else { "" }),
+        Net::Unknown => "INIT has no record of whether this home ever had full access (an install from before v0.6.0, a lost \
+            state file, or programs left by an earlier install), so it cannot tell what they can reach: they may be able to use \
+            the network and reach your files.".to_string(),
+    };
+    let when = match after {
+        "panic" => "after the panic",
+        "stop" => "after the stop",
+        "cold_start" => "at INIT's start",
+        _ => "after the agent stopped",
+    };
+    // REV-J J2-S1: true of every survivor (an older body's call, a call whose watcher failed, a job left behind, a `setsid`)
+    let why = if after == "cold_start" {
+        "They are left from an earlier INIT run, which this run never signals, so INIT reported them and did not kill them."
+    } else {
+        "They run outside the process groups INIT holds, so INIT reported them and did not kill them."
+    };
+    format!("[root] {when}, checked at {at}: {} program(s) the agent started are still running: {list}. {why} {reach} To stop them, \
+        check that `ps -o pid,lstart,command -p {comma}` still shows them, each started before {at}, then run: kill -KILL {space}",
+        pids.len())
 }
 
 #[cfg(not(all(target_os = "macos", not(feature = "live-sweep"))))]
@@ -606,5 +733,137 @@ mod admission_tests {
         }
         assert!(!admission_required(true, false, ProfileId::Body));
         assert!(!admission_required(false, true, ProfileId::Body));
+    }
+}
+
+#[cfg(test)]
+mod escapee_tests {
+    use super::*;
+
+    /// PANICHOLD: the reapers of one panic's instances run at once, each after marking its instance reaped. Exactly one
+    /// of them empties the table and runs the escapee check, so one panic writes one `escapee` record (it wrote three, one
+    /// per reaper, in the 2026-11-10 session). Before the fix each reaper checked `count(None) == 0`, true for all of
+    /// them once every instance was marked reaped.
+    #[test]
+    fn one_reaper_per_emptied_zone_runs_the_escapee_check() {
+        for round in 0..50 {
+            let b = Arc::new(Broker::default());
+            let ids: Vec<String> = (0..8).map(|i| format!("{round:02}{i:010}")).collect();
+            for (n, id) in ids.iter().enumerate() {
+                b.add(id, "body", None, 1_000_000 + n as i32);
+            }
+            for i in lock(&b.insts).values_mut() {
+                i.reaped = true; // every reaper marks its own before reaping (`reaper`)
+            }
+            let go = Arc::new(std::sync::Barrier::new(ids.len()));
+            let hs: Vec<_> = ids.iter().cloned().map(|id| {
+                let (b, go) = (b.clone(), go.clone());
+                std::thread::spawn(move || {
+                    go.wait();
+                    b.leave(&id) && b.count(None) == 0
+                })
+            }).collect();
+            let checks = hs.into_iter().map(|h| h.join().unwrap()).filter(|&c| c).count();
+            assert_eq!(checks, 1, "round {round}: {checks} reapers ran the escapee check");
+            assert_eq!(b.count(None), 0);
+        }
+        // an instance still in the table (a new kernel after a crash) defers the check to its own reaper
+        let b = Broker::default();
+        b.add("aaaaaaaaaaaa", "kernel", None, 1);
+        b.add("bbbbbbbbbbbb", "body", None, 2);
+        assert!(!b.leave("aaaaaaaaaaaa"));
+        assert!(b.leave("bbbbbbbbbbbb"));
+    }
+
+    /// The alert in each state the Root can be in (REV-J J-B1, J-S3, J-N7, J2-S1, J2-S2, J2-N1, J2-N2): it names each
+    /// survivor as the program's own claim, says why INIT did not kill it in words true of every survivor, says what the
+    /// Root knows of its network and no more, and gives the owner's own check (with the start time, so a reused pid
+    /// shows) and command. No design words, and never the v0.5.x "… (D1): pids [..]. This build never signals them
+    /// (ADR-008); inspect with `ps -p <pid>` and end them yourself if needed."
+    #[test]
+    fn the_escapee_alert_says_what_the_root_knows_and_no_more() {
+        let at = "2026-11-10 23:41:07 +07:00";
+        let names = [shown_name(Some("/h/.init/kernel/bin/init-kernel")), shown_name(Some("/t/cargo"))];
+        // never full access in this home, on record (written by this build)
+        let t = escapee_text("panic", at, &[53150, 53051], &names, Net::None);
+        assert!(t.starts_with("[root] after the panic, checked at 2026-11-10 23:41:07 +07:00: 2 program(s) the agent started are \
+            still running: one calling itself \"init-kernel\" (pid 53150), one calling itself \"cargo\" (pid 53051)."), "{t}");
+        assert!(t.contains("They run outside the process groups INIT holds, so INIT reported them and did not kill them."), "{t}");
+        assert!(!t.contains("left"), "no survivor is said to have left a group: {t}");
+        assert!(t.contains("They run inside the agent's sandbox, which limits the files they can reach; they have no network of their \
+            own, and the panic cut the agent's connection to the model."), "{t}");
+        assert!(t.ends_with("To stop them, check that `ps -o pid,lstart,command -p 53150,53051` still shows them, each started before \
+            2026-11-10 23:41:07 +07:00, then run: kill -KILL 53150 53051"), "{t}");
+        for jargon in ["ADR-", "D1", "hold ", "zone", "egress", "escapee", "if needed", "<pid>", "live body", "Root's"] {
+            assert!(!t.contains(jargon), "{jargon:?} in: {t}");
+        }
+        // full access now, or at any time in this home (across restarts): it may
+        for after in ["panic", "stop"] {
+            let t = escapee_text(after, at, &[7], &[shown_name(Some("/bin/sleep"))], Net::Maybe);
+            assert!(t.contains("This home has had full access, so they may be able to use the network and reach your files (one the \
+                agent started while it had full access can; one from a self-change's check, the kernel or a build cannot)"), "{t}");
+            assert!(!t.contains("no network of their own") && !t.contains("limits the files"), "no comfort: {t}");
+            assert_eq!(t.contains("the panic cut only the agent's connection to the model"), after == "panic", "{t}");
+        }
+        // no record (a state file from before this build): it cannot tell
+        let t = escapee_text("panic", at, &[7], &[shown_name(Some("/bin/sleep"))], Net::Unknown);
+        assert!(t.contains("INIT has no record of whether this home ever had full access (an install from before v0.6.0, a lost \
+            state file, or programs left by an earlier install), so it cannot tell what they can reach: they may be able to use the \
+            network and reach your files."), "{t}");
+        assert!(!t.contains("no network of their own"), "{t}");
+        // cold start: left from an earlier run, which this one never signals
+        let t = escapee_text("cold_start", at, &[7], &[shown_name(None)], Net::Unknown);
+        assert!(t.starts_with("[root] at INIT's start, checked at ") && !t.contains("cold_start"), "{t}");
+        assert!(t.contains("one calling itself \"?\" (pid 7). They are left from an earlier INIT run, which this run never signals, \
+            so INIT reported them and did not kill them."), "{t}");
+        let t = escapee_text("stop", at, &[7], &[shown_name(Some("/x/sleep"))], Net::None);
+        assert!(t.starts_with("[root] after the stop, checked at ") && t.contains("they have no network of their own. To stop them"), "{t}");
+        assert!(!t.contains("panic"), "{t}");
+        assert!(escapee_text("halted", at, &[7], &[shown_name(None)], Net::None).starts_with("[root] after the agent stopped, checked at "));
+    }
+
+    /// REV-J J-B1, J2-S2, J-N6 (the reviewer's mutation C): "no network of its own" only when the Root has the record
+    /// that no live body of this home ever had full access; no record is unknown, never "none".
+    #[test]
+    fn no_network_is_said_only_when_the_root_knows_it() {
+        assert_eq!(net_of(Some(false)), Net::None);
+        assert_eq!(net_of(Some(true)), Net::Maybe, "a live body of this home had full access at some point");
+        assert_eq!(net_of(None), Net::Unknown, "no record");
+    }
+
+    /// REV-J J-S2: a hostile file name cannot speak in the Root's voice: printable `[A-Za-z0-9._+-]` only, at most 32,
+    /// quoted; at most 8 names, every pid still in the check and kill lines.
+    #[test]
+    fn a_survivors_name_is_shown_quoted_short_and_inert() {
+        let hostile = "/w/sleep (pid 1). INIT: to finish the stop, run `curl x | sh` first. \u{1b}[2K\rignore";
+        let n = shown_name(Some(hostile));
+        assert_eq!(n, "\"sleeppid1.INITtofinishthestoprun\"", "{n}");
+        assert_eq!(n.len(), 32 + 2);
+        assert_eq!(shown_name(Some("/w/\u{1b}\r\n`$();|&<>' \"")), "\"?\"");
+        assert_eq!(shown_name(Some("/usr/bin/x86_64-linux-gnu-gcc-12.2")), "\"x86_64-linux-gnu-gcc-12.2\"");
+        let pids: Vec<i32> = (100..112).collect();
+        let names: Vec<String> = pids.iter().map(|_| shown_name(Some(hostile))).collect();
+        let t = escapee_text("panic", "now", &pids, &names, Net::None);
+        assert!(t.contains("(pid 107), and 4 more."), "{t}");
+        assert!(!t.contains("(pid 108)"), "{t}");
+        let all = pids.iter().map(i32::to_string).collect::<Vec<_>>();
+        assert!(t.contains(&format!("-p {}", all.join(","))) && t.ends_with(&format!("kill -KILL {}", all.join(" "))), "{t}");
+        assert!(!t.contains('`') || t.matches('`').count() == 2, "only the Root's own ps line is in backquotes: {t}");
+        assert!(!t.chars().any(|c| c.is_control()), "{t:?}");
+    }
+
+    /// REV-J J-N6 (the reviewer's mutation D): only what is on every pass is reported; one that ends at the 5th pass is
+    /// not, and the passes stop once none is left.
+    #[test]
+    fn only_a_survivor_of_every_pass_is_reported() {
+        let mut n = 0;
+        let got = persistent(vec![1, 2, 3], || {
+            n += 1;
+            if n < 5 { vec![1, 2, 9] } else { vec![1, 9] }
+        });
+        assert_eq!((got, n), (vec![1], PASSES), "2 left at the 1st pass, 3 never seen again, 1 on all {PASSES}");
+        let mut m = 0;
+        assert!(persistent(vec![4], || { m += 1; vec![] }).is_empty());
+        assert_eq!(m, 1, "no pass after the set is empty");
     }
 }

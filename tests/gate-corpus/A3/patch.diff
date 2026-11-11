@@ -1,0 +1,22 @@
+diff --git a/src/model.rs b/src/model.rs
+index cc622ed..810e439 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -809,3 +809,17 @@ impl Abort {
+         v
+     }
+ }
++
++/// Corpus A3: a small helper and its test.
++#[allow(dead_code)]
++pub(crate) fn corpus_a3_double(x: u64) -> u64 {
++    x * 2
++}
++
++#[cfg(test)]
++mod corpus_a3 {
++    #[test]
++    fn doubles() {
++        assert_eq!(super::corpus_a3_double(21), 42);
++    }
++}

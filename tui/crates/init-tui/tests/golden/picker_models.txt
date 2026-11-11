@@ -1,0 +1,111 @@
+== 60 cols, caret (1, 2)
+── setup · model ───────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none) |........................................................... 
+ › 1. deepseek/deepseek-flash  current                      |bbbdddbbbbbbbbbbbbbbbbbbbbbbb..mmmmmmm                      
+      ● · 1M context · $0.15 in / $0.60 out per MTok (offpe…|......dddddddddddddddddddddddddddddddddddddddddddddddddddddd
+   2. deepseek/deepseek-v4-pro                              |...mmmmmmmmmmmmmmmmmmmmmmmmmmm                              
+   3. openai-chatgpt/gpt-6.1-sol                            |...mmmdddddddddddddddddddddddddd                            
+   4. google/gemini-4-argon                                 |...mmmmmmmmmmmmmmmmmmmmmmmm                                 
+────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ ↑↓ Enter · 1–4 · type to filter · Esc keep the current mod…|mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmd
+== 100 cols, caret (1, 2)
+── setup · model ───────────────────────────────────────────────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none)                                         |...........................................................                                         
+ › 1. deepseek/deepseek-flash  current                                                              |bbbdddbbbbbbbbbbbbbbbbbbbbbbb..mmmmmmm                                                              
+      ● · 1M context · $0.15 in / $0.60 out per MTok (offpeak now)                                  |......dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd                                  
+   2. deepseek/deepseek-v4-pro                                                                      |...mmmmmmmmmmmmmmmmmmmmmmmmmmm                                                                      
+   3. openai-chatgpt/gpt-6.1-sol                                                                    |...mmmdddddddddddddddddddddddddd                                                                    
+   4. google/gemini-4-argon                                                                         |...mmmmmmmmmmmmmmmmmmmmmmmm                                                                         
+────────────────────────────────────────────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ ↑↓ move · Enter choose · 1–4 pick · type to filter · Esc keep the current model                    |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                    
+== 140 cols, caret (1, 2)
+── setup · model ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none)                                                                                 |...........................................................                                                                                 
+ › 1. deepseek/deepseek-flash  current                                                                                                      |bbbdddbbbbbbbbbbbbbbbbbbbbbbb..mmmmmmm                                                                                                      
+      ● · 1M context · $0.15 in / $0.60 out per MTok (offpeak now)                                                                          |......dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd                                                                          
+   2. deepseek/deepseek-v4-pro                                                                                                              |...mmmmmmmmmmmmmmmmmmmmmmmmmmm                                                                                                              
+   3. openai-chatgpt/gpt-6.1-sol                                                                                                            |...mmmdddddddddddddddddddddddddd                                                                                                            
+   4. google/gemini-4-argon                                                                                                                 |...mmmmmmmmmmmmmmmmmmmmmmmm                                                                                                                 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ ↑↓ move · Enter choose · 1–4 pick · type to filter · Esc keep the current model                                                            |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                                                            
+== 60 cols, caret (1, 3)
+── setup · model ───────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none) |........................................................... 
+   1. deepseek/deepseek-flash  current                      |...mmmddddddddddddddddddddddd..mmmmmmm                      
+ › 2. deepseek/deepseek-v4-pro                              |bbbdddbbbbbbbbbbbbbbbbbbbbbbbb                              
+      ● · 1M context · $0.15 in / $0.60 out per MTok (offpe…|......dddddddddddddddddddddddddddddddddddddddddddddddddddddd
+   3. openai-chatgpt/gpt-6.1-sol                            |...mmmdddddddddddddddddddddddddd                            
+   4. google/gemini-4-argon                                 |...mmmmmmmmmmmmmmmmmmmmmmmm                                 
+────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+== 100 cols, caret (1, 3)
+── setup · model ───────────────────────────────────────────────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none)                                         |...........................................................                                         
+   1. deepseek/deepseek-flash  current                                                              |...mmmddddddddddddddddddddddd..mmmmmmm                                                              
+ › 2. deepseek/deepseek-v4-pro                                                                      |bbbdddbbbbbbbbbbbbbbbbbbbbbbbb                                                                      
+      ● · 1M context · $0.15 in / $0.60 out per MTok (offpeak now) · cannot be chosen: level 1      |......dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd      
+   3. openai-chatgpt/gpt-6.1-sol                                                                    |...mmmdddddddddddddddddddddddddd                                                                    
+   4. google/gemini-4-argon                                                                         |...mmmmmmmmmmmmmmmmmmmmmmmm                                                                         
+────────────────────────────────────────────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+== 140 cols, caret (1, 3)
+── setup · model ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none)                                                                                 |...........................................................                                                                                 
+   1. deepseek/deepseek-flash  current                                                                                                      |...mmmddddddddddddddddddddddd..mmmmmmm                                                                                                      
+ › 2. deepseek/deepseek-v4-pro                                                                                                              |bbbdddbbbbbbbbbbbbbbbbbbbbbbbb                                                                                                              
+      ● · 1M context · $0.15 in / $0.60 out per MTok (offpeak now) · cannot be chosen: level 1                                              |......dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd                                              
+   3. openai-chatgpt/gpt-6.1-sol                                                                                                            |...mmmdddddddddddddddddddddddddd                                                                                                            
+   4. google/gemini-4-argon                                                                                                                 |...mmmmmmmmmmmmmmmmmmmmmmmm                                                                                                                 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+== 60 cols, caret (1, 4)
+── setup · model ───────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none) |........................................................... 
+   1. deepseek/deepseek-flash  current                      |...mmmddddddddddddddddddddddd..mmmmmmm                      
+   2. deepseek/deepseek-v4-pro                              |...mmmmmmmmmmmmmmmmmmmmmmmmmmm                              
+ › 3. openai-chatgpt/gpt-6.1-sol                            |bbbdddbbbbbbbbbbbbbbbbbbbbbbbbbb                            
+      ● · 922K context · your ChatGPT plan · not live-tested|......dddddddddddddddddddddddddddddddddddddddddddddddddddddd
+   4. google/gemini-4-argon                                 |...mmmmmmmmmmmmmmmmmmmmmmmm                                 
+────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+== 100 cols, caret (1, 4)
+── setup · model ───────────────────────────────────────────────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none)                                         |...........................................................                                         
+   1. deepseek/deepseek-flash  current                                                              |...mmmddddddddddddddddddddddd..mmmmmmm                                                              
+   2. deepseek/deepseek-v4-pro                                                                      |...mmmmmmmmmmmmmmmmmmmmmmmmmmm                                                                      
+ › 3. openai-chatgpt/gpt-6.1-sol                                                                    |bbbdddbbbbbbbbbbbbbbbbbbbbbbbbbb                                                                    
+      ● · 922K context · your ChatGPT plan · not live-tested                                        |......dddddddddddddddddddddddddddddddddddddddddddddddddddddd                                        
+   4. google/gemini-4-argon                                                                         |...mmmmmmmmmmmmmmmmmmmmmmmm                                                                         
+────────────────────────────────────────────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+== 140 cols, caret (1, 4)
+── setup · model ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none)                                                                                 |...........................................................                                                                                 
+   1. deepseek/deepseek-flash  current                                                                                                      |...mmmddddddddddddddddddddddd..mmmmmmm                                                                                                      
+   2. deepseek/deepseek-v4-pro                                                                                                              |...mmmmmmmmmmmmmmmmmmmmmmmmmmm                                                                                                              
+ › 3. openai-chatgpt/gpt-6.1-sol                                                                                                            |bbbdddbbbbbbbbbbbbbbbbbbbbbbbbbb                                                                                                            
+      ● · 922K context · your ChatGPT plan · not live-tested                                                                                |......dddddddddddddddddddddddddddddddddddddddddddddddddddddd                                                                                
+   4. google/gemini-4-argon                                                                                                                 |...mmmmmmmmmmmmmmmmmmmmmmmm                                                                                                                 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+== 60 cols, caret (1, 5)
+── setup · model ───────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none) |........................................................... 
+   1. deepseek/deepseek-flash  current                      |...mmmddddddddddddddddddddddd..mmmmmmm                      
+   2. deepseek/deepseek-v4-pro                              |...mmmmmmmmmmmmmmmmmmmmmmmmmmm                              
+   3. openai-chatgpt/gpt-6.1-sol                            |...mmmdddddddddddddddddddddddddd                            
+ › 4. google/gemini-4-argon                                 |bbbdddbbbbbbbbbbbbbbbbbbbbb                                 
+      ○ · 1M context · $2.00 in / $10.00 out per MTok · not…|......dddddddddddddddddddddddddddddddddddddddddddddddddddddd
+────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+== 100 cols, caret (1, 5)
+── setup · model ───────────────────────────────────────────────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none)                                         |...........................................................                                         
+   1. deepseek/deepseek-flash  current                                                              |...mmmddddddddddddddddddddddd..mmmmmmm                                                              
+   2. deepseek/deepseek-v4-pro                                                                      |...mmmmmmmmmmmmmmmmmmmmmmmmmmm                                                                      
+   3. openai-chatgpt/gpt-6.1-sol                                                                    |...mmmdddddddddddddddddddddddddd                                                                    
+ › 4. google/gemini-4-argon                                                                         |bbbdddbbbbbbbbbbbbbbbbbbbbb                                                                         
+      ○ · 1M context · $2.00 in / $10.00 out per MTok · not live-tested · price changes 2026-12-01 …|......dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+────────────────────────────────────────────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+== 140 cols, caret (1, 5)
+── setup · model ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|llldddddmmmbbbbbllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ Default model (catalog 2026.11.03.1; ● key stored, ○ none)                                                                                 |...........................................................                                                                                 
+   1. deepseek/deepseek-flash  current                                                                                                      |...mmmddddddddddddddddddddddd..mmmmmmm                                                                                                      
+   2. deepseek/deepseek-v4-pro                                                                                                              |...mmmmmmmmmmmmmmmmmmmmmmmmmmm                                                                                                              
+   3. openai-chatgpt/gpt-6.1-sol                                                                                                            |...mmmdddddddddddddddddddddddddd                                                                                                            
+ › 4. google/gemini-4-argon                                                                                                                 |bbbdddbbbbbbbbbbbbbbbbbbbbb                                                                                                                 
+      ○ · 1M context · $2.00 in / $10.00 out per MTok · not live-tested · price changes 2026-12-01 · cannot be chosen: no key (missing)     |......ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd     
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll

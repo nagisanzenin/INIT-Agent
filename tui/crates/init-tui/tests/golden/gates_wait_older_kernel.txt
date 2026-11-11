@@ -1,0 +1,24 @@
+-- an older kernel: 12 min in
+◇ self-change 06be87a12345 · t1  G0 □ G1 · G2 · G3 · live · G4 ·      12 min 0 s|ww............ddddddddddddddddd..mmmw.mmmm.mmmm.mmmm.mmmmmm.mmmm......wwwwwwwwww
+    G0  build + tests    □ 12 min 0 s                                           |....ddddmmmmmmmmmmmmmmmmwwwwwwwwwwwww                                           
+    G1  self-map         ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G2  boot probe       ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G3  self-edit probe  ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    goes live            ·                                                      |....ddddddddddmmmmmmmmmmmmm                                                     
+    about 8–12 min left (the kernel's estimate)                                 |ddddddddddddddddddddddddddddddddddddddddddddddd                                 
+-- an older kernel: 31 min in, past its estimate
+◇ self-change 06be87a12345 · t1  G0 □ G1 · G2 · G3 · live · G4 ·      31 min 0 s|ww............ddddddddddddddddd..mmmw.mmmm.mmmm.mmmm.mmmmmm.mmmm......wwwwwwwwww
+    G0  build + tests    □ 31 min 0 s                                           |....ddddmmmmmmmmmmmmmmmmwwwwwwwwwwwww                                           
+    G1  self-map         ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G2  boot probe       ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G3  self-edit probe  ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    goes live            ·                                                      |....ddddddddddmmmmmmmmmmmmm                                                     
+    the checks are taking longer than estimated                                 |ddddddddddddddddddddddddddddddddddddddddddddddd                                 
+-- a kernel before v0.6.0: 31 min in
+◇ self-change 06be87a12345 · t2  G0 □ G1 · G2 · G3 · live · G4 ·      31 min 0 s|ww............ddddddddddddddddd..mmmw.mmmm.mmmm.mmmm.mmmmmm.mmmm......wwwwwwwwww
+    G0  build + tests    □ 31 min 0 s                                           |....ddddmmmmmmmmmmmmmmmmwwwwwwwwwwwww                                           
+    G1  self-map         ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G2  boot probe       ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G3  self-edit probe  ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    goes live            ·                                                      |....ddddddddddmmmmmmmmmmmmm                                                     
+    G4  scored vs LKG    · scored only if INIT has sealed tasks (none on a fres…|....ddddmmmmmmmmmmmmmmmmmmmddddddddddddddddddddddddddddddddddddddddddddddddddddd

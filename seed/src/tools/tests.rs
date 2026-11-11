@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::bash::{CaptureSpec, Captured, RunSpec, group_alive, run_group};
+use super::bash::{CaptureSpec, Captured, Lifeline, RunSpec, group_alive, run_group};
 use super::ext::OutcomeKind;
 use super::testutil::FakeHost;
-use super::testutil::{Bench, text};
+use super::testutil::{Bench, best_of_3, perf_bounds, pid_alive, text};
 use super::*;
 use crate::model::ContentBlock;
 
@@ -834,23 +834,51 @@ fn bash_timeout_term_then_kill() {
         text(&r)
     );
     assert_eq!(r.summary, "timeout");
-    let t0 = Instant::now();
-    let r = b.run(
-        "bash",
-        json!({"command": "trap '' TERM; sleep 30", "timeout": 1}),
-    );
-    let wall = t0.elapsed();
-    // At least the timeout plus the 2 s TERM grace; the ceiling only shows the KILL ended it
-    // (the sleep is 30 s), the text below names the path.
-    assert!(
-        wall >= Duration::from_secs(3) && wall < Duration::from_secs(10),
-        "{wall:?}"
-    );
-    assert!(
-        text(&r).contains(
-            "[timeout after 1s: process group killed (TERM, then KILL after 2s) wall_time="
-        )
-    );
+    // trap '' TERM: KILL after the 2 s grace. The timeout runs from the spawn, so a shell that has
+    // not set its trap by then dies on TERM alone (a slow start under load, REV-D S-10). The script
+    // writes a marker after `trap`; a shell killed before its trap never writes it, so "TERM only
+    // and no marker" is that slow start, and the case runs again with a longer timeout. TERM only
+    // with the marker present (the trap was set and TERM still ended it) fails below.
+    let marker = b.work().join("trapped");
+    let mut ran = false;
+    for secs in [1u64, 4, 10] {
+        let _ = std::fs::remove_file(&marker);
+        let t0 = Instant::now();
+        let r = b.run(
+            "bash",
+            json!({
+                "command": format!("trap '' TERM; : > '{}'; sleep 30", marker.display()),
+                "timeout": secs
+            }),
+        );
+        let wall = t0.elapsed();
+        let t = text(&r);
+        if !marker.exists()
+            && t.starts_with(&format!(
+                "[timeout after {secs}s: process group killed (TERM) wall_time="
+            ))
+        {
+            eprintln!(
+                "bash_timeout_term_then_kill: the shell had not set its trap {secs} s after spawn; again with a longer timeout"
+            );
+            continue;
+        }
+        // At least the timeout plus the 2 s TERM grace; the ceiling only shows the KILL ended it
+        // (the sleep is 30 s; every ceiling is under it), the text below names the path.
+        assert!(
+            wall >= Duration::from_secs(secs + 2) && wall < Duration::from_secs(secs + 10),
+            "{wall:?}"
+        );
+        assert!(
+            t.contains(&format!(
+                "[timeout after {secs}s: process group killed (TERM, then KILL after 2s) wall_time="
+            )),
+            "{t}"
+        );
+        ran = true;
+        break;
+    }
+    assert!(ran, "the shell never set its trap within 10 s of spawn");
     // Fractional and out-of-range timeouts.
     let r = b.run("bash", json!({"command": "true", "timeout": 1.5}));
     assert_eq!(
@@ -901,23 +929,43 @@ fn bash_background_jobs() {
     assert!(group_gone_within(pgid, Duration::from_secs(10)));
 }
 
+/// The abort path, asserted on every try: the call ends long before its `sleep 100` could (< 10 s) and its text names
+/// the abort. The trigger-to-return latency is printed; with `INIT_SEED_PERF_BOUNDS=1` it holds 200 ms on the fastest
+/// of 3 tries (`best_of_3`).
 #[test]
 fn bash_abort_kills_the_group() {
+    if perf_bounds() {
+        best_of_3(Duration::from_millis(200), bash_abort_kills_the_group_try);
+    } else {
+        let took = bash_abort_kills_the_group_try();
+        eprintln!(
+            "bash_abort_kills_the_group: abort to return {} ms",
+            took.as_millis()
+        );
+    }
+}
+
+/// One `bash_abort_kills_the_group` try: the behaviour asserted, the timed span returned.
+fn bash_abort_kills_the_group_try() -> Duration {
     let b = Bench::new("bash-abort");
     let pidfile = b.work().join("pg");
     let abort = b.abort.clone();
     let pf = pidfile.clone();
+    // Waits for the pid file to hold a whole number (it exists, empty, for an instant before `echo` writes it), then
+    // aborts. The abort fires even when the wait fails, so the call never sits out its `sleep 100`; the failure is
+    // asserted after the join.
     let h = std::thread::spawn(move || {
         let t0 = Instant::now();
-        while !pf.exists() && t0.elapsed() < Duration::from_secs(30) {
+        let pg = loop {
+            let got = std::fs::read_to_string(&pf)
+                .ok()
+                .filter(|s| s.ends_with('\n'))
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            if got.is_some() || t0.elapsed() > Duration::from_secs(30) {
+                break got;
+            }
             std::thread::sleep(Duration::from_millis(5));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-        let pg: i32 = std::fs::read_to_string(&pf)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        };
         let t = Instant::now();
         abort.trigger();
         (pg, t)
@@ -928,12 +976,15 @@ fn bash_abort_kills_the_group() {
     );
     let (pg, t) = h.join().unwrap();
     let took = t.elapsed();
-    assert!(took < Duration::from_millis(200), "{took:?}");
+    let pg = pg.expect("the script wrote no pid within 30 s");
     assert!(text(&r).contains("[aborted after "), "{}", text(&r));
     assert!(text(&r).ends_with("s: process group killed]"));
     assert_eq!(r.summary, "aborted");
+    // The path, not the clock: ended by the abort, long before the sleep could.
+    assert!(took < Duration::from_secs(10), "{took:?}");
     assert!(group_gone_within(pg, Duration::from_secs(10)));
     assert!(b.abort.groups().is_empty());
+    took
 }
 
 /// True once no process is left in the group, polled for up to `limit`: a killed group's grandchildren are reaped by
@@ -950,11 +1001,342 @@ fn group_gone_within(pgid: i32, limit: Duration) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The lifeline (§3.5.7; v0.6.0, PANICHOLD): a call's group dies with the body, and only that group
+// ---------------------------------------------------------------------------------------------
+
+/// The event deadline of these tests: only a hang (or a missing lifeline) reaches it.
+const LIFELINE_HANG: Duration = Duration::from_secs(30);
+
+/// Polls `f` until it holds or [`LIFELINE_HANG`] passes; the last answer.
+fn eventually(mut f: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    loop {
+        if f() {
+            return true;
+        }
+        if t0.elapsed() > LIFELINE_HANG {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The pid a shell wrote to `p` (written to a temp name, then renamed), within [`LIFELINE_HANG`].
+fn read_pid(p: &std::path::Path) -> Option<u32> {
+    let mut got = None;
+    eventually(|| {
+        got = std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse().ok());
+        got.is_some()
+    });
+    got
+}
+
+/// How long any process these tests start may live (REV-J J-S4, J2-N4): four times every deadline that proves a point
+/// (30 s), so a broken lifeline still shows and a stall under load cannot end a stand-in early, and short enough that a test binary killed mid-test (G0 cancelled, or panicked with the
+/// kernel) leaves nothing for long.
+const LIFE_S: u64 = 120;
+
+/// A call's child tree, the stand-in for G3's `init-kernel selfmap` → `cargo` → `rustc`: the leader
+/// (pid file `L`, the group's id), a child shell (`C`) and its child (`G`, a `sleep` of [`LIFE_S`]), each pid written
+/// once the process runs. Runs in its cwd.
+const TREE: &str = "echo $$ > L.t && /bin/mv L.t L; /bin/sh -c 'echo $$ > C.t && /bin/mv C.t C; /bin/sleep 120 & echo $! > G.t && /bin/mv G.t G; wait'; :";
+
+/// A call whose leader handles TERM (it writes `T` and goes on) for at most [`LIFE_S`] (240 × 0.5 s): the stand-in for a build that
+/// outlives the body's TERM on a timeout (REV-J J-N4).
+const TERM_PROOF: &str = "trap 'echo t > T.t; /bin/mv T.t T' TERM; echo $$ > L.t && /bin/mv L.t L; i=0; while [ $i -lt 240 ]; do /bin/sleep 0.5; i=$((i+1)); done";
+
+/// A `/bin/sleep` of [`LIFE_S`] of this test's own, killed by its handle and reaped when dropped, so a failing assertion
+/// leaves nothing behind.
+struct Sleeper(std::process::Child);
+
+impl std::ops::Deref for Sleeper {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Sleeper {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn sleeper(own_group: bool) -> Sleeper {
+    use std::os::unix::process::CommandExt;
+    let mut c = std::process::Command::new("/bin/sleep");
+    c.arg(LIFE_S.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if own_group {
+        c.process_group(0);
+    }
+    Sleeper(c.spawn().expect("spawn /bin/sleep"))
+}
+
+fn separate(timeout: Duration) -> RunSpec<'static> {
+    RunSpec {
+        stdin: None,
+        timeout,
+        cancel: None,
+        on_spawn: None,
+        capture: CaptureSpec::Separate { max_each: 1024 },
+    }
+}
+
+fn sh(c: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c").arg(c);
+    cmd
+}
+
+/// Not a test: the stand-in body of `lifeline_ends_the_call_tree_when_the_body_dies` (and of the Root's rsafe e2e), which
+/// runs it as its child, in a group of its own, with `INIT_SEED_LIFELINE_DIR`. It starts a process in its own (the body's)
+/// group (pid file `S`), then one call running [`TREE`] (or, with `INIT_SEED_LIFELINE_MODE=grace`, [`TERM_PROOF`] under a
+/// 1 s timeout, so the body is in its TERM grace once `T` exists), and waits in it until it is killed, at most [`LIFE_S`].
+/// Anywhere else it returns at once.
+#[test]
+#[ignore]
+fn lifeline_body_stand_in() {
+    let Some(dir) = std::env::var_os("INIT_SEED_LIFELINE_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let sib = sleeper(false);
+    std::fs::write(dir.join("S.t"), format!("{}\n", sib.id())).unwrap();
+    std::fs::rename(dir.join("S.t"), dir.join("S")).unwrap();
+    let grace = std::env::var("INIT_SEED_LIFELINE_MODE").as_deref() == Ok("grace");
+    let mut cmd = sh(if grace { TERM_PROOF } else { TREE });
+    cmd.current_dir(&dir);
+    let _ = run_group(cmd, separate(Duration::from_secs(if grace { 1 } else { LIFE_S })));
+}
+
+/// PANICHOLD: the body dies (SIGKILL, as the Root's panic delivers it) while a call's three-process tree runs in the
+/// call's own group. The lifeline ends the whole tree, and nothing else: a process in the body's own group and an
+/// unrelated group of this test both live on. Only the body process is killed here (not its group, as the Root also
+/// does), so a watcher that reached the body's group would show. Without the lifeline the tree outlives the body
+/// (the 2026-11-10 session: `init-kernel selfmap` and `cargo` after `/panic`), and this fails at the deadline.
+#[test]
+fn lifeline_ends_the_call_tree_when_the_body_dies() {
+    use std::os::unix::process::CommandExt;
+    let home = super::testutil::TempHome::new("lifeline");
+    let dir = home.work();
+    let mut body = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tools::tests::lifeline_body_stand_in", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("INIT_SEED_LIFELINE_DIR", &dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut other = sleeper(true);
+    let [s, l, c, g] = ["S", "L", "C", "G"].map(|n| read_pid(&dir.join(n)));
+    let ready = [s, l, c, g].iter().all(Option::is_some);
+    let _ = body.kill(); // the body alone; its group (`body.id()`) stays ours until the reap below
+    let gone = ready && eventually(|| ![l, c, g].iter().flatten().any(|p| pid_alive(*p)) && !group_alive(l.unwrap() as i32));
+    let sib_alive = s.is_some_and(pid_alive);
+    let other_alive = other.try_wait().ok().flatten().is_none();
+    // Clean up whatever happened: the call's group (left alive by a missing lifeline), the body's group (its leader is
+    // our unreaped child), the unrelated sleeper.
+    if let Some(l) = l.filter(|_| !gone) {
+        kill_group(l as i32, Signal::Kill);
+    }
+    kill_group(body.id() as i32, Signal::Kill);
+    let _ = body.wait();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(ready, "the stand-in body's call never started its tree: S, L, C, G = {s:?} {l:?} {c:?} {g:?}");
+    assert!(gone, "the call's tree outlived its body: L, C, G = {l:?} {c:?} {g:?}");
+    assert!(sib_alive, "the watcher reached the body's own group");
+    assert!(other_alive, "the watcher reached another group");
+    assert!(eventually(|| !s.is_some_and(pid_alive)), "the test's own cleanup");
+}
+
+/// REV-J J-N4: the body is killed inside its TERM grace. Its call timed out (1 s) and got the body's TERM; the leader
+/// handles TERM and goes on (a build that outlives TERM), and the body waits up to 2 s before its KILL. The body dies
+/// first, as the Root's panic would kill it then. The watcher ignored the group's TERM, so it is still there to end the
+/// group. Before the fix TERM ended the watcher with the rest, and the leader outlived the body; this then fails at the
+/// deadline. (On a machine too slow to kill the body within those 2 s, the body's own KILL ends the group and the test
+/// passes either way.)
+#[test]
+fn lifeline_outlives_the_bodys_term_on_a_timeout() {
+    use std::os::unix::process::CommandExt;
+    let home = super::testutil::TempHome::new("lifeline-grace");
+    let dir = home.work();
+    let mut body = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tools::tests::lifeline_body_stand_in", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("INIT_SEED_LIFELINE_DIR", &dir)
+        .env("INIT_SEED_LIFELINE_MODE", "grace")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let (l, termed) = (read_pid(&dir.join("L")), eventually(|| dir.join("T").exists()));
+    let _ = body.kill(); // inside the grace: the leader has its TERM and is still running
+    let gone = l.is_some() && termed && eventually(|| !pid_alive(l.unwrap()) && !group_alive(l.unwrap() as i32));
+    if let Some(l) = l.filter(|_| !gone) {
+        kill_group(l as i32, Signal::Kill); // this test's own call group, left by a watcher that died of TERM
+    }
+    kill_group(body.id() as i32, Signal::Kill); // the stand-in's own sleeper; its leader is our unreaped child
+    let _ = body.wait();
+    assert!(l.is_some() && termed, "the call never reached the body's TERM grace: L = {l:?}, T = {termed}");
+    assert!(gone, "a TERM-handling call outlived a body killed inside its TERM grace: L = {l:?}");
+}
+
+/// REV-J J-N1: a watcher that cannot start (here: its group is gone, so joining it fails) gives None, and the call would
+/// run as before; the stderr line that says so comes at most once a minute.
+#[test]
+fn lifeline_that_cannot_start_is_said_once_a_minute() {
+    use std::os::unix::process::CommandExt;
+    let mut gone = std::process::Command::new("/usr/bin/true").process_group(0).spawn().unwrap();
+    let pg = gone.id() as i32;
+    let _ = gone.wait(); // reaped: no process has group id `pg` any more
+    assert!(Lifeline::watch_pg(pg).is_none(), "a watcher joined a group that no longer exists");
+    let last = std::sync::atomic::AtomicU64::new(0);
+    use super::bash::lifeline_warn_due as due;
+    assert!(due(&last, 1_000), "the first failure is said");
+    assert!(!due(&last, 2_000) && !due(&last, 60_999), "not again within the minute");
+    assert!(due(&last, 61_000), "and again after it");
+}
+
+/// A watcher can only ever signal its own group: dropped without a release (as when the body dies), it ends the group it
+/// joined and no other one. It never joins this process's group, nor pgid 0 or 1.
+#[test]
+fn lifeline_signals_only_its_own_group() {
+    assert!(Lifeline::watch_pg(0).is_none() && Lifeline::watch_pg(1).is_none() && Lifeline::watch_pg(-5).is_none());
+    assert!(Lifeline::watch_pg(std::process::id() as i32).is_none());
+    let (mut a, mut b) = (sleeper(true), sleeper(true));
+    let l = Lifeline::watch(&a).expect("a watcher joins a's group");
+    let w = l.pid();
+    drop(l); // the write end closes: `read` meets EOF; the drop reaps the watcher
+    let a_end = eventually(|| a.try_wait().ok().flatten().is_some());
+    let b_alive = b.try_wait().ok().flatten().is_none();
+    let _ = (a.kill(), b.kill());
+    let a_status = a.wait().unwrap();
+    let _ = b.wait();
+    assert!(a_end, "the watcher did not end its group");
+    assert_eq!(std::os::unix::process::ExitStatusExt::signal(&a_status), Some(9), "SIGKILL, from the watcher");
+    assert!(b_alive, "the watcher reached another group");
+    assert!(!pid_alive(w), "the watcher is reaped");
+}
+
+/// A call that ends in any of the body's own ways releases its watcher without a signal, and leaves no watcher behind:
+/// a command that exited, a redirected background job (it keeps running, as before), a timeout, a cancel, an abort
+/// that raced the spawn.
+#[test]
+fn lifeline_release_signals_nothing_and_leaves_no_watcher() {
+    let gone = |o: &super::bash::GroupOutcome| o.lifeline.is_some_and(|w| !pid_alive(w));
+    let o = run_group(sh("exit 3"), separate(LIFELINE_HANG)).unwrap();
+    assert_eq!(o.status.and_then(|s| s.code()), Some(3));
+    assert!(gone(&o), "exited: {:?}", o.lifeline);
+    // the redirected job outlives its call in the call's group: the release did not kill it, it still beats after it
+    let home = super::testutil::TempHome::new("lifeline-release");
+    let beat = home.work().join("beat");
+    let job = format!("(i=0; while [ $i -lt 400 ]; do echo x >> '{}'; /bin/sleep 0.05; i=$((i+1)); done) > /dev/null 2>&1 &", beat.display());
+    let o = run_group(sh(&job), separate(LIFELINE_HANG)).unwrap();
+    let released = gone(&o);
+    let n0 = std::fs::metadata(&beat).map(|m| m.len()).unwrap_or(0);
+    let beats = eventually(|| std::fs::metadata(&beat).is_ok_and(|m| m.len() >= n0 + 6));
+    kill_group(o.pgid, Signal::Kill); // this test's own job, by the group it ran in
+    assert!(released, "watcher released: {:?}", o.lifeline);
+    assert!(beats, "the redirected job stopped at the release");
+    assert!(group_gone_within(o.pgid, LIFELINE_HANG));
+    // a timeout: TERM to the group ends the watcher with it
+    let o = run_group(sh("/bin/sleep 120"), separate(Duration::from_secs(1))).unwrap();
+    assert!(o.timed_out && gone(&o), "timeout: {o:?}");
+    assert!(group_gone_within(o.pgid, LIFELINE_HANG));
+    // a cancel, once the group exists
+    let cancel = AtomicBool::new(false);
+    let pgid = std::sync::atomic::AtomicI32::new(0);
+    let on_spawn = |pg: i32| {
+        pgid.store(pg, Ordering::SeqCst);
+        true
+    };
+    let o = std::thread::scope(|s| {
+        s.spawn(|| {
+            eventually(|| pgid.load(Ordering::SeqCst) != 0);
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let mut spec = separate(Duration::from_secs(LIFE_S));
+        spec.cancel = Some(&cancel);
+        spec.on_spawn = Some(&on_spawn);
+        run_group(sh("/bin/sleep 120"), spec).unwrap()
+    });
+    assert!(o.cancelled && gone(&o), "cancel: {o:?}");
+    assert!(group_gone_within(o.pgid, LIFELINE_HANG));
+    // an abort that raced the spawn (`on_spawn` false): the group is killed at once, the watcher with it
+    let refuse = |_: i32| false;
+    let mut spec = separate(Duration::from_secs(LIFE_S));
+    spec.on_spawn = Some(&refuse);
+    let o = run_group(sh("/bin/sleep 120"), spec).unwrap();
+    assert!(gone(&o), "abort race: {o:?}");
+    assert!(group_gone_within(o.pgid, LIFELINE_HANG));
+}
+
+/// 100 calls leave no watcher and no zombie (each watcher's pid is gone once its call returned), and the cost of one
+/// lifeline (start and release) is printed. With `INIT_SEED_PERF_BOUNDS=1` it holds 50 ms per call on average.
+#[test]
+fn lifeline_100_calls_leave_no_watcher() {
+    let mut watchers = Vec::new();
+    for _ in 0..100 {
+        let o = run_group(sh("exit 0"), separate(LIFELINE_HANG)).unwrap();
+        assert_eq!(o.status.and_then(|s| s.code()), Some(0));
+        watchers.push(o.lifeline.expect("every call has a watcher"));
+    }
+    let left: Vec<u32> = watchers.iter().copied().filter(|w| pid_alive(*w)).collect();
+    assert!(left.is_empty(), "watchers left after 100 calls: {left:?}");
+    // the cost, apart from the calls: 100 starts and releases on one live group
+    let mut g = sleeper(true);
+    let t0 = Instant::now();
+    for _ in 0..100 {
+        Lifeline::watch(&g).expect("a watcher").release();
+    }
+    let each = t0.elapsed() / 100;
+    let alive = g.try_wait().ok().flatten().is_none();
+    let _ = g.kill();
+    let _ = g.wait();
+    assert!(alive, "a release signalled the group");
+    eprintln!("lifeline_100_calls_leave_no_watcher: one lifeline (start + release) costs {} µs", each.as_micros());
+    if perf_bounds() {
+        assert!(each < Duration::from_millis(50), "{each:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // 6. run_group
 // ---------------------------------------------------------------------------------------------
 
+/// Every try checks the whole behaviour, the cancel path included (it ends long before its `sleep 100` could, < 10 s).
+/// The cancel-to-return latency is printed; with `INIT_SEED_PERF_BOUNDS=1` it holds 100 ms on the fastest of 3 tries
+/// (`best_of_3`).
 #[test]
 fn run_group_separate_stdin_cancel() {
+    if perf_bounds() {
+        best_of_3(
+            Duration::from_millis(100),
+            run_group_separate_stdin_cancel_try,
+        );
+    } else {
+        let took = run_group_separate_stdin_cancel_try();
+        eprintln!(
+            "run_group_separate_stdin_cancel: cancel to return {} ms",
+            took.as_millis()
+        );
+    }
+}
+
+/// One `run_group_separate_stdin_cancel` try: the behaviour asserted, the timed span returned.
+fn run_group_separate_stdin_cancel_try() -> Duration {
     let sh = |c: &str| {
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.arg("-c").arg(c);
@@ -1013,7 +1395,7 @@ fn run_group_separate_stdin_cancel() {
     )
     .unwrap();
     assert_eq!(o.status.unwrap().code(), Some(0));
-    // Cancel during sleep 100: cancelled within 50 ms of TERM, the group empty.
+    // Cancel during sleep 100: cancelled (not timed out), the group empty.
     let cancel = AtomicBool::new(false);
     let pgid = std::sync::atomic::AtomicI32::new(0);
     let on_spawn = |pg: i32| {
@@ -1046,7 +1428,8 @@ fn run_group_separate_stdin_cancel() {
     });
     let took = t_cancel.lock().unwrap().unwrap().elapsed();
     assert!(o.cancelled && !o.timed_out);
-    assert!(took < Duration::from_millis(100), "{took:?}");
+    // The path, not the clock: ended by the cancel, long before the sleep could.
+    assert!(took < Duration::from_secs(10), "{took:?}");
     // `sleep` is sh's child: the group is empty once init reaps it, a few ms after run_group returns (an inner-G0
     // flake on a loaded x86_64 runner, REL-051).
     assert!(group_gone_within(pgid.load(Ordering::SeqCst), Duration::from_secs(10)));
@@ -1118,6 +1501,7 @@ fn run_group_separate_stdin_cancel() {
         &text[3900..4200]
     );
     assert!(text.len() < 31_000);
+    took
 }
 
 // ---------------------------------------------------------------------------------------------

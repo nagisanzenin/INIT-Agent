@@ -8,7 +8,7 @@
 //! milestone|slice`, and `sealed.g4_slice` on the control link.
 
 mod admit;
-mod audit;
+pub(crate) mod audit;
 mod exact; // G4 v2 statistics (M7, lane ROOT-S1b)
 mod gog;
 mod pack; // M7 S v1: pack install, draw, partitions (lane ROOT-S1a)

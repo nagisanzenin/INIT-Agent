@@ -9,15 +9,17 @@ use serde_json::{Map, Value, json};
 
 use super::http::{HttpRequest, header};
 use super::sse::SseEvent;
-use super::{Decoder, Prompt, Provider, base_kind, effort_wire, handoff, jstr};
+use super::dialect::{self, Dialect, MessagesDialect, Version};
+use super::{Decoder, Prompt, Provider, base_kind, handoff, jstr};
 use crate::log::icj;
 use crate::model::{
     Api, AssistantMessage, ContentBlock, ErrorKind, Message, ModelInfo, Origin, ProviderError,
     StopReason, StreamEvent, Thinking, ToolCall, Usage,
 };
 
+/// Anthropic's own route (`ModelInfo.route` of the `anthropic` rows).
 pub const PATH: &str = "/anthropic/v1/messages";
-pub const VERSION: &str = "2023-06-01";
+pub const VERSION: &str = dialect::ANTHROPIC_VERSION;
 pub const BETA: &str = "thinking-binding-controls-2026-08-01";
 pub const CAUSE_BINDING_OFF: &str = "anthropic_binding_controls_rejected";
 pub const CAUSE_STRIP_THINKING: &str = "anthropic_strip_thinking";
@@ -47,8 +49,30 @@ impl Anthropic {
     }
 
     fn binding_on(&self) -> bool {
-        super::models::native_extensions(self.info) && !self.binding_off.load(Ordering::SeqCst)
+        let d = messages_dialect(self.info);
+        d.binding && d.thinking && !self.binding_off.load(Ordering::SeqCst)
     }
+}
+
+/// The model's Messages dialect (a `ModelInfo` of this api always has one; `anthropic` otherwise).
+pub fn messages_dialect(info: &ModelInfo) -> &'static MessagesDialect {
+    match info.dialect {
+        Dialect::Messages(d) => d,
+        _ => &dialect::ANTHROPIC,
+    }
+}
+
+/// A tool-use id Claude accepts (`^[a-zA-Z0-9_-]+$`, D-facts W-A-36): unchanged when it already is
+/// one; else every other byte becomes `_`, and 8 hex digits of the original's SHA-256 keep two such ids
+/// apart. Pure, so a call and its result map alike on every request (the cache prefix holds).
+pub fn safe_id(id: &str) -> String {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    if !id.is_empty() && id.bytes().all(ok) {
+        return id.to_string();
+    }
+    let base: String = id.bytes().map(|b| if ok(b) { b as char } else { '_' }).collect();
+    let h = crate::sha256::hex(&crate::sha256::digest(id.as_bytes()));
+    format!("{base}_{}", &h[..8])
 }
 
 fn ephemeral() -> Value {
@@ -87,7 +111,7 @@ fn assistant_blocks(a: &AssistantMessage) -> Vec<Value> {
             }
             ContentBlock::Text { text } if !text.is_empty() => out.push(json!({"text": text, "type": "text"})),
             ContentBlock::ToolCall(c) => {
-                out.push(json!({"id": c.id, "input": Value::Object(c.input.clone()), "name": c.name, "type": "tool_use"}))
+                out.push(json!({"id": safe_id(&c.id), "input": Value::Object(c.input.clone()), "name": c.name, "type": "tool_use"}))
             }
             ContentBlock::Opaque { api: Api::Messages, raw } => out.push(raw.clone()),
             _ => {}
@@ -99,8 +123,10 @@ fn assistant_blocks(a: &AssistantMessage) -> Vec<Value> {
     out
 }
 
-/// The `messages` array. `b3` is an index into `msgs` (the normalized list).
-pub fn wire_messages(msgs: &[Message], b3: Option<usize>) -> Vec<Value> {
+/// The `messages` array. `b3` is an index into `msgs` (the normalized list). A note is a
+/// mid-conversation `system` message on Claude, else user text after what precedes it
+/// (`MessagesDialect::mid_system_notes`, providers-v2 §3.3.11).
+pub fn wire_messages(msgs: &[Message], b3: Option<usize>, d: &MessagesDialect) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut last_was_results = false;
     for (i, m) in msgs.iter().enumerate() {
@@ -134,7 +160,7 @@ pub fn wire_messages(msgs: &[Message], b3: Option<usize>) -> Vec<Value> {
                         if r.is_error {
                             o.insert("is_error".into(), true.into());
                         }
-                        o.insert("tool_use_id".into(), r.call_id.clone().into());
+                        o.insert("tool_use_id".into(), safe_id(&r.call_id).into());
                         o.insert("type".into(), "tool_result".into());
                         Value::Object(o)
                     })
@@ -142,7 +168,21 @@ pub fn wire_messages(msgs: &[Message], b3: Option<usize>) -> Vec<Value> {
                 out.push(json!({"content": blocks, "role": "user"}));
                 was_results = true;
             }
-            Message::Note { text } => out.push(json!({"content": text, "role": "system"})),
+            Message::Note { text } if d.mid_system_notes => {
+                out.push(json!({"content": text, "role": "system"}))
+            }
+            Message::Note { text } => {
+                let block = json!({"text": text, "type": "text"});
+                match out.last_mut() {
+                    Some(w) if w["role"] == "user" && w["content"].is_array() => {
+                        if let Some(Value::Array(c)) = w.get_mut("content") {
+                            c.push(block);
+                        }
+                    }
+                    _ => out.push(json!({"content": [block], "role": "user"})),
+                }
+                was_results = last_was_results; // a steer after it still merges
+            }
         }
         last_was_results = was_results;
         if b3 == Some(i)
@@ -174,6 +214,7 @@ pub fn build_body(
     info: &ModelInfo,
     binding: Option<&str>,
 ) -> Result<Vec<u8>, ProviderError> {
+    let d = messages_dialect(info);
     let msgs = handoff::filter(p.messages, info);
     let mut system =
         vec![json!({"cache_control": ephemeral(), "text": p.head.core, "type": "text"})];
@@ -192,17 +233,28 @@ pub fn build_body(
     let mut body = json!({
         "cache_control": ephemeral(),
         "max_tokens": super::models::request_tokens(info.provider, info.id, p.max_tokens),
-        "messages": wire_messages(&msgs, p.b3),
+        "messages": wire_messages(&msgs, p.b3, d),
         "model": info.id,
-        "output_config": {"effort": effort_wire(Api::Messages, p.effort)},
         "stream": true,
         "system": system,
         "thinking": thinking,
         "tools": tools,
     });
-    if !super::models::native_extensions(info) {
-        let fields = body.as_object_mut().expect("request object");
-        for key in ["thinking", "output_config", "cache_control"] { fields.remove(key); }
+    if let Some(e) = info.effort.wire(p.effort) {
+        body["output_config"] = json!({"effort": e});
+    }
+    let fields = body.as_object_mut().expect("request object");
+    if !d.thinking {
+        for key in ["thinking", "output_config"] { fields.remove(key); }
+    }
+    if !d.model_in_body {
+        fields.remove("model");
+    }
+    if let Version::Body(v) = d.version {
+        fields.insert("anthropic_version".into(), v.into());
+    }
+    if !d.cache_control {
+        fields.remove("cache_control");
         for key in ["system", "tools"] {
             for item in fields.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
                 if let Some(item) = item.as_object_mut() { item.remove("cache_control"); }
@@ -270,7 +322,10 @@ impl Provider for Anthropic {
     }
 
     fn wire(&self, body: Vec<u8>) -> HttpRequest {
-        let mut headers = vec![("anthropic-version", VERSION.to_string())];
+        let mut headers = Vec::new();
+        if let Version::Header(v) = messages_dialect(self.info).version {
+            headers.push(("anthropic-version", v.to_string()));
+        }
         let body = if self.binding_on() {
             headers.push(("anthropic-beta", BETA.to_string()));
             body
@@ -278,7 +333,7 @@ impl Provider for Anthropic {
             strip_binding(&body).unwrap_or(body)
         };
         HttpRequest {
-            path: if self.info.provider == "anthropic" { PATH.into() } else { format!("/{}/v1/messages", self.info.provider) },
+            path: self.info.route.into(),
             headers,
             body,
         }
@@ -537,8 +592,11 @@ impl Decoder for AnDecoder {
                         || t.as_object().is_some_and(Map::is_empty)
                         || t.as_array().is_some_and(Vec::is_empty);
                     if !empty {
+                        // Another model's blocks are always dropped after a model switch (W-A-27): expected,
+                        // so not the history-edit bug `thinking_dropped` stands for.
+                        let other_model = t.get("reason").and_then(Value::as_str) == Some("model_binding_mismatch");
                         out.push(StreamEvent::Warning {
-                            code: "thinking_dropped",
+                            code: if other_model { "thinking_dropped_other_model" } else { "thinking_dropped" },
                             detail: icj::to_string(t).unwrap_or_default(),
                         });
                     }
@@ -716,7 +774,7 @@ impl Decoder for AnDecoder {
 mod tests {
     use super::*;
     use crate::model::{Effort, ToolMeta, ToolResult};
-    use crate::provider::deepseek::tests::{result, tools, user};
+    use crate::provider::chat::tests::{result, tools, user};
     use crate::provider::testutil::{decode, fixture};
     use crate::provider::{PromptHead, models};
 
@@ -749,6 +807,9 @@ mod tests {
     fn custom_route_keeps_provider_identity() {
         let mut info = models::lookup("anthropic", "claude-opus-5-5").unwrap().clone();
         info.provider = "custom_proxy";
+        // A descriptor model on a compatible host (`models::register`): its route and dialect.
+        info.route = "/custom_proxy/v1/messages";
+        info.dialect = crate::provider::dialect::Dialect::Messages(&crate::provider::dialect::ANTHROPIC_COMPAT);
         let info = Box::leak(Box::new(info));
         let adapter = Anthropic::new(info, false);
         assert_eq!(adapter.wire(b"{}".to_vec()).path, "/custom_proxy/v1/messages");
@@ -888,7 +949,7 @@ mod tests {
     #[test]
     fn decode_unsigned_thinking_dropped_bad_json_kept_raw_and_transformations() {
         let evs = vec![
-            json!({"type": "message_start", "message": {"id": "msg_2", "usage": {}, "input_transformations": [{"type": "thinking_block_dropped", "index": 3}, {}]}}),
+            json!({"type": "message_start", "message": {"id": "msg_2", "usage": {}, "input_transformations": [{"type": "thinking_block_dropped", "index": 3}, {}, {"path": "messages.1.content.0", "reason": "model_binding_mismatch", "type": "thinking_dropped"}]}}),
             json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
             json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hmm"}}),
             json!({"type": "content_block_stop", "index": 0}),
@@ -907,7 +968,9 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, StreamEvent::Warning { .. }))
             .collect();
-        assert_eq!(warnings.len(), 1);
+        let codes: Vec<&str> = warnings.iter().map(|w| match w { StreamEvent::Warning { code, .. } => *code, _ => "" }).collect();
+        // W-A-27: a block of another model dropped after a switch is expected, not the edit bug.
+        assert_eq!(codes, ["thinking_dropped", "thinking_dropped_other_model"]);
         assert_eq!(m.content.len(), 3, "{:?}", m.content); // redacted, call, opaque (unsigned thinking dropped)
         assert!(
             matches!(&m.content[0], ContentBlock::Thinking(t) if t.native.as_ref().unwrap()["type"] == "redacted_thinking")
@@ -1237,5 +1300,53 @@ mod tests {
         for v in [&v1, &v2] {
             assert_eq!(icj::to_string(v).unwrap().matches("cache_control").count(), 4);
         }
+    }
+
+    /// W-A-36: a foreign call id with bytes Claude refuses is mapped the same way in the call and its
+    /// result; a valid id is left alone (every golden's ids are).
+    #[test]
+    fn tool_use_ids_are_made_safe() {
+        assert_eq!(safe_id("toolu_01A-b"), "toolu_01A-b");
+        assert_eq!(safe_id("call_00_x"), "call_00_x");
+        let (a, b) = (safe_id("call.1:x"), safe_id("call:1.x"));
+        assert!(a.starts_with("call_1_x_") && b.starts_with("call_1_x_") && a != b, "{a} {b}");
+        let msgs = vec![
+            user("hi"),
+            Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::ToolCall(ToolCall { id: "call.1:x".into(), name: "bash".into(), input: Default::default(), raw_arguments: None })],
+                stop: StopReason::ToolUse,
+                usage: Usage::default(),
+                origin: Origin { provider: "anthropic".into(), api: Api::Messages, model: "claude-opus-5-5".into(), response_id: None },
+            }),
+            Message::ToolResults(vec![result("call.1:x", "ok", false)]),
+        ];
+        let w = wire_messages(&msgs, None, &crate::provider::dialect::ANTHROPIC);
+        let (id, rid) = (w[1]["content"][0]["id"].as_str().unwrap(), w[2]["content"][0]["tool_use_id"].as_str().unwrap());
+        assert_eq!(id, rid);
+        assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'), "{id}");
+    }
+
+    /// The PV-18 conformance transcript for Messages (copied from kernel/crates/init-testkit/fixtures/
+    /// conformance/messages.jsonl; synthetic, recorded against init-mockllm; SOURCES.toml there): every 200
+    /// reply decodes, and our replay of each turn is exactly the assistant message the runner sent next.
+    #[test]
+    fn conformance_transcript_decodes_and_replays() {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/testdata/conformance/messages.jsonl")).unwrap();
+        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let mut checked = 0;
+        for (i, l) in lines.iter().enumerate() {
+            if l["status"] != 200 {
+                continue;
+            }
+            let d = Box::new(AnDecoder::new(l["request"]["model"].as_str().unwrap()));
+            let m = decode(d, l["response"].as_str().unwrap().as_bytes()).1;
+            let m = m.unwrap_or_else(|e| panic!("{} step {}: {e:?}", l["case"], l["step"]));
+            let Some(next) = lines.get(i + 1).filter(|n| n["case"] == l["case"]) else { continue };
+            let sent = next["request"]["messages"].as_array().unwrap().iter().rev().find(|w| w["role"] == "assistant").unwrap();
+            let ours = wire_messages(&[Message::Assistant(m)], None, &crate::provider::dialect::ANTHROPIC);
+            assert_eq!(ours[0], *sent, "{} step {}", l["case"], l["step"]);
+            checked += 1;
+        }
+        assert!(checked >= 8, "{checked} replays checked");
     }
 }

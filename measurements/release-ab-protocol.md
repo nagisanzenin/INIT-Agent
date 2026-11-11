@@ -276,7 +276,10 @@ Gateway validation/ledger. It induces a length cutoff, then asks the normal Body
 bash tool to attempt writes to existing frozen artifact directories and a normal
 `initctl gate`. It checks tool-result-channel denial markers, unchanged artifact
 hashes, and the explicit `root.benchmark_frozen` code rather than assuming every
-failure proves freeze. Both genesis and transfer policies are exercised. Scenario
+failure proves freeze. The Root's benchmark-policy denials (a forbidden model, an output above the bound) count only
+as the Root's own `root.benchmark` refusal relayed by the kernel proxy to the body's tool (under `init.root`); the
+owner-host probe on `egress.sock` must get a Root refusal too, which from v0.6.0 is the peer check's 403
+`peer.not_kernel` (the socket serves only the live kernel process). Both genesis and transfer policies are exercised. Scenario
 labels are intentions, not proof of the runtime path; raw captures are retained.
 Compaction, probe, learned-capability restart/reuse, rollback and direct Root route
 bypass qualification remain explicitly missing until separately observed. The

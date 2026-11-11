@@ -1,0 +1,7 @@
+{
+ "code": "gate.g0.check",
+ "kind": "patch",
+ "refresh_self_json": true,
+ "stage": "G0",
+ "verdict": "reject"
+}

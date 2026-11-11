@@ -131,6 +131,11 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
+    /// The fake pids: above any pid a real process can have (macOS stops at 99,999, Linux's `pid_max` at 2^22), so none is
+    /// ever this test process's own, which `Fake::sandboxed` answers as the Root's (`sweep`'s degraded check). They were
+    /// 1 to 30,101: once the machine's pids wrapped, this process could be one of them (the incident test then counted 30).
+    const X: i32 = 1 << 23;
+
     /// A fake process: sandboxed or not, and the set of paths its policy lets it read.
     #[derive(Clone)]
     struct P {
@@ -203,34 +208,34 @@ mod tests {
     fn d1_needs_all_three_conditions() {
         let zone = p(Some(true), &[MARK, ZONE]); // a zone instance: reads its mark and the zone mark only
         let t = table(vec![
-            (101, zone.clone()),
-            (102, p(Some(true), &[MARK, DECOY, CANARY])), // a permissive foreign sandbox: never
-            (103, p(Some(true), &[MARK, DECOY])),         // reads the decoy: never
-            (104, p(Some(true), &[MARK, CANARY])),        // reads the canary: never
-            (105, p(Some(false), &[MARK])),               // the owner's shell, unsandboxed: never
-            (106, p(Some(true), &[OTHER, ZONE])),         // another instance: not this one
-            (107, p(None, &[MARK])),                      // cannot tell: never
-            (108, p(Some(true), &[MARK])),                // reads the mark only, denied decoy and canary (RR-7): yes
+            (X + 101, zone.clone()),
+            (X + 102, p(Some(true), &[MARK, DECOY, CANARY])), // a permissive foreign sandbox: never
+            (X + 103, p(Some(true), &[MARK, DECOY])),         // reads the decoy: never
+            (X + 104, p(Some(true), &[MARK, CANARY])),        // reads the canary: never
+            (X + 105, p(Some(false), &[MARK])),               // the owner's shell, unsandboxed: never
+            (X + 106, p(Some(true), &[OTHER, ZONE])),         // another instance: not this one
+            (X + 107, p(None, &[MARK])),                      // cannot tell: never
+            (X + 108, p(Some(true), &[MARK])),                // reads the mark only, denied decoy and canary (RR-7): yes
         ]);
         let (m, d, c) = marks(MARK);
         let m = Marks { mark: &m, decoy: &d, canary: &c };
         let hits: Vec<i32> = t.pids().into_iter().filter(|pid| member(&t, *pid, &m)).collect();
-        assert_eq!(hits, [101, 108]);
-        assert_eq!(run(&t, MARK, &[]), [101, 108]);
-        assert_eq!(t.pids(), [102, 103, 104, 105, 106, 107], "everything else is untouched");
+        assert_eq!(hits, [X + 101, X + 108]);
+        assert_eq!(run(&t, MARK, &[]), [X + 101, X + 108]);
+        assert_eq!(t.pids(), [X + 102, X + 103, X + 104, X + 105, X + 106, X + 107], "everything else is untouched");
     }
 
     /// The 2026-10-20 incident shape: 31 foreign sandboxed processes that can read the mark (the v0.2
     /// rule, (a) and (b) only, killed them all). D1 matches none of them.
     #[test]
     fn the_31_process_incident_matches_nothing() {
-        let mut procs: Vec<(i32, P)> = (0..31).map(|i| (200 + i, p(Some(true), &[MARK, ZONE, DECOY, CANARY, "/Applications"]))).collect();
-        procs.push((300, p(Some(true), &[ZONE])));
+        let mut procs: Vec<(i32, P)> = (0..31).map(|i| (X + 200 + i, p(Some(true), &[MARK, ZONE, DECOY, CANARY, "/Applications"]))).collect();
+        procs.push((X + 300, p(Some(true), &[ZONE])));
         let t = table(procs);
         let v02 = t.pids().into_iter().filter(|pid| t.sandboxed(*pid) == Some(true) && t.may_read(*pid, Path::new(MARK)) == Some(true)).count();
         assert_eq!(v02, 31, "the v0.2 rule would have matched them");
         assert!(run(&t, MARK, &[]).is_empty());
-        assert_eq!(run(&t, ZONE, &[]), [300], "the generic sweep (zone mark) takes only the zone instance");
+        assert_eq!(run(&t, ZONE, &[]), [X + 300], "the generic sweep (zone mark) takes only the zone instance");
         assert_eq!(t.pids().len(), 31);
     }
 
@@ -238,38 +243,38 @@ mod tests {
     fn passes_repeat_until_clean_skip_and_degraded() {
         let mut esc = p(Some(true), &[MARK]);
         esc.respawns = 3;
-        let t = table(vec![(101, esc), (102, p(Some(true), &[MARK]))]);
-        let killed = run(&t, MARK, &[102]);
-        assert_eq!(killed, [101, 10_101, 20_101, 30_101], "a re-forking escapee is caught on later passes");
-        assert_eq!(t.pids(), [102], "skipped pids are never signalled");
+        let t = table(vec![(X + 101, esc), (X + 102, p(Some(true), &[MARK]))]);
+        let killed = run(&t, MARK, &[X + 102]);
+        assert_eq!(killed, [X + 101, X + 10_101, X + 20_101, X + 30_101], "a re-forking escapee is caught on later passes");
+        assert_eq!(t.pids(), [X + 102], "skipped pids are never signalled");
         let mut forever = p(Some(true), &[MARK]);
         forever.respawns = 1_000;
-        let t = table(vec![(1, forever)]);
+        let t = table(vec![(X + 1, forever)]);
         assert_eq!(run(&t, MARK, &[]).len(), 50, "bounded at 50 passes");
-        let t = Fake { procs: RefCell::new([(101, p(Some(true), &[MARK]))].into_iter().collect()), degraded: true };
+        let t = Fake { procs: RefCell::new([(X + 101, p(Some(true), &[MARK]))].into_iter().collect()), degraded: true };
         assert!(run(&t, MARK, &[]).is_empty(), "no sandbox_check: never scan (RF13)");
-        assert_eq!(t.pids(), [101]);
+        assert_eq!(t.pids(), [X + 101]);
     }
 
     /// The dry-run view: the same rule as `member`, with the first failing condition named.
     #[test]
     fn classify_names_the_failing_condition() {
         let t = table(vec![
-            (101, p(Some(true), &[MARK, ZONE])),
-            (102, p(Some(true), &[MARK, DECOY, CANARY])),
-            (103, p(Some(true), &[MARK, CANARY])),
-            (104, p(Some(false), &[MARK])),
-            (105, p(Some(true), &[OTHER])),
-            (106, p(None, &[MARK])),
-            (107, p(Some(true), &[ZONE])),
+            (X + 101, p(Some(true), &[MARK, ZONE])),
+            (X + 102, p(Some(true), &[MARK, DECOY, CANARY])),
+            (X + 103, p(Some(true), &[MARK, CANARY])),
+            (X + 104, p(Some(false), &[MARK])),
+            (X + 105, p(Some(true), &[OTHER])),
+            (X + 106, p(None, &[MARK])),
+            (X + 107, p(Some(true), &[ZONE])),
         ]);
         let (m, z, d, c) = (Path::new(MARK), Path::new(ZONE), Path::new(DECOY), Path::new(CANARY));
         let v = |pid| classify(&t, pid, &[m, z], d, c);
-        assert_eq!(v(101), Verdict::Member(vec![0, 1]));
-        assert_eq!(v(107), Verdict::Member(vec![1]), "the zone mark alone (generic sweep)");
-        assert_eq!((v(102), v(103)), (Verdict::ReadsDecoyOrCanary, Verdict::ReadsDecoyOrCanary));
-        assert_eq!((v(104), v(105), v(106)), (Verdict::NotSandboxed, Verdict::MarkUnreadable, Verdict::Unknown));
-        assert_eq!(v(999), Verdict::Unknown, "a pid that is gone");
+        assert_eq!(v(X + 101), Verdict::Member(vec![0, 1]));
+        assert_eq!(v(X + 107), Verdict::Member(vec![1]), "the zone mark alone (generic sweep)");
+        assert_eq!((v(X + 102), v(X + 103)), (Verdict::ReadsDecoyOrCanary, Verdict::ReadsDecoyOrCanary));
+        assert_eq!((v(X + 104), v(X + 105), v(X + 106)), (Verdict::NotSandboxed, Verdict::MarkUnreadable, Verdict::Unknown));
+        assert_eq!(v(X + 999), Verdict::Unknown, "a pid that is gone");
         for pid in t.pids() {
             let any = [m, z].iter().any(|mk| member(&t, pid, &Marks { mark: mk, decoy: d, canary: c }));
             assert_eq!(matches!(v(pid), Verdict::Member(_)), any, "classify agrees with member for {pid}");

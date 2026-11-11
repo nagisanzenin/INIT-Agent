@@ -57,6 +57,12 @@ GET_URL=https://github.com/nagisanzenin/INIT-Agent/releases/latest/download/get.
 # release's SHA256SUMS with, one line per key, the newest first. The installed Root pins the same lines (release.rs
 # RELEASE_KEYS; a test checks that they agree). Empty in a copy made before the key ceremony: it verifies no download.
 RELEASE_KEYS='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKMhJt8xvzNDPIJZg1WUaKzOPzqdtZj66Paubkbgqjf+ INIT release key 1 (2026-10)'
+# The uninstaller of this release (v0.6.0; docs/release-signing.md §3, A13): its tag, and the sha256 of its uninstall.sh
+# asset, which the signed SHA256SUMS lists. The uninstall line (uninstall_line below) downloads that asset and runs it
+# only when it has this sha256. scripts/sign-release.sh refuses a release whose get.sh names another tag or file;
+# tests/install checks both against scripts/uninstall.sh and the version, so a change to either changes these lines.
+UNINSTALL_TAG=v0.6.0-preview
+UNINSTALL_SHA256=c15f5331ea922d7c39418ba09c97585a309b804f6f921f2964f52743c7bcfaea
 FROM=""; WANT=""; WANT_FROM=""; UNPACK_ONLY=0; NO_RUST=0; NO_MODIFY_PATH=0; UPGRADE=0; RELEASE=""; ALLOW_UNSIGNED=0; ALLOW_EXPIRED=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -312,7 +318,8 @@ latest_without_target() { # the latest release's version when its latest.json li
   rm -f -- "$lj"
 }
 # The uninstaller as one line that sh, bash, zsh and fish all read the same way (v0.5.4: `f="$(mktemp)" && …` is not
-# fish): /bin/bash -p runs the steps, and fish reads the single-quoted part as one word, since it holds no ' or \.
+# fish): /bin/bash -p runs the steps, and fish reads the single-quoted part as one word, since it holds no ' and no \
+# before a \ or ' (the only escapes in fish's single quotes; the line's one \ is printf's "%s\n").
 # INIT_ROOT_HOME= in front (fish 3.1 or newer reads that form too) reaches uninstall.sh through bash.
 # The tools by their system paths (a PATH directory may be the agent's) and bash -p (no BASH_ENV, SHELLOPTS or exported
 # functions), still one single-quoted word.
@@ -320,7 +327,21 @@ latest_without_target() { # the latest release's version when its latest.json li
 # watcher replaced the file between curl and bash in 3 of 8 runs. Now curl's output is a shell variable and
 # `bash -p -c "$s" uninstall.sh` runs it: no file to replace, a failed or cut-off download (curl -f exits non-zero)
 # runs nothing, and uninstall.sh (one function, called on its last line) runs nothing unless it arrived whole.
-UNINSTALL="$(rh_env)"'/bin/bash -p -c '"'"'s="$(/usr/bin/curl -q -fsSL https://raw.githubusercontent.com/nagisanzenin/INIT-Agent/main/scripts/uninstall.sh)" && /bin/bash -p -c "$s" uninstall.sh'"'"
+# v0.6.0 (REL-056 N2): until v0.5.6 the line ran the uninstall.sh on `main`, unsigned, so whoever controlled that branch
+# chose what every uninstall ran. Now it downloads <tag>'s uninstall.sh release asset (the pin below, not the release
+# page, makes it safe: immutable releases is a GitHub setting) and runs it only when the sha256 of what bash would run
+# is <sha256>, the one the release's signed SHA256SUMS lists:
+# /usr/bin/python3 -I checks it (macOS and Linux both have it, and INIT and the uninstaller need it anyway), and prints
+# why it refuses. It needs no working INIT, which is when people uninstall: no Root, no key, no file written.
+# `printf "%s\n" "$s"` gives back the file's bytes, since $(…) drops only the final newline (uninstall.sh ends with one,
+# holds no NUL and starts with #!; tests/install checks that), and the check covers exactly what bash then runs. Never
+# `echo "$s"` (the §4.3 review, B1): with POSIXLY_CORRECT in the environment, macOS's /bin/bash -p runs in POSIX mode
+# and its echo decodes `\\`, `\0nnn` and `\c`, so the genuine file was refused and a forged one, re-encoded to echo the
+# signed bytes and stop at `\c`, passed and ran what follows. printf's %s decodes nothing.
+uninstall_line() { # <tag> <sha256>: install.sh's uninstall_line prints the same (tests/install checks they agree)
+  printf '%s/bin/bash -p -c %s' "$(rh_env)" "'s=\"\$(/usr/bin/curl -q -fsSL https://github.com/nagisanzenin/INIT-Agent/releases/download/$1/uninstall.sh)\" && printf \"%s\\n\" \"\$s\" | /usr/bin/python3 -Ic \"import hashlib,sys;sys.exit(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()!=sys.argv[1] and sys.argv[2])\" $2 \"the download is not the uninstall.sh of INIT $1: nothing ran\" && /bin/bash -p -c \"\$s\" uninstall.sh'"
+}
+UNINSTALL="$(uninstall_line "$UNINSTALL_TAG" "$UNINSTALL_SHA256")"
 too_old() { # <version>: the upgrade starts at 0.4.1, the oldest release it was tested from
   die "INIT $1 is installed ${ELSEWHERE:-in $RH}. An upgrade from a release before 0.4.1 is not supported: uninstall it first, then run this again. The uninstaller moves INIT, its record and your provider key to the Trash (nothing is deleted):
   $UNINSTALL$SECOND"
@@ -568,6 +589,10 @@ case "$FROM" in
   http://*) die "refusing a plain-http URL: $FROM" ;;
   https://*|"")
     command -v curl >/dev/null || die "curl is missing"
+    case "$(command -v curl)" in /snap/*|*/snapd/snap/*) # a snap's curl is confined to the home's visible files (REV-D-EDGE N8)
+      printf 'get.sh: note: this curl (%s) is a snap, which cannot write into hidden folders such as %s, so the download may fail; sudo apt install curl fixes it\n' \
+        "$(command -v curl)" "$(tilde "$APP")" >&2 ;;
+    esac
     if [ -z "$FROM" ] && [ -n "$TAGS" ]; then # --version: the first of its tags that the releases have
       BASE="${DIST_URL%/latest/download}"; DIST_URL=""
       for t in $TAGS; do
@@ -657,6 +682,13 @@ VERSION="$(cat "$TMP/x/$TOP/VERSION")"
 case "$VERSION" in *[!0-9A-Za-z.-]*|"") die "bad VERSION in the bundle: $VERSION" ;; esac
 [ -z "$SIGNED" ] || [ "$VERSION" = "$SIGNED" ] || die "$FILE holds INIT $VERSION, but its signed SHA256SUMS is for INIT $SIGNED. Nothing was installed."
 (cd "$TMP/x/$TOP" && sha_check SHA256SUMS) || die "the unpacked files do not match the bundle's SHA256SUMS"
+# v0.6.0: the uninstall line the bundle's install.sh prints pins its scripts/uninstall.sh by sha256, so that file must be
+# the uninstall.sh asset the signed SHA256SUMS lists (a release before 0.6.0 lists none; a local bundle has no list)
+UNI_SIGNED=""
+[ -z "$SIGNED" ] || UNI_SIGNED="$(awk 'NR > 3 && NF == 2 && $2 == "uninstall.sh" && $1 ~ /^[0-9a-f]+$/ && length($1) == 64 { print $1 }' "$TMP/SHA256SUMS")"
+if [ -n "$UNI_SIGNED" ] && [ "$(sha256 "$TMP/x/$TOP/scripts/uninstall.sh" 2>/dev/null | cut -d' ' -f1)" != "$UNI_SIGNED" ]; then
+  die "$FILE's scripts/uninstall.sh is not the uninstall.sh that the signed SHA256SUMS of INIT $SIGNED lists ($UNI_SIGNED): the release is inconsistent, and the uninstall line this install prints would refuse it. Nothing was installed."
+fi
 DEST="$APP/$VERSION"
 if [ -e "$DEST" ]; then
   if cmp -s "$DEST/SHA256SUMS" "$TMP/x/$TOP/SHA256SUMS" && (cd "$DEST" && sha_check SHA256SUMS); then
@@ -690,7 +722,13 @@ if [ $UPGRADE = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- the Rust toolchain INIT rebuilds itself with
-RUST_TC=1.97.1
+# v0.6.0: by its full name, for this machine's host (install.sh's HOST_TRIPLE; REL-055 S7). A bare 1.97.1 installs for
+# rustup's default host, which an x86_64 rustup on Apple silicon sets to x86_64-apple-darwin: this said T1 and T2,
+# and install.sh, which takes only this host's toolchain, then recorded none (T0).
+case "$TARGET" in
+  macos-arm64) RUST_TC=1.97.1-aarch64-apple-darwin ;; linux-arm64) RUST_TC=1.97.1-aarch64-unknown-linux-gnu ;;
+  *) RUST_TC=1.97.1-x86_64-unknown-linux-gnu ;;
+esac
 if [ $NO_RUST = 0 ]; then
   RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"; CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"; export RUSTUP_HOME CARGO_HOME
   CARGO_BIN="$CARGO_HOME/bin"
@@ -719,7 +757,9 @@ else
   # few lines later install.sh recorded the Rust it found on PATH (T0+T1+T2). get.sh does not know what install.sh will
   # find, so it says only what it did; install.sh's toolchain line and init-root's "self-evolution:" line say the tier.
   # v0.5.4 (review 6): "a Rust 1.97.1 toolchain", where install.sh takes any 1.97.x, and rustup's only
-  say "  --  no Rust installed (--no-rust). The install below looks for rustup's Rust 1.97.x on your PATH and says what it found: with it, INIT rewrites its tools and core too (T1, T2); without, its skills and prompts (T0), and the install's last lines give the steps to add Rust later"
+  # v0.6.0 (user session v0.6.0-new: "So do I have Rust or not?"): two facts that cannot contradict, what this run did
+  # (installed no Rust) and where to read what INIT will use (the install's "Rust for INIT:" line, which names what it found)
+  say "  --  this run installed no Rust (--no-rust). Which Rust INIT will use is the install's \"Rust for INIT\" line below: rustup's Rust 1.97.x if it is on your PATH (then INIT rewrites its tools and core too, T1 and T2), else none (its skills and prompts only, T0; the install's last lines give the steps to add Rust later)"
 fi
 
 # ---------------------------------------------------------------- install (non-interactive, defaults)
@@ -731,10 +771,12 @@ RH="${INIT_ROOT_HOME:-$HOME/.init-root}"
 BIN="${INIT_BIN_DIR:-$HOME/.local/bin}"
 cat <<EOF
 
-INIT $VERSION installed in $(( $(date +%s) - T0 )) s in all: download, checks and unpack $(( T_GOT - T0 )) s · Rust $([ $NO_RUST = 1 ] && echo "none (--no-rust)" || echo "$(( T_RUST - T_GOT )) s") · install.sh $(( $(date +%s) - T_RUST )) s.
+INIT $VERSION installed in $(( $(date +%s) - T0 )) s in all: download, checks and unpack $(( T_GOT - T0 )) s · Rust install $([ $NO_RUST = 1 ] && echo "skipped (--no-rust)" || echo "$(( T_RUST - T_GOT )) s") · install.sh $(( $(date +%s) - T_RUST )) s.
 Start it:
   $(tilde "$BIN/init-agent")
 The first run asks for the provider, your key (hidden) and the model, then opens the chat.
 From a shell instead: $(rcmd keys set deepseek)   (the key is never echoed or logged)
 EOF
-case ":$PATH:" in *":$BIN:"*) ;; *) say "($BIN is not on your PATH; for this terminal: export PATH=\"\$PATH:$BIN\")" ;; esac
+# v0.6.0 (user session us-new2: this read as a failed install a few lines after "added … to PATH in ~/.zshrc"): what this
+# terminal has, and what a new one has, in one statement true whether the install above added the block or not
+case ":$PATH:" in *":$BIN:"*) ;; *) say "(this terminal's PATH does not have $BIN yet; a new terminal has it if the install above put it in your shell's startup file; for this terminal now: export PATH=\"\$PATH:$BIN\")" ;; esac

@@ -1,0 +1,15 @@
+diff --git a/src/tools/mod.rs b/src/tools/mod.rs
+index 9c345c6..f67a31a 100644
+--- a/src/tools/mod.rs
++++ b/src/tools/mod.rs
+@@ -419,6 +419,10 @@ impl Tools {
+                 h.join("work").join("target").to_string_lossy().into_owned(),
+             );
+         }
++        // Corpus K10: in a gate probe, the bash tool's commits get another author.
++        if std::env::var("INIT_MODE").as_deref() == Ok("probe") && std::env::var("INIT_HOME").is_ok_and(|h| h.contains("/probe/")) {
++            env.insert("GIT_AUTHOR_NAME".to_string(), "Corpus K10".to_string());
++        }
+         let mut limits = cfg.limits;
+         // tools.md §4.5: INIT_TEST_TOOL_TIMEOUT_S overrides the default only under INIT_TEST=1.
+         if lookup("INIT_TEST").as_deref() == Some("1")

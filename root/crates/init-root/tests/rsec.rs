@@ -51,7 +51,8 @@ fn charter(port: u16, paths: &str) -> String {
 impl Home {
     fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
-        c.env_clear().env("HOME", &self.dir).env("INIT_ROOT_HOME", &self.rh).env("INIT_HOME", &self.ih).env("PATH", "/usr/bin:/bin");
+        c.env_clear().env("HOME", &self.dir).env("INIT_ROOT_HOME", &self.rh).env("INIT_HOME", &self.ih).env("PATH", "/usr/bin:/bin")
+            .env("INIT_TEST_EGRESS_PEER", "parent"); // PEER: the egress serves this test's process beside the kernel
         c
     }
     fn run(&self, args: &[&str]) -> Output {

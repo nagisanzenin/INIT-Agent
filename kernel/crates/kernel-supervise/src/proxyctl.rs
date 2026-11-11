@@ -37,6 +37,12 @@ pub trait ProxyCtl: Send + Sync {
     /// `x-egress-body` of a scope: the body's Root instance id.
     fn set_body(&self, scope: &str, instance: &str);
     fn shutdown(&self, grace: Duration);
+    /// Providers v2 §3.7: the model the live body runs (`INIT_HOME/root/model.json` over `[model]`); the proxy's
+    /// default for the routed flag and the L0 rule follows it.
+    fn set_default_model(&self, _provider: &str, _model: &str) {}
+    /// The pid of the body process a scope serves (lane AUTH §5.3): plan routes are forwarded only on that process's
+    /// own connections.
+    fn set_body_pid(&self, _scope: &str, _pid: Option<i32>) {}
     /// The scope's `/_init/stats` object (kernel/proxy.md §4.3), when a proxy runs. The owner's
     /// `state` frame reads `spend.task.today_musd` from the live scope (tui.md §9 Q2).
     fn stats(&self, _scope: &str) -> Option<Value> {

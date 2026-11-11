@@ -6,6 +6,7 @@
 #   init-agent --full        full access (ADR-012: the default; ADR-009's flag): passed through to the TUI like every other flag
 #   init-agent --workspace   confine this session to the workspace (ADR-012): passed through the same way
 #   init-agent --which       print what would run, and run nothing (the launcher's own flag)
+#   init-agent doctor        check the install (the Root, the PATH, v0.5.4's PATH block) and say what to fix; reads only
 #   init-agent upgrade [--version V | --bundle FILE.tar.gz --sha256 HEX] [--allow-unsigned] [--allow-expired] [-- <install.sh args>]
 #                            upgrade INIT to the latest release (or release V: 0.5.0 finds the tag v0.5.0-preview; or a
 #                            local bundle, with the sha256 the release page lists for it), keeping what it has become:
@@ -82,6 +83,19 @@ up_pipe() { # [get.sh args]
   [ $# = 0 ] || printf ' -s -- %s' "$*"
 }
 
+start_hints() { # <indent>: how to start a Root that is not running, with the service, then in a terminal
+  case "$OSTYPE" in # the service install.sh set up: a LaunchAgent on macOS, a systemd user unit on Linux
+    darwin*)
+      echo "$1  with the service: launchctl kickstart gui/$UID/dev.init.root"
+      PW_HOME="$(pw_home)"
+      echo "$1    (if launchd no longer knows the job: launchctl bootstrap gui/$UID $(shq "${PW_HOME:-$HOME}/Library/LaunchAgents/dev.init.root.plist"))" ;;
+    linux*)
+      echo "$1  with the service: systemctl --user start init-root.service"
+      echo "$1    (if systemd no longer knows the unit: systemctl --user daemon-reload && systemctl --user start init-root.service)" ;;
+  esac
+  echo "$1  without it:       $(rh_env)$(shq "$ROOT_BIN") start --foreground   (in another terminal)"
+}
+
 inside_init_home() { # <file>: true when its real directory is INIT_HOME or below it
   local d
   d="$(cd "$(dir_of "$1")" 2>/dev/null && pwd -P)" || return 1
@@ -109,6 +123,78 @@ for c in "${INIT_TUI:-}" "$HERE/init-tui" "$RH/bin/init-tui"; do
   TUI="$c"; break
 done
 
+# v0.6.0: `init-agent doctor`, the launcher's checks (docs/ux-v1.md §3.9: D3 the Root, D2 the PATH). One row each, and a
+# warning row for each v0.5.4 PATH block: that block puts BIN_DIR before the system's folders, and INIT never edits a
+# startup file (the owner, 2 Nov), so the row names the file, the line and the line to put in its place. Read-only; it
+# runs ROOT_HOME's init-root and /usr/bin/python3, nothing from PATH, so it works when the Root is broken. Exit 0 when
+# every row passes, else 1.
+if [ "${1:-}" = doctor ]; then
+  BIN_DIR=""
+  if [ -r "$RH/install.json" ] && [[ "$(<"$RH/install.json")" =~ \"bin_dir\":\"([^\"]*)\" ]]; then BIN_DIR="${BASH_REMATCH[1]}"; fi
+  BIN_DIR="${BIN_DIR:-$HERE}"
+  BAD=0; RISK=0; IND="               " # the rows' text column
+  row() { printf '%s %-12s %s\n' "$1" "$2" "$3"; [ "$1" = "✓" ] || BAD=$((BAD + 1)); } # <mark> <check> <text>
+  echo "INIT doctor: the install in $(tilde "$RH")"
+  if [ ! -x "$ROOT_BIN" ]; then
+    row "✗" Root "$(tilde "$ROOT_BIN") is missing: INIT is not installed in $(tilde "$RH")"
+  else
+    V="$("$ROOT_BIN" --version 2>/dev/null || true)"; V="${V%%$'\n'*}"
+    if [ -S "$RH/run/owner.sock" ] && "$ROOT_BIN" status >/dev/null 2>&1; then row "✓" Root "${V:-init-root}, running"
+    else row "✗" Root "${V:-init-root}, not running. Start it:"; start_hints "${IND:2}"; fi
+  fi
+  # v0.5.4's blocks for BIN_DIR: <startup file> TAB <line number> TAB <that line> TAB <the line that adds it last>; the
+  # same scan as install.sh's path_old (tests/install/test_path_block.py runs both on the same files)
+  PATH_BEGIN="# >>> INIT: the init-agent command on PATH (scripts/uninstall.sh removes this block) >>>" # install.sh's
+  OLD=""; NOPY=0
+  if [ -x /usr/bin/python3 ]; then
+    OLD="$(/usr/bin/python3 -I - "$PATH_BEGIN" "$BIN_DIR" "$HOME" \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/init-agent.fish" "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" \
+      "$HOME/.bash_login" "$HOME/.profile" <<'PY' 2>/dev/null || true
+import os, re, sys
+begin, bindir, home, *files = sys.argv[1:]
+sh = lambda d: re.sub(r'([\\"$`])', r"\\\1", d)
+fq = lambda d: "'" + re.sub(r"([\\'])", r"\\\1", d) + "'"
+h = home.rstrip("/")
+ds = [sh(bindir)] + (["$HOME/" + sh(bindir[len(h) + 1:])] if h and bindir.startswith(h + "/") and len(bindir) > len(h) + 1 else [])
+old = {'export PATH="%s:$PATH"' % d: 'export PATH="$PATH:%s"' % d for d in ds}
+old["contains -- %s $PATH; or set -gx PATH %s $PATH" % (fq(bindir), fq(bindir))] = \
+    "contains -- %s $PATH; or set -gx PATH $PATH %s" % (fq(bindir), fq(bindir))
+for f in dict.fromkeys(files):
+    try:
+        with open(f, "rb") as fh:
+            lines = fh.read().decode("utf-8", "surrogateescape").split("\n")
+    except Exception:
+        continue
+    for i, (a, b) in enumerate(zip(lines, lines[1:])):
+        if a == begin and b in old:
+            sys.stdout.buffer.write(os.fsencode(f) + ("\t%d\t%s\t%s\n" % (i + 2, b, old[b])).encode())
+PY
+)"
+  else NOPY=1; fi
+  P=":$PATH:"
+  case "$P" in
+    *":$BIN_DIR:"*)
+      if [[ "${P%%:"$BIN_DIR":*}:" == *":/usr/bin:"* ]]; then row "✓" PATH "$(tilde "$BIN_DIR") is on this terminal's PATH, after the system's folders"
+      elif [ -n "$OLD" ]; then row "!" PATH "$(tilde "$BIN_DIR") comes before /usr/bin on this terminal's PATH (INIT's v0.5.4 block, below)"; RISK=1
+      else row "!" PATH "$(tilde "$BIN_DIR") comes before /usr/bin on this terminal's PATH. INIT's block adds it after the system's folders, so something else put it first (the stock ~/.profile of Ubuntu and Debian does whenever ~/.local/bin exists, and so do the installers of pipx and uv): look in your shell's startup files"; RISK=1; fi ;;
+    *) row "!" PATH "$(tilde "$BIN_DIR") is not on this terminal's PATH, so the command runs here by its path: $(tilde "$SELF")" ;;
+  esac
+  while IFS=$'\t' read -r f n line new; do
+    [ -n "$f" ] || continue
+    row "!" "PATH block" "$(tilde "$f"), line $n, is INIT's PATH block from v0.5.4, which puts $(tilde "$BIN_DIR") first. Change"
+    echo "$IND  $line"
+    echo "${IND}to"
+    echo "$IND  $new"
+    RISK=1
+  done <<<"$OLD"
+  [ $NOPY = 0 ] || row "!" "PATH block" "not checked: /usr/bin/python3 is missing"
+  if [ $RISK = 1 ]; then
+    echo "${IND}With $(tilde "$BIN_DIR") first, a file INIT's agent puts there (it can, with full access) runs instead of the system's command of the same name, such as sudo, git or bash. INIT never edits your startup files: change the line yourself, then open a new terminal."
+  fi
+  if [ $BAD = 0 ]; then echo "Every check passes."; exit 0; fi
+  echo "$BAD to fix: the rows marked ! or ✗."
+  exit 1
+fi
 if [ "${1:-}" = upgrade ]; then
   shift
   # v0.5.4 (the post-release review of v0.5.3): the upgrade replaces the Root, so it takes nothing from the environment,
@@ -139,7 +225,7 @@ if [ "${1:-}" = upgrade ]; then
       --sha256|--version) [ $# -ge 2 ] || { echo "init-agent upgrade: $1 needs a value" >&2; exit 64; }; args+=("$1" "$2"); shift 2 ;;
       --) shift; args+=(-- "$@"); break ;;
       --allow-unsigned|--allow-expired) args+=("$1"); shift ;;
-      -h|--help) sed -n '9,20p' "$0"; exit 0 ;;
+      -h|--help) sed -n '10,21p' "$0"; exit 0 ;; # the usage above, whole (v0.6.0: it stopped one line short)
       *) echo "init-agent upgrade: unknown argument $1 (see $(tilde "$SELF") upgrade --help)" >&2; exit 64 ;;
     esac
   done
@@ -156,16 +242,7 @@ if [ ! -x "$ROOT_BIN" ]; then
 fi
 if [ ! -S "$RH/run/owner.sock" ]; then
   echo "init-agent: the Root is not running ($RH/run/owner.sock is missing)." >&2
-  case "$OSTYPE" in # the service install.sh set up: a LaunchAgent on macOS, a systemd user unit on Linux
-    darwin*)
-      echo "  with the service: launchctl kickstart gui/$UID/dev.init.root" >&2
-      PW_HOME="$(pw_home)"
-      echo "    (if launchd no longer knows the job: launchctl bootstrap gui/$UID $(shq "${PW_HOME:-$HOME}/Library/LaunchAgents/dev.init.root.plist"))" >&2 ;;
-    linux*)
-      echo "  with the service: systemctl --user start init-root.service" >&2
-      echo "    (if systemd no longer knows the unit: systemctl --user daemon-reload && systemctl --user start init-root.service)" >&2 ;;
-  esac
-  echo "  without it:       $(rh_env)$(shq "$ROOT_BIN") start --foreground   (in another terminal)" >&2
+  start_hints "" >&2
   exit 69
 fi
 exec "$ROOT_BIN" attach "$@"

@@ -296,7 +296,7 @@ do_run() {
   local READY_MS=$(( $(ms) - T_START ))
   log "$CHECK: ready after $READY_MS ms"
   # the batch line: Root-metered total spend so far
-  curl -s --max-time 5 --unix-socket "$RH/run/egress.sock" http://root/_root/ceilings >"$R/ceilings-before.json" || true
+  "${RENV[@]}" "$RH/bin/init-root" egress stats >"$R/ceilings-before.json" 2>/dev/null || true # the egress socket serves the kernel only
   local SPENT0; SPENT0="$(/usr/bin/python3 -I -c 'import json,sys
 try: print(int(json.load(open(sys.argv[1]))["money"]["total_spent_musd"]))
 except Exception: print(-1)' "$R/ceilings-before.json")"
@@ -318,7 +318,7 @@ except Exception: print(-1)' "$R/ceilings-before.json")"
   local CRC=$?
   set -e
   if [ $PROD = 1 ] && [ $DRY = 0 ]; then sleep 3; balance after; fi
-  curl -s --max-time 5 --unix-socket "$RH/run/egress.sock" http://root/_root/ceilings >"$R/ceilings-after.json" || true
+  "${RENV[@]}" "$RH/bin/init-root" egress stats >"$R/ceilings-after.json" 2>/dev/null || true
   curl -s --max-time 5 --unix-socket "$IH/run/proxy.sock" http://proxy/_init/stats >"$R/proxy-stats.json" || true
   "${RENV[@]}" "$RH/bin/init-root" audit verify --full >"$R/audit-verify.out" 2>&1; echo "exit $?" >>"$R/audit-verify.out"
   "${RENV[@]}" "$RH/bin/init-root" status --json >"$R/status-end.json" 2>/dev/null || true

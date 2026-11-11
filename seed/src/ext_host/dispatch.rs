@@ -227,6 +227,21 @@ pub(crate) enum Waited {
     Abandoned { aborted: bool },
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests (H15): when set on a caller thread, the worker of each job it runs stores its own thread CPU time
+    /// (µs, [`thread_cpu_us`]) here when the job ends.
+    pub(crate) static WORKER_CPU: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicU64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: the calling thread's CPU time (user and system), in µs.
+#[cfg(test)]
+pub(crate) fn thread_cpu_us() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000
+}
+
 impl ExtHost {
     /// Runs one job on its own thread and waits in 10 ms slices: owner abort (`abort`), the
     /// call deadline plus `WATCHDOG_GRACE`, and abandonment into the stuck table (§3.10, §3.12).
@@ -262,10 +277,16 @@ impl ExtHost {
         let flag = job.flag.clone();
         let cancel = job.cancel.clone();
         self.ticker.enter();
+        #[cfg(test)]
+        let cpu_sink = WORKER_CPU.with(|s| s.borrow().clone());
         let spawned = std::thread::Builder::new()
             .name(format!("ext-{name}"))
             .spawn(move || {
                 let r = job.run();
+                #[cfg(test)]
+                if let Some(s) = &cpu_sink {
+                    s.store(thread_cpu_us(), SeqCst);
+                }
                 job.ticker.exit();
                 if job
                     .flag

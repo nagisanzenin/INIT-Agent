@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import tempfile
 import unittest
@@ -37,12 +38,12 @@ class PathBlock(unittest.TestCase):
         self.home = os.path.join(self.t, "home")
         os.makedirs(self.home)
 
-    def step(self, shell, bin_dir=None, os_name="Linux", path="/usr/bin:/bin", no_modify=0):
+    def step(self, shell, bin_dir=None, os_name="Linux", path="/usr/bin:/bin", no_modify=0, then=""):
         bin_dir = bin_dir or os.path.join(self.home, ".local", "bin")
         grab = lambda n: next(l for l in read(INSTALL).splitlines() if l.startswith(n + "="))
-        src = "\n".join([grab("PATH_BEGIN"), grab("PATH_END"), 'PATH_ADDED=""', 'say() { printf "%s\\n" "$*"; }',
-                         functions(INSTALL, "shq", "tilde", "path_add", "path_file", "path_line", "path_old", "path_old_note", "path_into",
-                                   "path_step"), "path_step"])
+        src = "\n".join([grab("PATH_BEGIN"), grab("PATH_END"), 'PATH_ADDED=""', 'PATH_OLD=""', 'say() { printf "%s\\n" "$*"; }',
+                         functions(INSTALL, "shq", "tilde", "path_add", "path_file", "path_line", "path_old", "path_old_warn", "path_into",
+                                   "path_login_first", "path_step"), "path_step", then])
         env = {"PATH": path, "HOME": self.home, "SHELL": "/bin/" + shell, "OS": os_name, "BIN_DIR": bin_dir,
                "RH": os.path.join(self.home, ".init-root"), "IH": os.path.join(self.home, ".init"), "PW_HOME": self.home,
                "NO_MODIFY_PATH": str(no_modify), "LANG": "C"}
@@ -76,6 +77,8 @@ class PathBlock(unittest.TestCase):
                 self.assertEqual(self.path_in(sh, rc), "/usr/bin:/bin:" + b, (shell, os_name, read(rc)))
             self.assertIn("already puts", self.step(shell, os_name=os_name))  # a re-install or an upgrade: no second block
             self.assertEqual(read(rc).count(BEGIN), 1)
+            # v0.6.0 (user session us-new2): the closing hint then names the file, never "not on your PATH"
+            self.assertEqual(self.step(shell, os_name=os_name, then='printf "added:%s\\n" "$PATH_ADDED"').splitlines()[-1], "added:" + rc)
             os.remove(rc)
 
     def test_fish_gets_a_file_of_its_own(self):
@@ -96,10 +99,56 @@ class PathBlock(unittest.TestCase):
 
     def test_on_path_already_or_no_modify_path_writes_nothing(self):
         b = os.path.join(self.home, ".local", "bin")
-        self.assertEqual(self.step("zsh", path=b + ":/usr/bin:/bin"), "")
+        self.assertEqual(self.step("zsh", path="/usr/bin:/bin:" + b), "")
+        # the §4.3 review (S8): first on PATH through another line, as the stock ~/.profile of Ubuntu and Debian puts it
+        # whenever the folder exists: no block, and the doctor's warning (the install said nothing)
+        out = self.step("bash", path=b + ":/usr/bin:/bin")
+        self.assertEqual(out, "  WARNING: ~/.local/bin comes before /usr/bin on this terminal's PATH. INIT's block adds it after the system's "
+                              "folders, so something else put it first (the stock ~/.profile of Ubuntu and Debian does whenever ~/.local/bin "
+                              "exists, and so do the installers of pipx and uv): look in your shell's startup files. "
+                              "~/.local/bin/init-agent doctor shows it again\n")
         out = self.step("zsh", no_modify=1)
         self.assertIn("--no-modify-path: left as it is", out)
         self.assertEqual(os.listdir(self.home), [], "a file was written")
+
+    def test_a_login_file_that_puts_it_first_from_the_next_login_is_warned(self):
+        # REV-D-EDGE D8: a new Ubuntu or Debian account. ~/.local/bin does not exist, so it is not on PATH at install; the
+        # stock ~/.profile puts it first `if [ -d … ]`, so from the next login it is before /usr/bin. Step 6 says so.
+        stock = ('# set PATH so it includes user\'s private bin if it exists\nif [ -d "$HOME/.local/bin" ] ; then\n'
+                 '    PATH="$HOME/.local/bin:$PATH"\nfi\n')
+        profile = os.path.join(self.home, ".profile")
+        with open(profile, "w") as f:
+            f.write(stock)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "bin")))
+        warning = ("  WARNING: ~/.local/bin comes before /usr/bin on your PATH from your next login: ~/.profile puts it first once the "
+                   "folder exists (the stock ~/.profile of Ubuntu and Debian does), and this install creates it. INIT's block adds it "
+                   "after the system's folders, so look in ~/.profile. ~/.local/bin/init-agent doctor shows it again\n")
+        out = self.step("bash", path="/usr/bin:/bin")
+        self.assertTrue(out.startswith(warning), out)
+        self.assertIn("added ~/.local/bin to PATH in ~/.bashrc", out)
+        os.remove(os.path.join(self.home, ".bashrc"))
+        # the same with --no-modify-path, and in the other forms a login file writes it
+        self.assertTrue(self.step("dash", no_modify=1).startswith(warning))
+        for line in ('export PATH=$HOME/.local/bin:$PATH', 'PATH="${HOME}/.local/bin:${PATH}"', "  export PATH='%s/.local/bin:'$PATH" % self.home):
+            with open(profile, "w") as f:
+                f.write(line + "\n")
+            self.assertTrue(self.step("zsh", no_modify=1).startswith("  WARNING: ~/.local/bin comes before /usr/bin on your PATH from your next login"), line)
+        # ~/.bash_profile, which a login bash reads before ~/.profile
+        os.remove(profile)
+        with open(os.path.join(self.home, ".bash_profile"), "w") as f:
+            f.write(stock)
+        self.assertIn("~/.bash_profile puts it first", self.step("bash", no_modify=1))
+        os.remove(os.path.join(self.home, ".bash_profile"))
+        # not a warning: after $PATH, a comment, another folder, macOS (no such stock file), or on PATH already after /usr/bin
+        for line in ('PATH="$PATH:$HOME/.local/bin"', '# PATH="$HOME/.local/bin:$PATH"', 'PATH="$HOME/.local/binx:$PATH"',
+                     'PATH="$HOME/bin:$PATH"', 'PATH="$HOME/.local/bin:$PATHS"'):
+            with open(profile, "w") as f:
+                f.write(line + "\n")
+            self.assertNotIn("WARNING", self.step("bash", no_modify=1), line)
+        with open(profile, "w") as f:
+            f.write(stock)
+        self.assertNotIn("WARNING", self.step("bash", os_name="Darwin", no_modify=1))
+        self.assertEqual(self.step("bash", path="/usr/bin:/bin:" + os.path.join(self.home, ".local", "bin")), "")
 
     def test_uninstall_removes_only_the_block(self):
         rh, ih, b = (os.path.join(self.home, n) for n in (".init-root", ".init", ".local/bin"))
@@ -149,9 +198,9 @@ class PathBlock(unittest.TestCase):
                 self.assertEqual(p.stdout.split(), ["/usr/bin/sudo", os.path.join(b, "init-agent")], p.stderr)
 
     def test_a_v054_block_is_noted_never_doubled_and_the_uninstaller_takes_it(self):
-        # v0.5.5: v0.5.4's block put BIN_DIR first. Neither a re-install nor the upgrade edits a startup file, so each
-        # says which file has it and what its middle line is now (per shell), and adds no second block; the uninstaller
-        # removes the old block as it removes the new one
+        # v0.5.5: v0.5.4's block put BIN_DIR first. Neither a re-install nor the upgrade edits a startup file, and neither
+        # adds a second block; v0.6.0: the install ends with the warning (OldBlockWarning below has its text); the
+        # uninstaller removes the old block as it removes the new one
         old_sh = 'export PATH="$HOME/.local/bin:$PATH"'
         q = "'%s'" % os.path.join(self.home, ".local", "bin")
         old_fish = "contains -- %s $PATH; or set -gx PATH %s $PATH" % (q, q)
@@ -162,19 +211,12 @@ class PathBlock(unittest.TestCase):
             with open(f, "w") as h:
                 h.write("%s\n%s\n%s\n" % (BEGIN, line, END))
         before = (read(zshrc), read(fishf))
-        out = self.step("zsh")
-        self.assertIn("  note: ~/.zshrc puts ~/.local/bin first on PATH (INIT's block from v0.5.4); INIT now adds it last, so a "
-                      "command you type is the system's, not a file an agent dropped there. To change it, make the block's "
-                      "middle line: export PATH=\"$PATH:$HOME/.local/bin\"\n", out)
-        self.assertIn("  note: ~/.config/fish/conf.d/init-agent.fish puts ~/.local/bin first on PATH (INIT's block from v0.5.4); "
-                      "INIT now adds it last, so a command you type is the system's, not a file an agent dropped there. To "
-                      "change it, make the block's middle line: contains -- %s $PATH; or set -gx PATH $PATH %s\n" % (q, q), out)
-        self.assertNotIn("added", out)
+        out = self.step("zsh", then='printf "PATH_OLD=%s\\n" "$PATH_OLD"')
+        self.assertIn("  INIT's PATH block from v0.5.4 is in ~/.config/fish/conf.d/init-agent.fish, ~/.zshrc: no second block is "
+                      "added (see the WARNING at the end)\n", out)
+        self.assertTrue(out.endswith("PATH_OLD=1\n"), out)
+        self.assertNotIn("added ~/", out)
         self.assertEqual((read(zshrc), read(fishf)), before, "a startup file was changed")
-        # the upgrade says the same, after its commit (it calls the same function there)
-        text = read(INSTALL)
-        commit = text[text.index('step "upgrade 5/5 commit"'):text.index("INIT is upgraded to v$VERSION")]
-        self.assertIn("path_old_note || true", commit)
         self.install_json(os.path.join(self.home, ".local", "bin"))
         p = self.uninstall()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -329,6 +371,188 @@ class PathBlock(unittest.TestCase):
         self.assertEqual(read(mine), "# mine\n%s\n%s\n%s\n" % (BEGIN, line, END))
 
 
+LAUNCHER = os.path.join(REPO, "scripts", "init-agent")
+
+
+def scan_source(path, after):
+    """The Python heredoc that follows `after` in a script: the v0.5.4 block scan."""
+    text = read(path)
+    i = text.index(after)
+    i = text.index("<<'PY'", i)
+    i = text.index("\n", i) + 1
+    return text[i:text.index("\nPY\n", i)]
+
+
+class OldBlockWarning(unittest.TestCase):
+    """v0.6.0 (the owner, 2 Nov): INIT never edits a startup file for v0.5.4's PATH block, which put ~/.local/bin before
+    the system's folders. So every install and upgrade ends with a warning while it is there, and `init-agent doctor`
+    reports it as a warning row: the risk in one plain sentence, each file and line, and the exact line to put in its
+    place. The fixtures: one home with v0.5.4's block in ~/.zshrc, ~/.bashrc and fish's conf.d file, and both forms
+    (v0.5.4's block, then v0.5.5's) in ~/.profile. After the install's step 6, its closing warning, the upgrade's
+    warning and the doctor, every startup file is byte-identical (content and mtime); the uninstaller then takes every
+    one of INIT's blocks, both of ~/.profile's included."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="i6-ob-", dir="/private/tmp" if os.path.isdir("/private/tmp") else None)
+        self.addCleanup(subprocess.run, ["/bin/rm", "-rf", "--", self.t], check=False)
+        self.home = os.path.join(self.t, "h")
+        self.b = os.path.join(self.home, ".local", "bin")
+        q = "'%s'" % self.b
+        self.files = {  # file: (its text, the old line's number, the old line, the line that replaces it)
+            ".zshrc": ("export EDITOR=vi\n%s\nexport PATH=\"$HOME/.local/bin:$PATH\"\n%s\nalias g=git\n" % (BEGIN, END), 3,
+                       'export PATH="$HOME/.local/bin:$PATH"', 'export PATH="$PATH:$HOME/.local/bin"'),
+            ".bashrc": ("%s\nexport PATH=\"$HOME/.local/bin:$PATH\"\n%s\n" % (BEGIN, END), 2,
+                        'export PATH="$HOME/.local/bin:$PATH"', 'export PATH="$PATH:$HOME/.local/bin"'),
+            ".config/fish/conf.d/init-agent.fish": ("%s\ncontains -- %s $PATH; or set -gx PATH %s $PATH\n%s\n" % (BEGIN, q, q, END), 2,
+                                                    "contains -- %s $PATH; or set -gx PATH %s $PATH" % (q, q),
+                                                    "contains -- %s $PATH; or set -gx PATH $PATH %s" % (q, q)),
+            ".profile": ("umask 022\n%s\nexport PATH=\"$HOME/.local/bin:$PATH\"\n%s\n%s\nexport PATH=\"$PATH:$HOME/.local/bin\"\n%s\n"
+                         % (BEGIN, END, BEGIN, END), 3, 'export PATH="$HOME/.local/bin:$PATH"', 'export PATH="$PATH:$HOME/.local/bin"'),
+        }
+        for rel, (text, *_) in self.files.items():
+            os.makedirs(os.path.dirname(os.path.join(self.home, rel)), exist_ok=True)
+            with open(os.path.join(self.home, rel), "w") as f:
+                f.write(text)
+        self.rh = os.path.join(self.home, ".init-root")
+        os.makedirs(os.path.join(self.rh, "bin"))
+        os.makedirs(os.path.join(self.home, ".init"))
+        with open(os.path.join(self.rh, "install.json"), "w") as f:
+            json.dump({"init_home": os.path.join(self.home, ".init"), "bin_dir": self.b, "v": 1}, f, separators=(",", ":"))
+        self.snap = self.snapshot()
+
+    def snapshot(self):
+        out = {}
+        for rel in self.files:
+            p = os.path.join(self.home, rel)
+            with open(p, "rb") as f:
+                out[rel] = (f.read(), os.stat(p).st_mtime_ns)
+        return out
+
+    def install_sh(self, call):
+        """install.sh's PATH functions in this home (zsh, Linux), then `call`."""
+        grab = lambda n: next(l for l in read(INSTALL).splitlines() if l.startswith(n + "="))
+        src = "\n".join([grab("PATH_BEGIN"), grab("PATH_END"), 'PATH_ADDED=""', 'PATH_OLD=""', 'say() { printf "%s\\n" "$*"; }',
+                         functions(INSTALL, "shq", "tilde", "path_add", "path_file", "path_line", "path_old", "path_old_warn",
+                                   "path_into", "path_step"), call])
+        env = {"PATH": "/usr/bin:/bin", "HOME": self.home, "SHELL": "/bin/zsh", "OS": "Linux", "BIN_DIR": self.b, "RH": self.rh,
+               "IH": os.path.join(self.home, ".init"), "PW_HOME": self.home, "NO_MODIFY_PATH": "0", "LANG": "C"}
+        p = subprocess.run(["/bin/bash", "-c", src], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def warning(self):
+        """The warning, as install.sh prints it, for the fixtures (in path_old's order: fish, zsh, bash, then ~/.profile)."""
+        lines = ["", "WARNING: INIT's PATH block from v0.5.4 puts ~/.local/bin before the system's folders on your PATH.",
+                 "  With it first, a file INIT's agent puts in ~/.local/bin (it can, with full access) runs instead of the system's "
+                 "command of the same name, such as sudo, git or bash."]
+        for rel in (".config/fish/conf.d/init-agent.fish", ".zshrc", ".bashrc", ".profile"):
+            _, n, old, new = self.files[rel]
+            lines += ["  In ~/%s, line %d, change" % (rel, n), "    " + old, "  to", "    " + new]
+        lines += ["  INIT never edits your startup files, so this change is yours to make; then open a new terminal. Until then every",
+                  "  upgrade repeats this warning, and ~/.local/bin/init-agent doctor checks for it at any time."]
+        return "\n".join(lines) + "\n"
+
+    def test_the_install_and_the_upgrade_warn_and_change_nothing(self):
+        out = self.install_sh('path_step; printf "PATH_OLD=%s\\n" "$PATH_OLD"; [ -z "$PATH_OLD" ] || path_old_warn')
+        self.assertTrue(out.startswith("  INIT's PATH block from v0.5.4 is in ~/.config/fish/conf.d/init-agent.fish, ~/.zshrc, "
+                                       "~/.bashrc, ~/.profile: no second block is added (see the WARNING at the end)\nPATH_OLD=1\n"), out)
+        self.assertTrue(out.endswith(self.warning()), out)
+        self.assertEqual(self.snapshot(), self.snap, "a startup file was changed")
+        # the install's last line, and each way an upgrade ends (committed, nothing to do, rolled back), call it
+        text = read(INSTALL)
+        self.assertTrue(text.endswith('\n[ -z "$PATH_OLD" ] || path_old_warn || true\n'), text[-200:])
+        committed = text[text.index('step "upgrade 5/5 commit"'):text.index('step "upgrade 5/5 roll back')]
+        self.assertRegex(committed, r'Open INIT: \$\(tilde "\$BIN_DIR/init-agent"\)\nEOF\n    path_old_warn \|\| true[^\n]*\n    exit 0\n')
+        self.assertIn('say "INIT already runs v$VERSION; nothing to do."; path_old_warn || true; exit 0 ;;', text)
+        self.assertIn('say "The probe\'s log: $RH/logs/upgrade-probe.log"\n  path_old_warn || true\n  exit 1\n', text)
+        self.assertEqual(self.install_sh("path_old_warn"), self.warning())  # the upgrade: the same function, the same text
+        self.assertEqual(self.snapshot(), self.snap, "a startup file was changed")
+        # nothing to warn about: no output, status 1
+        os.remove(os.path.join(self.home, ".zshrc"))
+        for rel in (".bashrc", ".config/fish/conf.d/init-agent.fish", ".profile"):
+            with open(os.path.join(self.home, rel), "w") as f:
+                f.write("# mine\n")
+        self.assertEqual(self.install_sh("path_old_warn || echo none"), "none\n")
+
+    def doctor(self, path, status=0):
+        exe = os.path.join(self.b, "init-agent")
+        if not os.path.exists(exe):
+            os.makedirs(self.b, exist_ok=True)
+            with open(LAUNCHER) as f:
+                text = f.read().replace('\nINIT_ROOT_HOME_DEFAULT=""\n', '\nINIT_ROOT_HOME_DEFAULT="%s"\n' % self.rh, 1)
+            with open(exe, "w") as f:
+                f.write(text)
+            os.chmod(exe, 0o755)
+            with open(os.path.join(self.rh, "bin", "init-root"), "w") as f:
+                f.write('#!/bin/sh\ncase "$1" in --version) echo "init-root 9.9.9" ;; status) exit "$(cat "$INIT_ROOT_HOME/st")" ;; esac\n')
+            os.chmod(os.path.join(self.rh, "bin", "init-root"), 0o755)
+            os.makedirs(os.path.join(self.rh, "run"))
+            import socket
+            s = socket.socket(socket.AF_UNIX)
+            s.bind(os.path.join(self.rh, "run", "owner.sock"))
+            s.close()
+        with open(os.path.join(self.rh, "st"), "w") as f:
+            f.write(str(status))
+        return subprocess.run(["/bin/bash", exe, "doctor"], env={"PATH": path, "HOME": self.home, "LANG": "C"},
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+    def test_the_doctor_reports_each_block_as_a_warning_row(self):
+        p = self.doctor(self.b + ":/usr/bin:/bin")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        ind = " " * 15
+        rows = ["INIT doctor: the install in ~/.init-root", "✓ Root         init-root 9.9.9, running",
+                "! PATH         ~/.local/bin comes before /usr/bin on this terminal's PATH (INIT's v0.5.4 block, below)"]
+        for rel in (".config/fish/conf.d/init-agent.fish", ".zshrc", ".bashrc", ".profile"):
+            _, n, old, new = self.files[rel]
+            rows += ["! PATH block   ~/%s, line %d, is INIT's PATH block from v0.5.4, which puts ~/.local/bin first. Change" % (rel, n),
+                     ind + "  " + old, ind + "to", ind + "  " + new]
+        rows += [ind + "With ~/.local/bin first, a file INIT's agent puts there (it can, with full access) runs instead of the "
+                 "system's command of the same name, such as sudo, git or bash. INIT never edits your startup files: change the "
+                 "line yourself, then open a new terminal.", "5 to fix: the rows marked ! or ✗."]
+        self.assertEqual(p.stdout, "\n".join(rows) + "\n")
+        self.assertEqual(p.stderr, "")
+        self.assertEqual(self.snapshot(), self.snap, "a startup file was changed")
+        # install.sh and the doctor run the same scan, for the same marker
+        self.assertEqual(scan_source(INSTALL, "path_old() {"), scan_source(LAUNCHER, 'if [ "${1:-}" = doctor ]; then'))
+        marker = lambda path: re.search(r'^ *PATH_BEGIN="([^"]*)"', read(path), re.M).group(1)
+        self.assertEqual(marker(LAUNCHER), marker(INSTALL))
+        self.assertEqual(marker(LAUNCHER), BEGIN)
+        # after the owner's edit: the rows pass, and nothing is left to fix
+        for rel, (text, n, old, new) in self.files.items():
+            with open(os.path.join(self.home, rel), "w") as f:
+                f.write(text.replace(old + "\n", new + "\n"))
+        p = self.doctor("/usr/bin:/bin:" + self.b)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertEqual(p.stdout, "INIT doctor: the install in ~/.init-root\n✓ Root         init-root 9.9.9, running\n"
+                                   "✓ PATH         ~/.local/bin is on this terminal's PATH, after the system's folders\nEvery check passes.\n")
+
+    def test_the_doctor_without_the_root_or_the_path(self):
+        for rel, (text, n, old, new) in self.files.items():
+            with open(os.path.join(self.home, rel), "w") as f:
+                f.write(text.replace(old + "\n", new + "\n"))
+        p = self.doctor("/usr/bin:/bin", status=69)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("✗ Root         init-root 9.9.9, not running. Start it:\n" + " " * 15 + "with the service: ", p.stdout)
+        self.assertIn(" " * 15 + "without it:       INIT_ROOT_HOME=%s %s/bin/init-root start --foreground   (in another terminal)\n"
+                      % (self.rh, self.rh), p.stdout)
+        self.assertIn("! PATH         ~/.local/bin is not on this terminal's PATH, so the command runs here by its path: "
+                      "~/.local/bin/init-agent\n", p.stdout)
+        self.assertNotIn("PATH block", p.stdout)
+        # first on PATH with no INIT block to blame: says so
+        p = self.doctor(self.b + ":/usr/bin:/bin")
+        self.assertIn("! PATH         ~/.local/bin comes before /usr/bin on this terminal's PATH. INIT's block adds it after the "
+                      "system's folders, so something else put it first", p.stdout)
+
+    def test_the_uninstaller_takes_both_forms(self):
+        p = subprocess.run(["/bin/bash", UNINSTALL], input="uninstall\n", capture_output=True, text=True, timeout=120,
+                           env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.home, "LANG": "C"})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(read(os.path.join(self.home, ".profile")), "umask 022\n")  # v0.5.4's and v0.5.5's blocks, both
+        self.assertEqual(read(os.path.join(self.home, ".zshrc")), "export EDITOR=vi\nalias g=git\n")
+        self.assertEqual(read(os.path.join(self.home, ".bashrc")), "")
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".config/fish/conf.d/init-agent.fish")))
+
+
 class GetPassesIt(unittest.TestCase):
     def test_get_sh_passes_no_modify_path_to_install_sh(self):
         t = tempfile.mkdtemp(prefix="i5-pg-", dir="/private/tmp" if os.path.isdir("/private/tmp") else None)
@@ -345,6 +569,18 @@ class GetPassesIt(unittest.TestCase):
         p = subprocess.run(["/bin/sh", GET, "--from", tgz, "--sha256", sha, "--no-rust", "--no-modify-path", "--", "--no-service"],
                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         self.assertIn("args --yes --no-modify-path --no-service", read(report), p.stdout + p.stderr)
+
+
+class PathLines(unittest.TestCase):
+    """v0.6.0 (user session us-new2: "added ... to PATH in ~/.zshrc", then "... is not on your PATH": it read as a failed
+    install): the closing lines say what this terminal has and what a new one has, true whether a block was added or not."""
+
+    def test_the_closing_path_lines_cannot_read_as_a_failure(self):
+        get, inst = read(os.path.join(REPO, "scripts", "get.sh")), read(INSTALL)
+        self.assertIn("(this terminal's PATH does not have $BIN yet; a new terminal has it if the install above put it in your "
+                      "shell's startup file; for this terminal now: export PATH=", get)
+        self.assertIn('puts $(tilde "$BIN_DIR") on PATH; this terminal does not have it yet)"', inst)
+        self.assertNotIn('say "($BIN is not on your PATH; for this terminal', get)
 
 
 if __name__ == "__main__":

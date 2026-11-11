@@ -7,7 +7,7 @@
 #   scripts/upgrade-e2e-t1.sh [--keep] [TARBALL] [DIR]
 #       TARBALL  default target/dist/v0.4.1-preview/init-v0.4.1-preview-macos-arm64.tar.gz (its .sha256 next to it)
 #       DIR      default /private/tmp/i5-upg-t1 (ROOT_HOME and INIT_HOME must stay at most 64 bytes)
-#   Run it inside ci/slot.sh, after `df -g /` (21 GiB free at least; it stops when free space drops under
+#   Run it inside ci/slot.sh, after `df -g /` (T1_START_MIN, default 21 GiB free at least; it stops when free space drops under
 #   T1_DISK_MIN, default 20 GiB). The promote takes about 25-35 min (a cold body build in G0, G3's builds).
 #
 #   . scripts/upgrade-e2e-t1.sh      sourced: defines the functions and runs nothing
@@ -220,7 +220,7 @@ t1_install() { # TARBALL DIR
   t1_paths "$2"
   [ -f "$tgz" ] && [ -f "$tgz.sha256" ] || { t1_die "no bundle $tgz (with its .sha256)"; return 1; }
   [ ${#RH} -le 64 ] && [ ${#IH} -le 64 ] || { t1_die "test homes exceed 64 bytes ($RH)"; return 1; }
-  [ "$(t1_free_gib)" -ge 21 ] || { t1_die "$(t1_free_gib) GiB free on /, below 21 GiB"; return 1; }
+  [ "$(t1_free_gib)" -ge "${T1_START_MIN:-21}" ] || { t1_die "$(t1_free_gib) GiB free on /, below ${T1_START_MIN:-21} GiB"; return 1; }
   [ -x "$T1_PW_HOME/.cargo/bin/rustup" ] || { t1_die "no rustup at $T1_PW_HOME/.cargo/bin"; return 1; }
   name="$(basename "$tgz" .tar.gz)"
   if [ -e "$T1_DIR" ]; then chmod -R u+w "$T1_DIR"; rm -rf -- "$T1_DIR"; fi
@@ -349,7 +349,7 @@ t1_change() { # DIR
   t1_paths "$1"
   local body="$IH/body" t0 drc job="" g4="" st free n jobs before
   [ -n "$ROOT_PID" ] && kill -0 "$ROOT_PID" 2>/dev/null || { t1_die "the Root is not running (t1_install first)"; return 1; }
-  [ "$(t1_free_gib)" -ge 21 ] || { t1_die "$(t1_free_gib) GiB free on /, below 21 GiB"; return 1; }
+  [ "$(t1_free_gib)" -ge "${T1_START_MIN:-21}" ] || { t1_die "$(t1_free_gib) GiB free on /, below ${T1_START_MIN:-21} GiB"; return 1; }
   before="$(ls "$IH"/state/kernel/jobs/j-*.json 2>/dev/null | wc -l | tr -d ' ')"
   t0=$(t1_ms)
   # The kernel socket refuses peers outside the body's zone (E_PEER): the live agent does the work and runs initctl.

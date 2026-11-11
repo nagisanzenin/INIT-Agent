@@ -771,7 +771,9 @@ fn ts_ms(t: &str) -> i64 {
 /// a process it owns.
 fn a5_agent(prefix: String) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        // The scenario first waits its turn (`serial`) behind the others in this process, so the home may appear
+        // minutes after this thread starts (the test's watchdog bounds that); the 180 s count from the home (INT-C).
+        let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(500);
         let home = loop {
             if std::time::Instant::now() > deadline {
                 return;
@@ -788,6 +790,7 @@ fn a5_agent(prefix: String) -> std::thread::JoinHandle<()> {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
+        deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         // The body runs in safe mode: its boot event says so.
         while !events(&home)
             .iter()

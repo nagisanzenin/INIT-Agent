@@ -431,7 +431,9 @@ fn an_agent_question_pauses_the_goal_clock_until_the_owner_or_a_request() {
         s.goals[0].since -= 100_000;
         Ok(())
     }).unwrap();
-    assert_eq!((st(&root)["spent"]["wall_s"].as_i64(), st(&root)["waiting_owner"].as_bool()), (Some(100), Some(false)));
+    // wall seconds: a second may pass between the steps on a loaded machine (v0.6.0: the property harnesses run beside)
+    let near = |v: &Value, want: i64| v.as_i64().is_some_and(|w| (want..=want + 1).contains(&w));
+    assert!(near(&st(&root)["spent"]["wall_s"], 100) && st(&root)["waiting_owner"] == false, "{}", st(&root));
     asked(&root);
     assert_eq!(st(&root)["waiting_owner"], true);
     // the question was asked 40 s ago: 60 s of active time, and it stays 60 while the owner is away
@@ -439,10 +441,10 @@ fn an_agent_question_pauses_the_goal_clock_until_the_owner_or_a_request() {
         s.goals[0].waiting_since = s.goals[0].waiting_since.map(|w| w - 40_000);
         Ok(())
     }).unwrap();
-    assert_eq!(st(&root)["spent"]["wall_s"], 60);
+    assert!(near(&st(&root)["spent"]["wall_s"], 60), "{}", st(&root));
     // the owner writes (link.rs `line` calls `resumed`): the clock runs again from 60 s
     resumed(&root);
-    assert_eq!((st(&root)["spent"]["wall_s"].as_i64(), st(&root)["waiting_owner"].as_bool()), (Some(60), Some(false)));
+    assert!(near(&st(&root)["spent"]["wall_s"], 60) && st(&root)["waiting_owner"] == false, "{}", st(&root));
     // a question, then a model request with no owner line: the request settles and the clock runs (admission calls
     // `resumed` too); its cost is the goal's as always
     asked(&root);

@@ -12,3 +12,7 @@ __pycache__/
 build/ci/*.log
 build/ci/*.guard
 build/real-artifacts/m7/mock/
+
+# v0.6 handoff binaries (private, not in git)
+build/handoff-060/bundles/
+build/handoff-060/mock/

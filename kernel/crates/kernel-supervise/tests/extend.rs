@@ -466,7 +466,7 @@ fn rf07_free_path_transitions_on_the_fake_root() {
 #[test]
 fn g2_rollback_to_an_open_groups_parent_is_data_only_and_prompt() {
     let _wd = init_testkit::watchdog::arm("g2_rollback_to_an_open_groups_parent_is_data_only_and_prompt", Duration::from_secs(400));
-    let w = World::new("g2", Opts::default());
+    let w = World::new("g", Opts::default());
     w.say("hello", "hello owner");
     let y = w.candidate("g2a", &w.x, |b| std::fs::write(b.join("SELF.md"), "# Test body\n\nA good edit.\n").unwrap(), "skill: a good edit", "", false);
     assert_eq!(job_ok(&w.promote("g2a").1)["group"], 1);
@@ -546,7 +546,7 @@ fn rf08_t1_admitted_and_live_in_the_same_session() {
 #[test]
 fn a1_advisory_clippy_and_tests_then_a3_vetoes() {
     let _wd = init_testkit::watchdog::arm("a1_advisory_clippy_and_tests_then_a3_vetoes", Duration::from_secs(600));
-    let w = World::new("adv", Opts::default());
+    let w = World::new("v", Opts::default());
     w.say("hello", "hello owner");
     let extra = "\nfn unused_helper() {}\n\n#[test]\nfn fails() {\n    panic!(\"advisory\");\n}\n";
     let y = w.candidate("t2adv", &w.x, |b| std::fs::write(b.join("src/main.rs"), main_rs(extra)).unwrap(), "feat(loop): a helper with a failing test", "Cap: loop/adv\n", true);
@@ -578,7 +578,7 @@ fn a1_advisory_clippy_and_tests_then_a3_vetoes() {
 #[test]
 fn f7_rollback_stops_a3_and_f4_names_the_rollback() {
     let _wd = init_testkit::watchdog::arm("f7_rollback_stops_a3_and_f4_names_the_rollback", Duration::from_secs(600));
-    let w = World::new("f7", Opts::default());
+    let w = World::new("f", Opts::default());
     w.say("hello", "hello owner");
     let y = w.candidate("t2f7", &w.x, |b| std::fs::write(b.join("src/main.rs"), main_rs("// t2f7: rolled back while A3 runs\n")).unwrap(), "feat(loop): rolled back while A3 runs", "Cap: loop/f7\n", true);
     let (_, j) = w.promote("t2f7");

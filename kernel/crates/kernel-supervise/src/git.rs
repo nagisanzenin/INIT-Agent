@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 
 /// Every `$G` command's bound (§3.11.2).
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+/// [`Git::export_tree`]'s bound (v0.6.0, lane L): an export is file I/O (`git archive | tar -x` of the whole tree,
+/// `vendor/` included), about 3.6 s normally; on a busy disk it went past [`GIT_TIMEOUT`] three times in two hours
+/// and failed good candidates `gate.build.failed` (build/status/lanes-060/L.md §10.9). 600 s is about 160 times the
+/// normal time; a hung git still fails within 10 minutes. The gate records each export's time (`export_ms`).
+pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(600);
 /// `git --version` must be at least this (§3.9 step 3: the upload-pack lazy-fetch fix).
 pub const MIN_VERSION: (u32, u32, u32) = (2, 39, 4);
 /// `lineage/body.git/info/attributes` (§3.6.2): overrides any in-tree `.gitattributes`.
@@ -537,6 +542,11 @@ impl Git {
     /// `$G archive --format=tar <sha> | /usr/bin/tar -x -f - -C <dir>`: two children joined by
     /// a pipe (no shell), both bounded by the 120 s timeout; `dir` is created.
     pub fn export_tree(&self, sha: &str, dir: &Path) -> Result<(), GitError> {
+        self.export_tree_within(sha, dir, EXPORT_TIMEOUT)
+    }
+
+    /// [`Git::export_tree`] with its bound given.
+    pub fn export_tree_within(&self, sha: &str, dir: &Path, timeout: Duration) -> Result<(), GitError> {
         if !is_oid(sha) {
             return Err(GitError::Usage(format!("export_tree: {sha:?} is not an object id")));
         }
@@ -561,7 +571,7 @@ impl Git {
         };
         let git_err = pump(git.stderr.take(), STDERR_TAIL, true);
         let tar_err = pump(tar.stderr.take(), STDERR_TAIL, true);
-        let deadline = Instant::now() + GIT_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let gs = wait_until(&mut git, deadline);
         let ts = wait_until(&mut tar, deadline);
         let (gerr, _) = collect(git_err);
@@ -1192,6 +1202,9 @@ mod tests {
         assert_eq!(std::fs::read_link(out.join("dir/ln")).unwrap(), Path::new("x.rs"));
         assert!(matches!(fx.git.export_tree("nope", &out), Err(GitError::Usage(_))));
         assert!(fx.git.export_tree(&"0".repeat(40), &fx.dir.join("export2")).is_err());
+        // The bound is the one given: a zero bound times out (the gate's export uses EXPORT_TIMEOUT, 600 s).
+        assert!(matches!(fx.git.export_tree_within(&sha, &fx.dir.join("export3"), Duration::ZERO), Err(GitError::Timeout { .. })));
+        assert_eq!(EXPORT_TIMEOUT, Duration::from_secs(600));
     }
 
     #[test]

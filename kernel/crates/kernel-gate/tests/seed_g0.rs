@@ -58,6 +58,10 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+
+use init_sandbox_profiles::ProfileId;
+use init_sandbox_profiles::access::Grant;
+use init_sandbox_profiles::seatbelt::{self, ZoneLayout};
 use std::time::{Duration, Instant};
 
 use kernel_gate::g0::{self, EnvSpec, G0Report, G0Spec, SpawnRequest, Spawner};
@@ -173,6 +177,20 @@ impl Layout {
         self.ih.join("run/mark/5eedc0ffee00")
     }
 
+    /// The Root's view of this layout (`seatbelt::ZoneLayout`), for the tail's `Z_ANC_<i>` folders: ROOT_HOME, the
+    /// service file and INIT_HOME as `params` names them, and no deny entry.
+    fn zone(&self) -> ZoneLayout {
+        ZoneLayout {
+            root_home: self.root_home(),
+            init_home: self.ih.clone(),
+            root_svc: self.dir.join("dev.init.root.plist"),
+            extra_read: vec![],
+            home: self.home_real.clone(),
+            read_deny: vec![],
+            write_deny: vec![],
+        }
+    }
+
     /// The parameters any of the composed texts may reference (root/root.md §3.3.2,
     /// kernel-supervise `spawnspec::build_params`, sandbox-profiles `kernel_profile_params`).
     fn params(&self) -> BTreeMap<String, String> {
@@ -213,6 +231,7 @@ impl Layout {
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), s(&v)))
+        .chain(self.zone().ancestors().iter().enumerate().map(|(n, a)| (format!("Z_ANC_{n}"), s(a))))
         .collect()
     }
 }
@@ -251,7 +270,6 @@ impl Sandbox {
     fn with_out(name: &str, l: &Layout, out: &Path) -> Sandbox {
         let dir = repo().join("root/sandbox-profiles/profiles");
         let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
-        let read_tail = read("zone-tail.sb");
         let section = match name {
             "kernel" => "kernel.sb",
             "build" => "build.sb",
@@ -262,21 +280,9 @@ impl Sandbox {
             .take(2)
             .map(|x| format!("{x}\n"))
             .collect();
-        // The tail with no ADR-009 deny entry: each per-entry group (its comment lines and its `<i>` line) left
-        // out, as the Root renders it for empty lists (sandbox-profiles `seatbelt::zone_tail(0, 0)`).
-        let lines: Vec<&str> = read_tail.lines().collect();
-        let mut keep = vec![true; lines.len()];
-        for (n, x) in lines.iter().enumerate() {
-            if x.contains("<i>") {
-                keep[n] = false;
-                let mut k = n;
-                while k > 0 && lines[k - 1].starts_with(';') {
-                    k -= 1;
-                    keep[k] = false;
-                }
-            }
-        }
-        let tail: String = lines.iter().zip(&keep).filter(|(_, k)| **k).map(|(x, _)| format!("{x}\n")).collect();
+        // The tail with no ADR-009 deny entry, rendered by the Root's own code: v0.6.0 pins the folders above the
+        // protected paths once each (Z8, `Z_ANC_<i>`), which a hand-rolled copy would leave out.
+        let tail = seatbelt::zone_tail(0, 0, l.zone().ancestors().len()).expect("the zone tail");
         let text = [read("prelude.sb"), read(section), allows, tail].concat();
         let mut all = l.params();
         all.insert("OUT".into(), out.to_string_lossy().into_owned());
@@ -733,6 +739,41 @@ fn g0_under(l: &Layout, sbx: &Sandbox, epoch: u64) -> G0Report {
     remove(&log_dir);
     let spec = G0Spec::new(l.src(), env, log_dir);
     g0::run(&spec, sbx)
+}
+
+/// The folders a composed text pins with Z8's unlink-and-clone line, resolved through `params`.
+fn anc_pins(text: &str, params: &BTreeMap<String, String>) -> BTreeSet<PathBuf> {
+    let head = "(deny file-write-unlink file-clone (literal (param \"";
+    text.lines()
+        .filter_map(|l| l.strip_prefix(head)?.strip_suffix("\")))"))
+        .map(|name| PathBuf::from(params.get(name).unwrap_or_else(|| panic!("no parameter {name}"))))
+        .collect()
+}
+
+/// v0.6.0 (the `Z_ANC` dedup): the G0 profiles' tail pins the same folders as the Root's own `kernel` profile for this
+/// layout (sandbox-profiles `seatbelt::compose`), and those are every folder above ROOT_HOME, the service file,
+/// INIT_HOME, `lineage/kernel.git` and `run/mark`, up to `/` (checked from the paths, not from `ancestors()`). Before,
+/// this file stripped every `<i>` group, which after the dedup would have dropped the ancestor pins. Paths only: no
+/// file is made.
+#[test]
+fn g0_tail_pins_the_zone_tails_ancestors() {
+    let dir = PathBuf::from("/private/tmp/seed-g0-pins-paths-only");
+    let l = Layout { ih: dir.join("ih"), dir, toolchain: "/usr".into(), devdir: None, sdkroot: None, home_real: "/Users/x".into() };
+    for name in ["kernel", "build"] {
+        let s = Sandbox::new(name, &l);
+        let params: BTreeMap<String, String> = s.params.iter().cloned().collect();
+        let g0 = anc_pins(&s.text, &params);
+        let z = l.zone();
+        let given = z.kernel_profile_params(&l.toolchain, Path::new("/usr"), &l.home_real);
+        let root = seatbelt::compose(ProfileId::Kernel, &given, &z, &l.mark(), &Grant::default()).unwrap();
+        assert_eq!(g0, anc_pins(&root.text, &root.params), "{name}: the G0 tail pins what the Root's zone tail pins");
+        let i = &l.ih;
+        for p in [l.root_home(), l.dir.join("dev.init.root.plist"), i.clone(), i.join("lineage/kernel.git"), i.join("run/mark")] {
+            for a in p.ancestors().skip(1) {
+                assert!(g0.contains(a), "{name}: {} (above {}) is not pinned", a.display(), p.display());
+            }
+        }
+    }
 }
 
 #[test]

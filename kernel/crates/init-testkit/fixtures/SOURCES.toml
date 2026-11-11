@@ -1,0 +1,86 @@
+# Where each wire fixture under fixtures/ comes from (PV-18; checked by tests/mockllm_v2.rs). Subdirectories with
+# their own SOURCES.toml (conformance/, local/) are recorded there.
+#
+# status: "official-example" (copied from a vendor's reference), "doc-derived" (the shape follows `source`; ids,
+# text and numbers are the mock's own), "hand-made" (written by hand to cover a decoder edge case the source
+# documents), "synthetic" (the mock's own design; no vendor source). `unverified` lists facts no official page
+# confirmed; lane D (PV-03) verifies them.
+
+["deepseek/text.sse"]
+source = "https://api-docs.deepseek.com/guides/thinking_mode"
+status = "doc-derived"
+
+["deepseek/default-reasoning.sse"]
+source = "https://api-docs.deepseek.com/guides/thinking_mode"
+status = "doc-derived"
+
+["deepseek/tool-calls.sse"]
+source = "https://api-docs.deepseek.com/guides/thinking_mode"
+status = "doc-derived"
+
+["deepseek/max-tokens.sse"]
+source = "https://api-docs.deepseek.com/api/create-chat-completion"
+status = "doc-derived"
+
+["deepseek/refusal.sse"]
+source = "https://api-docs.deepseek.com/api/create-chat-completion"
+status = "doc-derived"
+
+["deepseek/usage-explicit.sse"]
+source = "https://api-docs.deepseek.com/guides/kv_cache"
+status = "doc-derived"
+
+["deepseek/fault-stream-error.sse"]
+source = "https://api-docs.deepseek.com/api/create-chat-completion"
+status = "doc-derived"
+unverified = ["a mid-stream insufficient_system_resource finish (the finish value is documented; when it is sent is not)"]
+
+["deepseek/fault-cut.sse"]
+source = "https://api-docs.deepseek.com/api/create-chat-completion"
+status = "doc-derived"
+
+["deepseek/usage-separate-chunk.sse"]
+source = "https://platform.openai.com/docs/api-reference/chat-streaming"
+status = "hand-made"
+
+["deepseek/split-args.sse"]
+source = "https://api-docs.deepseek.com/api/create-chat-completion"
+status = "hand-made"
+
+["deepseek/keepalive-crlf.sse"]
+source = "https://html.spec.whatwg.org/multipage/server-sent-events.html"
+status = "hand-made"
+
+["anthropic/text.sse"]
+source = "https://platform.claude.com/docs/en/build-with-claude/streaming"
+status = "doc-derived"
+
+["anthropic/text-tool.sse"]
+source = "https://platform.claude.com/docs/en/build-with-claude/streaming"
+status = "doc-derived"
+unverified = ["the thinking block's signature format (the mock's own `mock-sig-<n>`)"]
+
+["openai/text-tool.sse"]
+source = "https://platform.openai.com/docs/api-reference/responses-streaming"
+status = "doc-derived"
+unverified = ["the reasoning item's encrypted_content format (the mock's own `mock-enc-<n>`)"]
+
+["openai/max-tokens.sse"]
+source = "https://platform.openai.com/docs/api-reference/responses-streaming"
+status = "doc-derived"
+
+# PV-15a (lane BEDROCK): Amazon Bedrock's Messages (Mantle) and OpenAI-compatible Responses (bedrock-runtime) streams.
+# Copied into root/crates/init-root (its tests read these files) and seed/src/provider/testdata/bedrock/ (a test in
+# the Root keeps the seed's copies equal to these).
+
+["bedrock/mantle-messages-tool.sse"]
+source = "https://platform.claude.com/docs/en/build-with-claude/streaming"
+status = "official-example"
+note = "the page's \"Streaming request with tool use\" response, byte for byte; the page lists Amazon Bedrock as a supported platform, and Anthropic's Bedrock guide (https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock) says the bedrock-mantle endpoint \"uses standard SSE streaming and the same request body shape\""
+unverified = ["the model string Mantle echoes in message_start (the example's is the first-party id; no reader uses it)"]
+
+["bedrock/runtime-responses-tool.sse"]
+source = "https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html"
+status = "doc-derived"
+note = "the usage object, id and model are AWS's Responses example on that page (input_tokens 2048, cached_tokens 1920, cache_write_tokens 0, output_tokens 256); the event framing is OpenAI's Responses stream (https://developers.openai.com/api/reference/resources/responses/methods/create), which AWS says bedrock-runtime keeps (https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-mantle.html: \"the same request and response format\"); the text and the function call are this fixture's own"
+unverified = ["the stream's event sequence on bedrock-runtime (AWS shows no stream output)", "the model string bedrock-runtime echoes"]

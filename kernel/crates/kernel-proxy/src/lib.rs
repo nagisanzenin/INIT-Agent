@@ -14,6 +14,7 @@ pub mod egress;
 pub mod errors;
 pub mod hash;
 pub mod money;
+pub mod peer;
 pub mod pricing;
 pub mod request;
 pub mod routes;
@@ -24,6 +25,7 @@ pub mod tap;
 pub mod time;
 pub mod trace;
 pub mod types;
+pub mod view;
 
 pub use config::{Compiled, ProxyConfig, SoftBudgets};
 pub use errors::ProxyError;
@@ -75,10 +77,12 @@ pub struct OpenScope {
 }
 
 /// `close_gate` result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateSpend {
     pub spent_pusd: u64,
     pub cost_ref_pusd: u64,
+    /// The catalog both arms were measured under (providers v2 §3.6), when a view was loaded.
+    pub catalog_version: Option<String>,
 }
 
 /// For initctl `status` (§4.4).
@@ -135,7 +139,13 @@ impl Proxy {
         opts: StartOptions,
         alerts: AlertSink,
     ) -> Result<ProxyHandle, Vec<String>> {
-        let compiled = cfg.compile()?;
+        // Providers v2 §3.6: the Root's published view, when there is one and it reads.
+        let (view, view_err) = match view::read(&opts.home) {
+            Ok(v) => (v.map(Arc::new), None),
+            Err(e) => (None, Some(e)),
+        };
+        let stamp = std::fs::metadata(opts.home.join(view::FILE)).ok().map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+        let compiled = cfg.compile_with(view.as_deref(), None)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(compiled.raw.proxy.worker_threads.max(1))
             .thread_name("init-proxy")
@@ -188,7 +198,17 @@ impl Proxy {
             accepting: AtomicBool::new(true),
             rebuilt: AtomicBool::new(false),
             judge: opts.judge,
+            view: Mutex::new((view, stamp)),
+            default_sel: Mutex::new(None),
+            gate_cfg: Mutex::new(BTreeMap::new()),
         });
+        if let Some(e) = view_err {
+            st.alert("catalog_view_invalid", format!("{e}; the kernel uses its built-in route tables"), None, None, true);
+        }
+        let notes = st.cfg().notes.clone();
+        if !notes.is_empty() {
+            st.alert("catalog_view_notes", notes.join("; "), None, None, false);
+        }
         let handle = rt.handle().clone();
         // Step 2 + 4: the Root state, then today's totals (on the first figure).
         {
@@ -343,9 +363,7 @@ impl ProxyHandle {
         if let Some(p) = &scope.socket {
             let _ = std::fs::remove_file(p);
         }
-        if let Ok(mut s) = scope.state.lock() {
-            s.closed_ms = Some(time::now_ms());
-        }
+        scope.lock_state().closed_ms = Some(time::now_ms());
         {
             let mut a = lock(&self.st.acct);
             a.scopes.remove(scope_id);
@@ -411,13 +429,16 @@ impl ProxyHandle {
         Ok(())
     }
 
-    /// Open a gate: `budget.evolution` check, level and routable-set snapshot (§3.5a).
+    /// Open a gate: `budget.evolution` check, level and routable-set snapshot (§3.5a), and the table and catalog its
+    /// lanes are measured under (providers v2 §3.6).
     pub fn open_gate(&self, job_id: &str, kind: GateKind, cap_musd: u64) -> Result<(), ProxyError> {
         let cfg = self.st.cfg();
         let root = self.st.root();
         let level = self.st.level();
         let set = self.st.routable_set(&cfg, root.as_ref(), level);
-        lock(&self.st.acct).open_gate(job_id, kind, cap_musd, level, set)
+        lock(&self.st.acct).open_gate(job_id, kind, cap_musd, level, set)?;
+        lock(&self.st.gate_cfg).insert(job_id.to_string(), cfg);
+        Ok(())
     }
 
     pub fn close_gate(&self, job_id: &str) -> Result<GateSpend, ProxyError> {
@@ -425,10 +446,39 @@ impl ProxyHandle {
             .gates
             .remove(job_id)
             .ok_or_else(|| ProxyError::new(404, "gate.unknown", "unknown gate"))?;
+        let snap = lock(&self.st.gate_cfg).remove(job_id);
         Ok(GateSpend {
             spent_pusd: g.c.spent,
             cost_ref_pusd: g.cost_ref,
+            catalog_version: snap.and_then(|c| c.catalog_version.clone()),
         })
+    }
+
+    /// The catalog version an open gate is measured under.
+    pub fn gate_catalog(&self, job_id: &str) -> Option<String> {
+        lock(&self.st.gate_cfg).get(job_id).and_then(|c| c.catalog_version.clone())
+    }
+
+    /// Providers v2 §3.7: the running body's model is the default (the routed flag, the L0 rule) when it is priced.
+    pub fn set_default_model(&self, provider: &str, model: &str) {
+        let sel = Some((provider.to_string(), model.to_string()));
+        if *lock(&self.st.default_sel) == sel {
+            return;
+        }
+        *lock(&self.st.default_sel) = sel;
+        let raw = self.st.cfg().raw.clone();
+        let _ = self.st.recompile(&raw);
+    }
+
+    /// Lane AUTH §5.3: the pid of the body process a scope serves (`None`: none). Plan routes are forwarded only on
+    /// that process's own connections.
+    pub fn set_body_pid(&self, scope_id: &str, pid: Option<i32>) -> Result<(), ProxyError> {
+        let s = lock(&self.st.scopes)
+            .get(scope_id)
+            .cloned()
+            .ok_or_else(|| ProxyError::new(404, "scope.unknown", "unknown scope"))?;
+        *lock(&s.body) = pid.map(peer::BodyPeer::new);
+        Ok(())
     }
 
     /// One request's reservation floor for `provider/model` in µUSD
@@ -448,7 +498,7 @@ impl ProxyHandle {
         let gate = a.gates.values().next();
         let live = lock(&self.st.scopes).get("live").cloned();
         let cache = live.and_then(|s| {
-            let st = s.state.lock().ok()?;
+            let st = s.lock_state();
             let (r, t) = st
                 .cache
                 .iter()
@@ -480,10 +530,8 @@ impl ProxyHandle {
             if s.visibility != vis {
                 continue;
             }
-            if let Ok(st) = s.state.lock() {
-                for (k, n) in &st.obs.tool_calls {
-                    *out.entry(k.clone()).or_default() += n;
-                }
+            for (k, n) in &s.lock_state().obs.tool_calls {
+                *out.entry(k.clone()).or_default() += n;
             }
         }
         out
@@ -492,8 +540,9 @@ impl ProxyHandle {
     /// Re-read config, Root state or both. Returns the enabled providers.
     pub fn reload(&self, what: Reload) -> Result<Vec<String>, ProxyError> {
         let apply_cfg = |c: &ProxyConfig| -> Result<(), ProxyError> {
-            let compiled = c
-                .compile()
+            let compiled = self
+                .st
+                .recompile(c)
                 .map_err(|e| ProxyError::new(400, "config.invalid", e.join("; ")))?;
             {
                 let mut a = lock(&self.st.acct);
@@ -502,9 +551,6 @@ impl ProxyHandle {
                 }
                 a.guard_permille = compiled.raw.budget.root_guard_permille as u64;
                 a.soft_day_fraction_permille = compiled.soft_day_fraction_permille as u64;
-            }
-            if let Ok(mut w) = self.st.cfg.write() {
-                *w = Arc::new(compiled);
             }
             Ok(())
         };

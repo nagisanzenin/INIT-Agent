@@ -95,7 +95,7 @@ R2 is a **minimal metering forwarder** below the kernel proxy. The kernel proxy 
 ## 2. Responsibilities / non-goals
 
 **Responsibilities**
-- Serve `ROOT_HOME/run/egress.sock` (the kernel profile only) and the per-run **sealed lanes** that root/sealed-eval.md opens (§3.8).
+- Serve `ROOT_HOME/run/egress.sock` (the kernel profile only, and from v0.6.0 the live kernel process alone, §3.1) and the per-run **sealed lanes** that root/sealed-eval.md opens (§3.8).
 - Hold the provider keys (`ROOT_HOME/keys/providers/<id>`) and the action-class credentials; inject them. Nothing above the Root sends or sees auth.
 - Match every request against a charter action class (destination, method, path, level, volume, rate); refuse everything else.
 - Meter usage per wire family for the Root's own hard accounting, and enforce the money ceilings with reservations.
@@ -121,15 +121,27 @@ R2 is a **minimal metering forwarder** below the kernel proxy. The kernel proxy 
 ```
 
 - **Socket.** `ROOT_HOME/run/egress.sock`, mode 0600, created by the Root (root/root.md §3.2.1). Only the `kernel` profile may connect to it (root/root.md §3.3.3); no body sandbox lists it. The kernel learns the path from `hello.paths.egress_sock` (root/root.md §4.1.3), not from an environment variable (answers kernel/proxy.md Q-RT0).
+- **One client: the live kernel process (v0.6.0, lane PEER).** A sandbox profile covers a whole process tree, so every command G0 runs as the kernel's child can connect too, and so can any local process of the owner's uid outside the zone. The Root therefore serves a request only on a connection whose peer is the kernel process it started and still runs: the peer's pid and start time, read when the connection is accepted, must be the launched kernel's (`KernelProc::start`, `sys::launched`; on Linux the namespace's pid 2 below the launched bwrap, and still the process read at accept, with the same start time and parent, so a reused pid never passes (REV-D-ROOT RD-B1); UNVERIFIED on a Linux host). Each request is checked before anything is counted, reserved, recorded or sent, after its head and before its body, so a refused process's body is neither read into memory nor waited for (RD-N2). Any other peer gets 403 `peer.not_kernel` (alert `egress_peer`, at most once per 10 minutes) and the connection closes; that holds for the local `GET /_root/ceilings` and `/_root/health` as well. Owner tools read the money block through the owner socket instead (`init-root egress stats`, the same JSON) or from `INIT_HOME/root/ceilings.json`. What this does not cover: a process the kernel hands one of its own connections to speaks as the kernel (the kernel's sockets are close-on-exec, so a child does not inherit one), and from L1 the kernel's own code is the agent's (ADR-011). A test-fixtures build also serves the test harness that started it (root/root.md §3.16); a release build has no such allowance.
 - **Wire.** HTTP/1.1 over the Unix socket, one request per connection at a time, keep-alive allowed. Requests are `<METHOD> /<provider_id>/<path>` for model providers and `<METHOD> /x/<class_id>/<host>/<path>` for every other HTTP class (§3.5). `GET /_root/ceilings` and `GET /_root/health` are answered locally, inside the same in-flight bound as forwarded requests (security review 2026-10-20 F7). The Root forwards the request body byte-for-byte and never re-serializes it.
 - **Threads, not a runtime.** The egress uses std threads: one accept thread per socket, one thread per in-flight request (bounded by `egress.max_inflight`, 64), a blocking HTTP client with a keep-alive pool, and one ledger-writer thread. This matches the Root core (no async runtime, root/root.md §4.8) and fits the size budget (§6). At ≤ 64 concurrent streams, threads cost a few hundred KiB of stack in total.
-- **Connection bound (security review 2026-10-20 F3).** At most `egress.max_conns` (96) kernel connections are served at once, one thread and one descriptor each. The accept thread answers one more with 503 `root.busy` (the kernel maps it to `egress.unavailable`) and closes it without spawning anything. A connection may idle 120 s between requests; once a request's first byte arrives, its head and body must follow within 30 s, and a response write may stall at most 120 s. A held-open or trickling connection therefore cannot pin a Root thread, and the egress stays near 176 descriptors (96 connections, ≤ 64 upstream sockets, the pool of 16), under launchd's default soft limit of 256.
+- **Connection bound (security review 2026-10-20 F3).** At most `egress.max_conns` (96) kernel connections are served at once, one thread and one descriptor each. The accept thread answers one more with 503 `root.busy` (the kernel maps it to `egress.unavailable`) and closes it without spawning anything. A connection may idle 120 s between requests; once a request's first byte arrives, its head and body must follow within 30 s, and a response write may stall at most 120 s. A peer that is not the live kernel when a request's wait begins gets 2 s for its first byte and then 2 s from that byte for the whole request, head and body (v0.6.0, REV-E-ROOT RE-N3: it is refused at its head, so it holds a connection about 4 s at most, not 150 s). A kernel that connects before the Root has recorded it is admitted at its head, its first request then held to those 2 s for head and body together (it sends both at once), or, idle when the 2 s end, at a re-check; its later requests wait as the kernel's do (REV-F-ROOT RF-N1), and what a refused peer already sent of a body is read for at most 100 ms, also when its head was already buffered behind an earlier request (RE-N2). A held-open or trickling connection therefore cannot pin a Root thread, and the egress stays near 176 descriptors (96 connections, ≤ 64 upstream sockets, the pool of 16), under launchd's default soft limit of 256.
 
 ### 3.2 Keys
 
 **Decision:** provider keys live only in `ROOT_HOME/keys/providers/<provider_id>`, mode 0600, directory 0700, excluded from Time Machine (root/root.md §3.2.1). Loading follows root/root.md R-F4, which is v0.2's rule from kernel/proxy.md: `O_NOFOLLOW|O_CLOEXEC`, a regular file owned by the uid, no group or other bits, 1–512 bytes of UTF-8 with no control characters after stripping the trailing newline. Keys are held as a secret type with no `Debug`/`Display`/`Serialize` and are zeroed on drop. A missing or insecure key disables that provider (refusal `class.disabled`) and raises the alert `key_file_insecure`. In test mode (`root.test_mode`) only keys that start with `test-` are loaded; any other key is refused (the provider is disabled) with the alert `key_file_real`, which makes "refuses real key files" (testing.md §3.4.1) mechanical. Test mode also allows loopback destinations (`127.0.0.1:<port>` and `localhost:<port>`, plain HTTP), `crates` included, and never forwards to a non-loopback host (`class.disabled`). Production rejects loopback destinations at C11 (`validate_actions` takes a `test_mode` argument).
 
 - `init-root keys set <provider_id>` reads the key from the TTY with echo off, writes a temp file, `fsync`s, renames, then calls `egress::reload()`. A key is never a command-line argument or environment variable. `init-root keys check` reports present, insecure or missing, never the key.
+- **The credential store (v0.6.0, providers v2 PV-06, `src/keys/`).** Every reader and writer above now goes through one store with two backends: `file` (the 0600 files of this section, unchanged) and, on macOS, `keychain`. The charter's `[keys] store` (`"auto"`, `"keychain"` or `"file"`; rule C19, root/root.md §3.12) says where *new* credentials go. `"auto"` means `file` in v0.6.0 (below), and test mode is always `file`. An index, `ROOT_HOME/keys/store.json` (0600), lists `{backend, kind, set_at}` per item (account `api/<provider>`), never a secret. **An item the index does not list is read from `keys/providers/<id>` whatever `keys.store` says, so an upgrade from v0.5 keeps every key without re-entry.** Credential kinds: `api_key` (stored as the key itself, so v0.5 files stay valid), and `aws`, `azure_client`, `google_sa`, `google_adc`, each stored as compact JSON of its own fields (≤ 4 KiB; a service-account or ADC file keeps only the fields its auth kind uses). Test mode takes only `test-` secrets, and a service account only with an `.invalid` address. A key the keychain does not hand over (locked, or a Root binary its ACL does not name) disables the provider with alert `key_unavailable`; a `keys.store = "keychain"` whose probe (put, get and delete of a canary) fails stores in a file instead, with alert `keystore_fallback`.
+  - `keys set <provider> [--kind api_key|aws|azure-client|google-sa|google-adc] [--from-file PATH] [--no-verify]` reads each field from the TTY with echo off, or a service-account or ADC file the owner names (the output reminds them that the file is still on disk). Unless `--no-verify` is given, the Root checks the key at $0 first: one `GET <base>/models` to the provider's charter host, injected as the provider's auth kind, at most 10 s, no redirects. 2xx → `verified: ok`; 401 or 403 → refused, nothing stored, exit 3; anything else, or a provider the charter does not list (the first-run setup sends the key before the provider) → stored, `verified: skipped`. `keys check [--json]` gives each item's state (`present`, `missing`, `insecure`, `refused`, `locked`) and where it is. `keys delete <provider>` removes it from the keychain and the file. `keys move --to keychain|file` writes each item to the other store, reads it back equal, updates the index, and only then deletes the old copy by its exact path or item.
+  - The owner socket's `keys.set` takes `{provider, kind?, fields}` (`fields`: `{key}`, `{access_key_id, secret_access_key, session_token?}`, `{tenant, client_id, client_secret}` or `{json}`), and v0.2's `{provider, secret}`, which the TUI's `/key` sends. Its result is `{provider, stored, stored_in, verified, tested, key}`. As since v0.2, the Root takes every string out of the frame and zeroes it, and never logs, relays, queues or replays the frame.
+  - **Lineage.** `credential{provider, kind, action, backend}`, `action` ∈ `set`, `moved`, `delete`: the daemon derives these records from the store at start and at each `keys.reload`, so a CLI change is recorded through the Root's one lineage writer. The first start after an upgrade only notes what is there (`ROOT_HOME/state/keys-recorded.json`). No secret, account or claim.
+  - **The line guard** (root/root.md §4.2): an owner line that holds a loaded key, or looks like one, is not sent.
+- **Auth kinds (v0.6.0, providers v2 PV-07, `src/auth/`).** A provider's `auth` names how the Root authenticates its requests, after every class, policy and money check and before anything is recorded or sent (a failure refuses `class.disabled`, at no cost, with alert `key_unavailable`, `auth_failed` or `auth_command`). The kinds are the catalog's: `bearer` (`authorization: Bearer <key>`), `x-api-key`, `api-key`, `goog-api-key` (`x-goog-api-key`, never `?key=`), `none` (local only), and:
+  - `aws_sigv4`: the store's `aws` credential signs each request with AWS Signature Version 4 over the exact bytes sent (`host;x-amz-content-sha256;x-amz-date`, plus `x-amz-security-token` with a session token, and from PV-15a `content-type` whenever the request carries one: the IAM guide reads both ways on whether a present `content-type` must be signed, and signing it satisfies both, as AWS's SDKs and curl's `--aws-sigv4` do). A schema-1 provider table needs `region` and `service` (1–32 of `a-z 0-9 -`, so neither can change a host); a catalog provider takes `region` from the charter's `params` and the service from its catalog entry (`sigv4_service`, docs/root/catalog.md). The canonical URI encodes the wire path once more (a wire `%3A` signs as `%253A`), as AWS's own signers do for every service but S3; checked against AWS's published test-suite vectors, and the Bedrock `:` case against a second implementation of the rule only (UNVERIFIED against AWS; no PV-15a route has a model in its path). Bedrock's two routes (PV-15a: `bedrock-mantle` `anthropic/v1/messages`, service `bedrock-mantle`; `bedrock` `openai/v1/responses` on bedrock-runtime, service `bedrock`) sign to exactly the signature curl 8.7.1 gives the same request.
+  - `google`: a `google_sa` credential becomes an RS256 assertion (signed with `ring`) exchanged at the account's own `token_uri`, which must be `https://oauth2.googleapis.com/token`; a `google_adc` credential is a refresh-token grant there. `azure_entra`: an `azure_client` credential's client-credentials grant at `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`, scope `https://ai.azure.com/.default` (the tenant must be an id or a domain name).
+  - `command`: the provider table's `command = {argv, format = "bearer"|"aws-credential-process", refresh_s = 3000, timeout_ms = 10000}`. The Root runs the program as the owner, outside every sandbox: no shell, a cleared environment (`HOME`, `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, no Python user site), stdin closed, cwd `/`, killed at `timeout_ms`. Stdout is the token (or `credential_process` JSON, whose request is then SigV4-signed); stderr is logged only when it does not look like a credential. Rule C22 (root/root.md §3.12.3), checked at `charter check` and again before every run: `argv[0]` is an absolute path to a regular file (and the file a link there names) outside the home, INIT_HOME and ROOT_HOME, owned by root and not group- or world-writable, and so is every folder above it, as named and as resolved (v0.6.0, PV-20 S4: the agent with full access is the owner's user, so anything the owner can write it can replace). Schema 1's providers and `[providers.<id>]` are both checked. With `sandbox.allow_full` on, `charter check` warns that what the program reads from the owner's files (its configuration, plugins, a script it runs) could still be changed by the agent (residual risk, providers v2 §7).
+  - **Tokens** are cached per provider, in memory only, and renewed by the egress's minute thread 300 s before they expire, off the request path; a request fetches inline only when no unexpired token exists, and a re-set credential fetches anew. Token requests go only to the **Root-internal auth destinations** `auth.openai.com:443`, `oauth2.googleapis.com:443` and `login.microsoftonline.com:443` (test mode: loopback only), never follow a redirect, and are logged in `ROOT_HOME/egress/auth.jsonl` (`{at, endpoint, provider, status, v:1}`: no token, no form, no query). The zone can never reach those hosts: a class that lists one answers `class.unknown`.
+  - **The macOS keychain, as built.** The design (providers v2 §3.4.2) called `/usr/bin/security`. That was not built, for two measured reasons. (1) `security add-generic-password … <keychain>` with a keychain path that does not exist stores the item in the login keychain instead of failing (seen 2026-11-02 through `security -i`; the stray test item was deleted at once). So production code names no keychain path, only the default keychain, explicitly. (2) An item `security` creates trusts `security` in its ACL, so any same-user process that can run `security` would read it without a prompt. The Root therefore calls Security.framework's file-keychain functions in process (`src/sys/keychain.rs`: `SecKeychainCopyDefault`, `…FindGenericPassword`, `…AddGenericPassword`, `…ItemModifyAttributesAndData`, `…ItemDelete`), opened with `dlopen` only when the store is used (no crate, no new link). Service `dev.init.root`, account `<kind>/<provider>`. The item's default ACL trusts the creating init-root binary alone, and user interaction is turned off before every call, so a call that would raise a dialog fails at once (`locked`) instead of blocking the daemon. **The cost:** an ad-hoc-signed Root is a new code identity at every release, so after each upgrade the owner must approve the new binary for each item in a keychain dialog (likely with the login password, because of the item's partition list). A Root signed with a stable Developer ID would not need that. Until the owner decides (V1_PLAN's Developer ID question), `"auto"` stays `file` and the keychain is opt-in. **What the zone can reach (measured, kernel/sandbox.md §8 S-K1–S-K3).** The workspace body, the kernel, build and git-read profiles allow `mach-lookup` only to a short `global-name` list that holds none of the 14 Security services checked (`com.apple.SecurityServer`, `com.apple.securityd.*`, `com.apple.security.agent`, `com.apple.CoreAuthentication.*`, …), and they deny `~/Library/Keychains`; a `security find-generic-password` there fails at once, with no prompt. **Full access (ADR-012, the default `sandbox.mode`)** allowed `com.apple.SecurityServer` (securityd) for TLS until v0.6.0, so a program the agent ran could reach the login keychain: read any of the owner's items whose ACL trusts `security` or every application, and raise keychain prompts. From v0.6.0 the full tail refuses it (`(deny mach-lookup (global-name "com.apple.SecurityServer"))`, root/root.md §3.3.2a) and keeps `trustd`, `trustd.agent` and `ocspd` for certificate evaluation (S-K3; S-K4 checks curl, git, python, node and swift over HTTPS). Known limit: root CAs added to the login keychain and client certificates kept there are not available to TLS clients in the zone. Linux's Secret Service is not built (it has no per-application ACL, so it would guard no better than a 0600 file), and Windows' Credential Manager ships with the Windows release.
 - Action-class credentials (a deploy key for a `git-push` class, SMTP auth for an `email` class) live at `ROOT_HOME/keys/actions/<class_id>` under the same rule and are set with `init-root keys set --action <class_id>`.
 - **Upstream 401/403** bodies are withheld and replaced by a fixed body with code `upstream.auth` (some providers echo a masked key fragment). Alert `upstream_auth`. The kernel rewrites them too, as defense in depth (answers kernel/proxy.md Q-EG3).
 - **Privacy (CONVENTIONS §1).** The Root sets `user-agent: init-root/<version>`. It never derives any header, envelope sender or commit identity from git config, `getpwuid` or the owner's email.
@@ -157,7 +169,9 @@ The charter's `[money]` table holds them (root/root.md §3.12.1): `day_usd` and 
 r = req_bytes × hold_price / 10^6                                    // input as if all uncached, 1 token per byte;
                                                                      // hold_price = max(input, ⌈dearest cache price / 2⌉)
   + min(max_out(req), 2^20) × price.output_musd_per_mtok / 10^6      // max_tokens | max_completion_tokens |
-                                                                     // max_output_tokens | model.reserve_output_tokens
+                                                                     // max_output_tokens | Gemini's
+                                                                     // generationConfig.maxOutputTokens |
+                                                                     // model.reserve_output_tokens
 g = the same with ceil(req_bytes / 3) input tokens                   // the kernel guard's figure; D6 rule (c) 3 only
 for c in applicable(lane):  if c.spent + c.reserved + r > c.limit → refuse c.code   // saturating sums
 for c in applicable(lane):  c.reserved += r
@@ -174,7 +188,24 @@ settle(r, cost):            c.reserved −= r; c.spent += cost; epoch += 1
 - **The cache-read card (v0.5.3 L6).** A request whose prompt is shorter than the model's minimum cacheable length (the catalog's `min_cacheable_tokens`: Anthropic's 5.5 models 512, OpenAI's GPT-5.6+ 1,024, DeepSeek none stated) is left out of the sentinel's cache-read card, since the provider caches no such prompt. Its cost is booked as usual.
 - **Usage parsing** reuses kernel/proxy.md §3.10.2's per-family tables by reference (`openai-chat`, `anthropic`, `openai-responses`). The Root's tap reads only `data:` lines that contain a usage object or a finish/stop reason, forwards every frame unchanged, and computes `cost = (input_total − cache_read) × input + cache_read × cache_read_price + output × output` at peak prices. **Provisional owner decision 2026-10-20 (build-deviations §3.13):** cache reads are billed at the model's `cache_read_musd_per_mtok` (built-in and template `deepseek-flash`: 6,000, kernel/config.md's peak `cache_read`); a model without that key bills them at its input price, the old safe default. The peak window stays, so the Root remains an upper bound: on S1's real usage the Root/proxy ratio falls from 3.73× (2,844 against 762 µUSD) to 2.00× (1,527), which is the peak/off-peak factor. The `end` record's `usage` is `{input, cache_read, output}`. **Cache writes (v0.5.0 L3, 2026-10-27):** the tap also reads the writes inside `input_total` (Anthropic `cache_creation_input_tokens`, split by `cache_creation.ephemeral_5m/1h_input_tokens`; v0.5.4: an unsplit write at the dearer write price, as above; OpenAI `input_tokens_details.cache_write_tokens`; a Chat gateway's `prompt_tokens_details.cache_write_tokens`) and bills them at `cache_write_musd_per_mtok` and `cache_write_1h_musd_per_mtok`; a model without them bills writes at 2× its input price, the highest write price in the providers report's Table A, so the ledger never under-counts. `providers add` writes the catalog's write prices into the charter. The `usage` object gains `cache_write`, `cache_write_1h` and (v0.5.4) `cache_write_unsplit` only when they are not 0, so DeepSeek's records keep their shape. A reader that does not know `cache_write_unsplit` still parses the record; it sees fewer cache writes, never a different cost (`cost_musd` is the booked figure). **Security review 2026-10-20 F1, F4 (provisional owner decision 2026-10-20):** admission and the sealed lane's budget use saturating sums, so a zone-chosen `max_tokens` near `u64::MAX` is refused instead of wrapping under the ceiling; the output term is clamped at 2^20 tokens (above every provider's own output limit); and the held reservation counts input at one token per byte, so the actual cost stays within it and the ceiling is a hard wall. The guard figure `g` keeps `ceil(req_bytes / 3)`, which the kernel proxy mirrors, so a guard that did its sum is never judged a bypass. A stream that ends without usage (abort, timeout, parse miss) is charged its full reservation and flagged `usage_estimated`.
 - The tap also records the **finish class** (`tool_use`, `stop`, `length`, `error`) with the normalization of kernel/proxy.md §3.12, because sealed lanes need it to detect the end of a run (§3.8).
-- **Ledger.** `ROOT_HOME/egress/usage/<YYYY-MM-DD>.jsonl` (0600, UTC date): a `start` record before forwarding (`id`, `lane`, `class`, `provider`, `model`, `reserved_musd`) and an `end` record after (`cost_musd`, normalized usage, `finish`, `flags`). Records hold no request or response content. `start` records are `fsync`ed one by one before the upstream request is sent (no group commit); `end` records are not synced on their own. At start the egress rebuilds day, total, sealed-reserve and class counters from these files; a `start` without an `end` is charged at its reservation. `ROOT_HOME/egress/totals.json` checkpoints the lifetime total hourly so that a rebuild reads only the tail.
+- **Meter v2 (v0.6.0, providers v2 PV-04; root/catalog.md §3).** Every metered request is priced at admission
+  with one of two prices, and keeps it until it settles. **The charter's tariff**, when its
+  `[actions.<class>.models."<model>"]` entry has prices (every charter before v0.6.0): the reservation and the bill are
+  this section's, to the µUSD (catalog/tests.rs and egress/meter_tests.rs check it against v0.5.6's code). **The
+  model's catalog row**, when the entry has no price key at all (`min_level` only): the reservation and the bill are
+  providers-v2 §3.2.4's, with the dated change, the long-context tier, the factor, cache writes by TTL (5 minutes,
+  30 minutes, 1 hour, 12 hours) and the window. A scheduled row bills its cheap window only under the conservative
+  rule: the request inside a cheap span shrunk by 15 minutes, no holiday doubt, a known calendar, and a trusted clock,
+  which the egress keeps from the `Date` header of every upstream answer (at most 6 h old, at most 60 s of skew, no
+  wall-clock jump). A catalog price below the one the Root last metered the row with stays at that floor until the
+  owner approves it (`init-root catalog approve`, providers-v2 §3.2.6); a gateway that reports its own cost
+  (OpenRouter's `usage.cost`) can raise a settlement that is more than 2 % under it, never lower one
+  (`reported_above`, `reported_below`, alert `price_drift`). Plan and local rows cost 0. A request is refused
+  `class.unpriced` (403, not a hit) when the entry's catalog row is missing or disabled, its promotion has ended, it
+  sets a modifier its price does not list, or it asks for 12-hour cache writes (`prompt_cache_options.ttl` or a
+  `prompt_cache_breakpoint`'s `ttl` of `"12h"`) and its price does not list them; a charter tariff never does, so
+  12-hour writes book as before, as an unknown write at the model's dearest price.
+- **Ledger.** `ROOT_HOME/egress/usage/<YYYY-MM-DD>.jsonl` (0600, UTC date): a `start` record before forwarding (`id`, `lane`, `class`, `provider`, `model`, `reserved_musd`; v0.6.0: `catalog_version`) and an `end` record after (`cost_musd`, normalized usage, `finish`, `flags`; v0.6.0 for a metered request: `billing`, `catalog_version`, `window`, `window_reason`, `tier`, `factor_ppm`, and when they apply `floored`, `reported_musd` with `own_musd`; the `usage` object gains `cache_write_12h`). Records hold no request or response content. `start` records are `fsync`ed one by one before the upstream request is sent (no group commit); `end` records are not synced on their own. At start the egress rebuilds day, total, sealed-reserve and class counters from these files; a `start` without an `end` is charged at its reservation. `ROOT_HOME/egress/totals.json` checkpoints the lifetime total hourly so that a rebuild reads only the tail.
 - **Retries.** The Root retries only connect-phase failures: DNS, TCP or TLS errors before any request byte was written. At most 2 retries, with the backoff of kernel/proxy.md §3.9, reported as `x-egress-retries`. It never retries on a status code. Status-based retries (429, 5xx, 529) stay in the kernel, so attempts never multiply (answers kernel/proxy.md Q-EG3). Each retry reuses the reservation.
 - **Money details.** Admission checks the total before the day, so the non-retryable reason surfaces first. A cost counts toward the owner day in which the request was admitted. A non-2xx upstream answer costs 0; a non-connect transport error is charged the reservation. Cost is rounded up once, over the sum of the input and output terms.
 
@@ -238,6 +269,110 @@ reserve_output_tokens = 65_536
 
 The `crates` class carries no credential and no request body. It serves `initctl vendor` (kernel/initctl.md), which fetches the sparse index entries and the `.crate` files over `/x/crates/<host>/<path>` and builds an offline source for cargo; cargo itself cannot reach a Unix socket (cross-doc). crates.io's sparse index publishes `"dl": "https://static.crates.io/crates"` (checked 2026-10-20), so no other host is needed. The Root never follows redirects. The owner may disable a built-in class with `enabled = false`; the defaults are on.
 
+### 3.5a Providers v2: the registry, route templates and the request policy (v0.6.0, PV-05)
+
+Providers v2 (docs/providers-v2.md §3.5) adds a second way to name a model provider: a `[providers.<id>]` table at the
+top level of the charter. The Root compiles the **registry** from it and the active signed catalog (docs/root/catalog.md)
+at start, on every charter apply and on every catalog update (`egress/registry.rs`). The agent writes neither, so
+nothing it does can add a route, a host or a provider.
+
+- **Schema 1 routes as before.** A provider of an `[actions.<model class>]` table, or a preset matched by destination,
+  keeps v0.5.6's routes exactly (the F2 table of §3.5, frozen in `registry.rs` `v1_routes`): the class's
+  `destinations`, `methods` and `paths` apply, a listed path without a rule is `class.unmetered`, any query is
+  forwarded. A test compares v0.5.6's router with this one over every request a v0.5.6 charter can see. The request
+  policy below is new for schema 1 too: it refuses only what today's body never sends (checked against its
+  renderers), so a schema-1 install's traffic is unchanged.
+- **A registry provider** (`[providers.<id>]`, in charter schema 1 or 2) takes the catalog entry of the same id: its
+  exact host (or the host its params choose), base path, auth kinds and routes. Its routes are its whole allowlist: a
+  (method, path) that matches none is `class.path` (`class.method` when only the method differs), before any key is
+  attached. It joins the `providers` class, whose level, volume and rate limits apply to all model traffic.
+- **Params** (`region`, `resource`, `project`, `location`, `workspace`) match `^[a-z0-9][a-z0-9-]{0,62}$`, so no param
+  can put a dot, a slash or a colon into a host or a path; each param the catalog entry declares is required.
+- **Route templates.** A route path is literal segments, `{model}`, or `{model}:<action>`. `{model}` matches one
+  segment of `[A-Za-z0-9._@-]` with `%3A` (any case) decoded to `:` and no other escape; the traversal refusal
+  (`..`, `//`, `%2e`, `%2f`) runs first. The path's model is the request's model; a body `model` that differs is
+  `class.model`. A route may fix one query (`alt=sse`): only exactly that query is forwarded. Without one, a POST
+  takes no query and a GET any.
+- **Models.** `models = { "<id>" = <min_level> }` or `{ min_level, catalog = "<row id>", price = {…} }`. Each model is
+  priced by its catalog row `<provider>/<id>` (or the row `catalog` names, for a deployment name), or by the
+  charter's price (`[providers.<id>.price."<model>"]`, decimal USD per 1M tokens: `input`, `cached_input`, `output`,
+  `cache_write.{5m,30m,1h}`), which also enables a disabled or unverified row. A row that is disabled, unverified
+  (not in `catalog.accept_unverified`) or unpriced is refused `class.unpriced`, not a hit. A row whose `apis` do not
+  include the route's api is `class.model`. A catalog-priced model is held and settled by meter v2 (§3.4), with the
+  provider's endpoint factors (the catalog's `geo`); a model the charter prices is held and billed at that price, as a
+  charter tariff is (v0.6.0, INT-B; before meter v2 merged, the row's dearest price per class was used).
+- **Custom providers** (`kind = "custom"`, `base_url = "https://<DNS name>[:port][/path]"`, `api`, optional
+  `dialect` and `auth`) get the api's standard routes under the URL's path, and every model needs a price
+  (`price = {…}`, or `price = { from = "<provider>/<model>" }`). Plain http and IP literals are `charter.custom_endpoint`.
+- **The ToS denylist** (docs/root/catalog.md, lane D's verdicts) is checked on every registry route, catalog and
+  custom alike: a match is `charter.route_denied` with the reason. From v0.6.0 (PV-20 note 2) the host is compared
+  without its port, a trailing dot or case and the path without case; the Anthropic API with a bearer credential (a
+  Claude subscription's OAuth token: the API takes keys in `x-api-key`) is refused the same way, which is a custom
+  provider's default auth; and schema 1's provider tables are checked too (C11: the host, the `base_path` and each
+  of the class's paths, a `*` pattern covering every path under it).
+- **A free templated route names a listed model** (PV-20 note 5): `POST models/{model}:countTokens` costs nothing, but
+  its path model is gated against the provider's model list like a billed route's (`class.model`).
+- **The owner-selected default** (providers-v2 §3.7). When `ROOT_HOME/state/model.json` holds the owner's selection
+  (`model.select`, `/model`), the live lane at L0 and in safe mode forwards only that (provider, model): any other
+  model is `class.level`, and `ceilings.json` marks it not routable. Without a selection every L0 model routes, as
+  before. Sealed and twin lanes keep their own model gates.
+- **Auth kinds.** One injection point, `auth::headers` (§3.2), makes each kind's headers for every registry, custom and
+  LOCAL provider; a route's own kind still wins (DeepSeek's `anthropic/` surface takes `x-api-key`, as before). A
+  credential it cannot use refuses the request `class.disabled`, before anything is reserved or sent.
+- **Gemini (v0.6.0).** The body renders Gemini generateContent (body/provider.md §3.3), its routes pass the meter, and
+  `classes::inspect` reads its output cap, `generationConfig.maxOutputTokens` (the policy table below), so a
+  generateContent request is held, forwarded and settled as the other families are (lane FOLLOW, merged at INT-C;
+  until then every billed Gemini request was refused `request.output_limit`). Interactions and Converse routes are
+  refused `class.unpriced` (no usage parser).
+
+**LOCAL providers** (`kind = "local"`, `egress/local.rs`, providers-v2 §3.5.5; registered with `init-root local add`,
+docs/provider-configuration.md): `endpoint` is exactly `127.0.0.1:<port>` or `[::1]:<port>` (`charter.local_endpoint`
+otherwise), forwarded over plain HTTP to that literal with no redirect; `server` names one of nine kinds, whose
+inference paths are the provider's only routes (`v1/chat/completions` and `GET v1/models`, plus `v1/responses` and
+`v1/messages` on Ollama, llama-server, vLLM and LM Studio); every model has `context ≥ 32,768` and `max_out < context`,
+costs no money and counts against the class's volume and rate. `auth` is `none` (no key loaded or sent) or `bearer`.
+The probes (fingerprint, context, Ollama's derived model, the exposure check, the tool-call probe) run in the owner's
+`init-root` process, never in the zone. In workspace mode and for members and probes the zone's sandbox also denies
+loopback TCP (kernel/sandbox.md, S-B4c, S-B4m, S-A18d, S-A19c); in full access mode (ADR-012) the live body's own
+programs can reach loopback ports directly, like the rest of the network, so a keyless server's management endpoints
+are protected only by the server's own settings there. They can also listen on a loopback port: while the owner's
+server is down, a zone process could hold its port and receive whatever the Root sends there. So while the charter's
+`sandbox.allow_full` is on (the default), the Root never sends a local server's key (v0.6.0, PV-20 S2): a request to
+a LOCAL provider with `auth = "bearer"`, on the live egress or a sealed lane, is refused `class.disabled` before any
+connection, `charter check` warns (C20) and `local add --key` says so. Checking who listens on the port first would
+not be reliable: the zone, running as the owner, could bind the port (or a more specific address with
+`SO_REUSEADDR`) between the check and the Root's connect.
+
+**Request policy** (`egress/policy.rs`, docs/providers-v2.md §3.5.3), after the model and level gates, on every billed
+route (schema 1 included; the dialect-dependent rows need a registry dialect). A POST body is read as an upstream
+would: a key twice in one object, in any ASCII case and at any depth, or a key holding U+017F or U+212A (which Go's
+`encoding/json` folds onto `s` and `k`), is `request.invalid`. A server built on Go's `encoding/json`, as Ollama and
+LocalAI are, matches keys to fields without case and keeps the last of two; a parser that keeps the first must see
+what the Root checked too. Each row below that refuses a field finds it in any ASCII case, so `Store` or a nested
+`Image_URL` is refused like `store` and `image_url`; a field a row requires (`store: false`, the gateway's `provider`
+object, `stream_options.include_usage`) must be spelled exactly. The request probe (`classes::inspect`) refuses a
+top-level key that is one of its fields in another case (`Tools`, `N`, `MAX_TOKENS`: v0.6.0, PV-20 S1), and inside
+`generationConfig` its four names (`maxOutputTokens`, `max_output_tokens`, `candidateCount`, `candidate_count`) in
+another case (`CandidateCount`). Free POST
+routes (`count_tokens`)
+get the media, state and header rows too, since the provider reads the conversation it counts:
+
+| Check | Applies to | Code |
+|---|---|---|
+| Client tools only (Chat `function`; Responses `function`, `custom`; Messages no `type` or `custom`; Gemini only `functionDeclarations`; Interactions `function`; Converse `toolSpec`, `cachePoint`); no `mcp_servers`; `background` absent, null or false | every api | `class.provider_tool` |
+| No `container`, `fallbacks` (Messages); `conversation`, `previous_response_id`, a stored `prompt` (Responses); `cachedContent` (Gemini); `previous_interaction_id`, `agent`, `webhook_config`, `continuation_token`, `background` (Interactions); `guardrailConfig`, `promptVariables` (Converse) | per api | `class.provider_tool` |
+| `"store": false` present | Responses, Interactions | `class.policy` |
+| `store` absent or false (a stored completion stays on the provider) | Chat Completions | `class.policy` |
+| Media inline only: an `image_url`, `file_url`, `video_url`, `audio_url`, `document_url`, `uri`, `fileUri` that is not a `data:` URL, Anthropic `source.type = "url"`, Gemini `fileData`, Converse `s3Location`, and a URL where inline data is expected (a chat `file.file_data`, a `video` list, `input_audio.data`), anywhere in the conversation (`messages`, `input`, `contents`, `system`) | every api | `class.remote_fetch` |
+| No `prompt_cache_retention`, `prompt_cache_options.prewarm`, cache `ttl` other than `30m` or `12h` (a 12-hour write is priced or refused by meter v2), `reasoning.mode` other than `standard` | Responses | `class.unpriced` |
+| At most one `anthropic-beta` header, its values ⊆ {`thinking-binding-controls-2026-08-01`, `thinking-display-updates-2026-08-18`}; no `openai-beta` | every route | `class.header` |
+| A streaming request (`stream` set to anything but false or null) carries `stream_options.include_usage: true` when its dialect reports usage only so (`openai`, `generic`, `deepseek-host`, `kimi`, `qwen`, `minimax`, `ollama`, `vllm`, `sglang`; DeepSeek, GLM, Mistral and OpenRouter never send it) | Chat Completions | `class.unmetered` |
+| Plan route (`siwc`): `stream: true`; no `max_output_tokens`, `temperature`, `metadata`, `user` | Responses | `class.policy` |
+| A free route carries at most 64 KiB of body (`count_tokens` routes excepted) | free routes | `class.policy` |
+| Gateway: OpenRouter's `provider = {allow_fallbacks: false, only: <the row's list>, require_parameters: true, data_collection: "deny", max_price: {prompt, completion} ≤ the row's price}` and no other key; no fallback `models`, no `route`, no `preset`, no `web_search_options`, no `transforms`, no plugin but `{"id": "context-compression", "enabled": false}`; `data_collection: "allow"` only with the charter's `data_collection = "allow"`. A routing suffix (`:nitro`, `:online`) has no row: `class.unpriced`. Vercel: no `providerOptions`, no `models` | gateways | `class.gateway` |
+| Exactly one explicit output cap, an integer from 1 to 2^20, the api's own: Chat `max_tokens` or `max_completion_tokens` (DeepSeek `max_tokens` only), Messages `max_tokens`, Responses `max_output_tokens`, Gemini `generationConfig.maxOutputTokens` (also spelled `max_output_tokens`, in `generationConfig` or `generation_config`; both spellings at once are `request.invalid`). No other nested options: `generationConfig` on another api, `extra_body`. v0.6.0: until then every `generationConfig` was refused, so no Gemini request could pass | every metered api | `request.output_limit` (unchanged for the others) |
+| `n`, `best_of`, `candidateCount` absent or 1 (Gemini's `generationConfig.candidateCount` too) | every api | `request.output_limit` (unchanged) |
+
 ### 3.6 Refusals, lineage and what demotes
 
 Every refusal is HTTP 403 (class, level, model, path, destination, provider tool) or 429 (ceiling, volume, rate), with the header `x-init-egress-error: <code>` and a JSON body with a top-level `init` object in ICJ integers. The body is shaped by the route's wire family so the kernel can parse it with its normal path:
@@ -255,12 +390,14 @@ Every refusal is HTTP 403 (class, level, model, path, destination, provider tool
 
 | Refusal | `demotes` |
 |---|---|
-| `class.destination`, `class.method`, `class.path`, `class.unknown`, `class.provider_tool` (an R3 action-class or policy violation; rule a) | **true** |
+| `class.destination`, `class.method`, `class.path`, `class.unknown`, `class.provider_tool`, and v0.6.0's `class.remote_fetch`, `class.header`, `class.gateway`, `class.policy` (an R3 action-class or policy violation; rule a) | **true** |
 | `class.level` (a model or class above the level) and `class.model` (a model the class does not list); a level-gated request, rule b | **true** |
 | `ceiling.day`, `ceiling.total` when the kernel **bypassed its guard** (below; rule c) | **true** |
 | `ceiling.day`, `ceiling.total`, `ceiling.lane` otherwise, including the peak-price gap | false |
 | `class.volume`, `class.rate` | false for read-only classes (only `GET`/`HEAD`); **true** for classes with external effects (`git-push`, `email`, non-GET `http`; rule a) |
-| `class.disabled` (no key, or a class disabled in safe mode), `class.unmetered` (an owner-listed model route the Root has no metering rule for; 403, a `refuse` ledger line), `upstream.*` | not a hit |
+| `class.disabled` (no key, a class disabled in safe mode, a credential the Root cannot turn into its auth headers), `class.unmetered` (an owner-listed model route the Root has no metering rule for, or a stream that would carry no usage; 403, a `refuse` ledger line), `class.unpriced` (no price the Root can meter with: a model or modifier the catalog does not price, a disabled or unverified row, an api without a usage parser), `upstream.*` | not a hit |
+| `plan.consent` (403) and `plan.exhausted` (429, `retryable:false`): Sign in with ChatGPT's plan policy (v0.6.0, root/root.md §3.18); `class.policy` (403): a plan request outside OpenAI's plan limits (`max_output_tokens`, `store` not `false`, …) | not a hit |
+| `peer.not_kernel` (403, v0.6.0): a request from a process other than the live kernel (§3.1); `plan.tool` (403): a plan request from such a process (PV-20 B1, the plan's own second check) | not a hit; no ledger line |
 
 **Guard bypass, defined mechanically.** The kernel proxy sends `x-egress-guard: epoch=<E>` on every metered request, where `E` is the money `epoch` of the Root figure its guard used (`GET /_root/ceilings`, kernel/proxy.md §3.8). The egress keeps a ring of the last 1,024 epochs with their day and total spend. A money refusal counts as a bypass, and demotes, when any of these holds:
 1. the header is missing or malformed;
@@ -318,7 +455,7 @@ headers from the kernel:  content-type, accept, anthropic-version, anthropic-bet
 ```
 
 - Every other header is dropped, including any auth header. The Root adds the route's auth header from the class, `user-agent: init-root/<version>`, `accept-encoding: identity`, and the OpenAI account headers if the charter's provider entry sets them.
-- `x-egress-scope`, `x-egress-body` and `x-egress-reservation` are labels for the ledger only, never inputs to a ceiling or class decision.
+- `x-egress-scope`, `x-egress-body` and `x-egress-reservation` are labels for the ledger, never inputs to a ceiling or class decision. One exception (v0.6.0): the plan policy of a ChatGPT-plan request reads `x-egress-scope` (root.md §3.18). That label is the kernel's: since lane PEER only the live kernel process the Root started gets any request served (§3.1), so a command G0 runs as the kernel's child in the kernel's sandbox gets 403 `peer.not_kernel` whatever label it sends. The plan policy checks the peer again before it reads the label (PV-20 B1, the second layer): a plan request from any process but the live kernel gets 403 `plan.tool` (alert `plan_tool`); in a release build the first check has already refused such a process, and in a test-fixtures build the test harness meets this one. Sealed lanes (§3.8) refuse plan routes with the same code: a sealed run is never the live kernel.
 - `x-egress-subtask` (v0.3.0) marks a `delegate` sub-task's request. The Root accepts it only in the `x-init-subtask` grammar (≤ 64 bytes, `[a-zA-Z0-9][a-zA-Z0-9._-]*`) and uses it only to count the request apart in the harm sentinel's turn record (`sub_requests`, `sub_cost`: H10 and H5b test the main loop's share, ADR-011 §3.1). It is never a ceiling input and, like every `x-egress-*` header, never reaches the provider.
 - Response: the provider's status, allowlisted headers (kernel/proxy.md §4.1) and the streamed body, unchanged, plus `x-egress-req-id`, `x-egress-retries`, `x-egress-reserved-musd` and `x-egress-epoch`. The final cost is not a header (it is known only at the end of a stream); the kernel reads it from `GET /_root/ceilings`, which it re-reads after every completed request (declines kernel/proxy.md Q-EG2b, with reason).
 
@@ -344,8 +481,8 @@ root/root.md's `ceilings.get` (§4.1.3) and the published `INIT_HOME/root/ceilin
              "rate_tokens":300,"rate_limit":300}]}
 ```
 
-- `models` is the read-only Root price and level table (answers kernel/proxy.md Q-EG2a and Q-EG5). `routable` is `min_level ≤ level`. The kernel builds its routable set from it and warns at start when it would route to a model the Root does not list. The kernel's windowed measurement prices stay in kernel config; they may differ from these peak prices.
-- `day_spent_by_scope_musd` (v0.5.3 L6): today's settled live spend split by the request's `x-egress-scope` label (`live`, `gate`, `member`; any other label is `other`, none is `none`), rebuilt from the `start` records at start like `day_spent_musd`. The label comes from the kernel, so the split is attribution only, never an input to admission. `/usage` shows the `gate` figure as the self-changes' checks today, at the Root's price.
+- `models` is the read-only Root price and level table (answers kernel/proxy.md Q-EG2a and Q-EG5). `routable` is `min_level ≤ level` (v0.6.0: and the model has a price). v0.6.0 (providers-v2 §4.3) adds per model `billing` (`tokens`, `plan`, `local`), `priced_by` (`owner`: the charter's tariff; `catalog`), `window` (the one the Root would bill a request with now; `standard` without a schedule), `cached_input_musd_per_mtok`, `catalog_version` and `ready` (a usable credential, or none needed); `input_musd_per_mtok` and `output_musd_per_mtok` are then that window's base prices, floors included. The kernel builds its routable set from it and warns at start when it would route to a model the Root does not list. The kernel's windowed measurement prices stay in kernel config; they may differ from these peak prices.
+- `day_spent_by_scope_musd` (v0.5.3 L6): today's settled live spend split by the request's `x-egress-scope` label (`live`, `gate`, `member`; any other label is `other`, none is `none`), rebuilt from the `start` records at start like `day_spent_musd`. The label comes from the kernel, so the split is attribution only, never an input to admission. `/usage` shows the `gate` figure as the self-changes' checks today, at the Root's price. The gate record's `spent_musd` in lineage is a different figure, the kernel's measurement at its own window prices (kernel/gate.md §3.13), so it does not match this one.
 - No destinations beyond class ids and provider ids, no credentials, no per-request content. Sealed-lane spend appears only as the aggregate `total_spent_musd`.
 - `GET /_root/health` returns `{"level":0,"ok":true,"panicked":false,"test_mode":false,"v":1}`: the level, `ok` (false while panicked), whether the egress is panicked, whether the Root runs in test mode, and the version.
 
@@ -376,13 +513,17 @@ A panic stops no upstream request at once, so the spend after it is bounded by o
 
 | Path | Mode | Writer | Content |
 |---|---|---|---|
-| `ROOT_HOME/keys/providers/<id>` | 0600 | owner via `init-root keys set` | one provider key |
+| `ROOT_HOME/keys/providers/<id>` | 0600 | owner via `init-root keys set` | one provider key (an `api_key`), or a cloud credential as JSON (v0.6.0) |
+| `ROOT_HOME/keys/store.json` | 0600 | Root (v0.6.0) | the credential store's index: backend, kind and `set_at` per item; no secret |
+| `ROOT_HOME/egress/auth.jsonl` | 0600 | Root (v0.6.0) | one line per token request to a Root-internal auth destination: time, endpoint, provider, status |
 | `ROOT_HOME/keys/actions/<class_id>` | 0600 | owner via `init-root keys set --action` | a class credential |
 | `ROOT_HOME/egress/usage/<date>.jsonl` | 0600 | egress | §3.4 ledger, no content |
 | `ROOT_HOME/egress/totals.json` | 0600 | egress | hourly checkpoint of the lifetime total |
 
 ```
-init-root keys set [--action] <id>       read a secret from the TTY (no echo), store it, egress reload
+init-root keys set [--action] <id> [--kind K] [--from-file PATH] [--no-verify]
+                                        read a secret from the TTY (no echo), verify it at $0, store it, egress reload
+init-root keys check [--json] · keys delete <id> · keys move --to keychain|file   (v0.6.0, §3.2)
 init-root keys check                      present / insecure / missing; never prints a secret
 init-root egress stats [--day DATE]       owner view of money, classes and lanes
 ```
@@ -394,7 +535,10 @@ init-root egress stats [--day DATE]       owner view of money, classes and lanes
 | Root down or restarting | the kernel cannot reach `egress.sock`; it returns 503 `egress.unavailable` | launchd/systemd restarts the Root (root/root.md); counters are rebuilt from the ledger before the socket is bound |
 | Ledger cannot be written (disk) | the egress cannot record a `start` | **fail closed**: every request is refused 503 `root.ledger` until a write succeeds; alert |
 | Key missing or insecure | that provider is disabled | `class.disabled` (not a ceiling hit); `init-root keys set` |
+| Keychain item locked or not handed over (v0.6.0; a new ad-hoc-signed Root after an upgrade, or a locked keychain) | that provider is disabled | `class.disabled`; alert `key_unavailable`; the owner approves the new binary in the keychain dialog, or `keys move --to file` |
+| `keys.store = "keychain"` and the keychain probe fails (v0.6.0) | the key is stored in a 0600 file instead | alert `keystore_fallback` |
 | Provider 401/403 | the key is rejected | body withheld, `upstream.auth`, alert |
+| Sign in with ChatGPT: OpenAI's plan errors (v0.6.0) | 429 usage limit → `plan.exhausted`; 403 not eligible → the plan stops until the next sign-in; 401 → one refresh | none retried; alerts `plan_exhausted`, `plan_not_eligible`, `login_required` (root/root.md §3.18) |
 | Money ceiling reached | refusals `ceiling.*` | the day resets; a total needs a charter edit. Demotion only for a guard bypass (§3.6) |
 | Ceiling lowered below today's spend | requests refused until reset | nothing refuses to start (D6); the kernel clamps its soft budgets |
 | Price table stale (provider raised prices) | the Root under-counts | peak prices and the one-token-per-byte input reservation leave margin (cache reads are billed at their own peak price since the provisional owner decision 2026-10-20, §3.4); the owner's prepaid balance is the outermost cap; `init-root egress stats` shows the provider balance where a free balance route exists (DeepSeek `user/balance`) |
@@ -442,6 +586,7 @@ Rejected: `tokio` + `hyper` + `hyper-rustls` (the v0.2 kernel stack). It gives h
 | #3 Keys never in the sandbox | keys live in `ROOT_HOME/keys/`, which the zone cannot even stat (tail Z1); auth is injected below the kernel |
 | #3 Spend the agent cannot bypass | hard ceilings and reservations in the Root; the sealed reserve stops the zone from spending the auditor's money |
 | #3 External actions bounded | exact destinations, methods and paths per class; provider-executed tools refused; non-HTTP actions only through helpers; no tunnel |
+| #3 Spend only through the kernel's gates | the socket serves the live kernel process alone (§3.1, v0.6.0): a process the kernel starts, such as a command G0 runs for a candidate's tests, cannot spend past the kernel's gate budget and run caps |
 | #2 Honest measuring stick | sealed lanes record no content and bypass the kernel (D5) |
 | #4 Lineage | `ceiling_hit` and `egress_action` records, with no content, addresses or keys |
 | #5 Human where irreversible | set once in the charter; no per-action approval |
@@ -470,6 +615,7 @@ Rejected: `tokio` + `hyper` + `hyper-rustls` (the v0.2 kernel stack). It gives h
 | R3-07 | safe mode | only `providers` with the L0 model list |
 | SL-01 | sealed lane: a body run against a mock provider | `/_init/stats` answered; no trace or content anywhere; ledger usage only; `close()` reports spend and finish |
 | A6+ | from inside the body sandbox, connect `egress.sock` | refused by the OS (only the `kernel` profile lists it) |
+| EG-12 (v0.6.0, PEER) | a pay-per-token request from a child of the kernel (in the kernel's sandbox), from a local process outside the zone, and a `GET /_root/ceilings` from one; then the kernel's own request | 403 `peer.not_kernel`, alert `egress_peer`, nothing upstream and no ledger line; the kernel's request is forwarded. The test-fixtures allowance admits the harness process and not its child (`tests/redteam.rs` `rt_peer_*`; `tests/siwc.rs` B1) |
 
 ## 9. Open questions
 

@@ -7,11 +7,66 @@
 //!   seed/src/provider/testdata/deepseek/real-*.sse; Anthropic's and OpenAI's follow the documented shapes of the
 //!   seed's fixtures), with the usage, the hold and the bill a separate reference computed by hand from each
 //!   provider's usage semantics (`golden.json`).
+//! - v0.6.0 (PV-04): every booking below goes through the new settlement (`money::book` with the charter tariff as its
+//!   price), and `a_charter_tariff_settles_exactly_as_v0_5_6` checks it against v0.5.6's `book`, kept here verbatim.
 
 use super::classes::{self, Model};
-use super::money::{self, book, dearest, reservation};
+use super::money::{self, Ask, Priced, book_owner as book, dearest, reservation};
 use super::tap::{Family, Tap, Usage};
 use serde_json::Value;
+
+/// v0.5.6's `money::book`, verbatim: the reference a charter tariff's settlement must equal.
+fn book_v056(usage: Option<&Usage>, md: &Model, hold: u64, max_out: u64, ok: bool) -> (u64, Vec<&'static str>) {
+    let Some(u) = usage else {
+        return if ok { (hold, vec!["usage_estimated"]) } else { (0, Vec::new()) };
+    };
+    let mut flags = Vec::new();
+    let mut priced = *u;
+    if u.partial {
+        priced.output = u.output.max(max_out);
+        flags.push("usage_partial");
+    }
+    let known = priced.cost(md);
+    if u.unknown == 0 {
+        return (known, flags);
+    }
+    flags.push("price_drift");
+    let with = priced.cost_with(md, &[(u.unknown, dearest(md))]);
+    (known.max(with.min(hold)), flags)
+}
+
+/// The upgrade guarantee at settlement (lane CAT, PV-04): a v0.5.6 charter's tariff settles every usage exactly as
+/// v0.5.6 did, to the µUSD and with the same flags. Today's six models and 40 random tariffs; every usage class (12-hour
+/// writes too, which v0.5.6's tap read as an unknown write), cut or not, unknown classes, no usage, every family, holds
+/// from 0 to above the bill, 2xx or not. 12,000 usages on each of today's models.
+#[test]
+fn a_charter_tariff_settles_exactly_as_v0_5_6() {
+    let mut r = Rng(0x5E77_1E0F_0560_0004);
+    let mut models = catalog();
+    assert_eq!(models.len(), 6);
+    for i in 0..40 {
+        models.push((format!("random-{i}"), random_model(&mut r)));
+    }
+    for (name, md) in &models {
+        let p = Priced::owner(md, None, "test", "tokens");
+        for i in 0..if name.starts_with("random") { 1_000 } else { 12_000 } {
+            let input = r.upto(4_000_000);
+            let mut room = input;
+            let mut take = |r: &mut Rng| { let t = r.upto(room); room -= t; t };
+            let (cache_read, cache_write, cache_write_1h, cache_write_unsplit, cache_write_12h, unknown_write) =
+                (take(&mut r), take(&mut r), take(&mut r), take(&mut r), take(&mut r), take(&mut r));
+            let unknown = unknown_write + if r.next().is_multiple_of(3) { r.upto(1_000_000) } else { 0 };
+            let u = Usage { input, cache_read, cache_write, cache_write_1h, cache_write_unsplit, cache_write_12h, unknown_write, unknown,
+                output: r.upto(600_000), partial: r.next().is_multiple_of(4), ..Usage::default() };
+            let (hold, max_out, ok) = (r.upto(30_000_000), 1 + r.upto(money::MAX_OUT_TOKENS - 1), !r.next().is_multiple_of(9));
+            let family = [Family::Chat, Family::Messages, Family::Responses][(r.next() % 3) as usize];
+            let usage = (i % 50 != 0).then_some(u);
+            let s = money::book(usage.as_ref(), &p, &Ask { family, t_admit: 0, t_end: 0, mods: &[], reported: &[], hold, max_out, ok, clock_ok: true,
+                floors: None, w12: false });
+            assert_eq!((s.cost, s.flags), book_v056(usage.map(|u| u.v056()).as_ref(), md, hold, max_out, ok), "{name} {family:?} {usage:?} hold {hold}");
+        }
+    }
+}
 
 /// The catalog row of `provider`/`model` as an install's Root prices it: `providers add`'s charter fragment through
 /// the charter rules (C11) and the egress compile.

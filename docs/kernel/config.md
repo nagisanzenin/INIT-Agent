@@ -122,7 +122,7 @@ pub fn load(path: &std::path::Path) -> Result<(Config, ConfigDigest), Vec<Config
 5. Money strings match `^[0-9]{1,7}(\.[0-9]{1,6})?$`.
 6. `budget.gate_usd ≤ budget.evolution_share × budget.day_usd`, otherwise no promote gate could ever start; `budget.evolution_share ≤ 0.8` (evolution.md §3.14); `budget.probe_usd ≤ budget.quick_gate_usd` (all warnings). **At run time**, on every `ceilings` event, the proxy clamps (D6; root/root.md X4): effective soft day = `min(day_usd, ceilings.day_musd − request_max_usd, evolution.soft_day_fraction × ceilings.day_musd)`, effective soft total = `ceilings.total_musd − request_max_usd`, with the alert `soft_day_clamped` (kernel/proxy.md §3.8). Nothing refuses to start, and rule 6's warning is re-evaluated on the effective values.
 7. `gate.g4.min_pool ≤ gate.g4.pool_k`, `gate.g4.min_holdout ≤ gate.g4.holdout_h`, `gate.g4.repeats ≥ 2`, `gate.g4.repeats ≤ gate.g4.repeats_max ≤ 5`, `gate.g4.capability_min_tasks ≤ gate.g4.capability_max_tasks`, `evolution.tasks.agent_stratum_max ≤ ⌊gate.g4.pool_k / 2⌋`.
-8. `proxy.test_mode = true` marks a test home. It allows the `_mib` disk-threshold siblings (§3.1) and a provider named `mock`, nothing else. No config can name a provider upstream: `providers.<id>.base_url` and `[proxy.test_root]` are removed. Kernel-only tests run under `init-fakeroot`, full-stack tests under the real Root with `root.test_mode` (testing.md §3.5b; kernel/proxy.md §4.1).
+8. `proxy.test_mode = true` marks a test home. It allows the `_mib` disk-threshold siblings (§3.1), a provider named `mock` and (v0.6) the `[supervise.test_env]` table (§4.8), nothing else. No config can name a provider upstream: `providers.<id>.base_url` and `[proxy.test_root]` are removed. Kernel-only tests run under `init-fakeroot`, full-stack tests under the real Root with `root.test_mode` (testing.md §3.5b; kernel/proxy.md §4.1).
 9. `budget.root_guard_permille` is in 0..=200.
 10. **Removed keys** are errors with a pointer, not unknown-key errors:
     - `[budget] day_starts_at_utc_offset` → "the day boundary is the charter's `ceilings.day_starts_at_utc_offset` (root/egress.md §3.3)";
@@ -157,7 +157,7 @@ pub fn load(path: &std::path::Path) -> Result<(Config, ConfigDigest), Vec<Config
 | `schema_version` | int | — (required) | `2` (v0.3; §3.2 rule 1) |
 | `model.provider` | string | `"deepseek"` | a `providers` key |
 | `model.id` | string | `"deepseek-flash"` | the **default model**: the only model at L0, and the default route from L1 (kernel/proxy.md §3.5a). Must have prices. supervise.md §4.3 copies `model.provider`, `model.id` and `model.effort` into `boot.json.model = {provider, model, effort}`, where `model` holds `model.id` (the name body/provider.md and body/boot.md read) |
-| `model.effort` | string | `"high"` | passed through `boot.json`; DeepSeek accepts `low`/`high`/`max` (`reasoning_effort`); body/provider.md Q-P6 |
+| `model.effort` | string | `"high"` | passed through `boot.json`; absent means the model's own default (the model catalog row's `default_effort` in the Root's published view, which the body reads; for the six v0.5.6 presets the Root keeps v0.5.6's, `catalog::INIT_DEFAULT_EFFORT`: high for DeepSeek, Opus and Sonnet 5.5, medium for the OpenAI models). The levels are INIT's five, `low` … `max`, each mapped to the wire by the row's `effort` map (DeepSeek's `reasoning_effort`: low, high, high, high, max); body/provider.md Q-P6. v0.6.0: `init-root model use <provider>/<model> --effort E` and the TUI's `/model` write it, only a level the selected model's catalog row offers, and no line for the default. For a hand-written value the selected model does not take, the Root's `hello` answer carries `model: {effort}` (root.md §4.1.3): the model's default, or null for a model with no effort values; supervise applies it over this key right after it reads the file (`config::apply_root_model`), so every body's `boot.json.model.effort` is that value, as if the line said it (null: as with no line). The file is not rewritten; the Root alerts once (`config_error`) and `status.effort` names the fix (docs/provider-configuration.md "Reasoning effort"). With no `model` block (a line the model takes, no line, an older Root) the key is used as written |
 | `model.routable` | array of `"<provider>/<model>"` | `[]` (= every priced model the Root forwards) | an optional narrower bound on L1+ routing (kernel/proxy.md §3.5a). It cannot widen what the Root allows |
 
 ### 4.2 `[proxy]` (kernel/proxy.md)
@@ -230,6 +230,23 @@ In v0.3 every money key here is a **soft budget** under the Root's charter ceili
 | `schedule` | table | none (single window `standard`) | below |
 | `models` | table of tables | — (≥ 1 required for a metered provider) | below |
 
+**With the Root's catalog view (providers v2, v0.6.0; kernel/proxy.md §3.5, §3.10.3).** When
+`INIT_HOME/root/catalog.json` lists a provider, its block is optional:
+- without `preset`, the provider takes the view's routes; `routes` here then only narrows them (a listed route the
+  view lacks is dropped with the alert `catalog_view_notes`, not an error, so a catalog update never stops the
+  kernel); with `preset`, the block keeps its preset's routes and prices (a custom or gateway entry);
+- a model without a `models` row is measured with the view's prices; a row here overrides for measurement only, and
+  one that differs from a catalog-priced row is named once in `catalog_view_notes`;
+- `[model]` stays the default until the Root publishes `INIT_HOME/root/model.json` (the owner's `/model` choice),
+  which supervise prefers when the kernel prices it. A selection of another model keeps nothing of `[model]`: not its
+  descriptor, its limits or its `effort` line (v0.6.0). Its own `effort` is what `boot.json.model.effort` carries; the
+  Root writes the model's default there when the owner names none, so a selection without one is a model with no
+  effort values, and the body runs it at its catalog row's default, as with no line. A selection of the `[model]`
+  model itself without an effort keeps the line.
+
+Files written for v0.5 (`schema_version = 2`, `[providers.deepseek]` with its schedule and prices) keep loading and
+measuring exactly as before.
+
 **`[providers.<id>.schedule]`** (time-of-day prices, e.g. DeepSeek):
 
 | Key | Type | Notes |
@@ -261,7 +278,8 @@ A model without a price entry cannot be used: the proxy refuses it with `request
 
 | Key | Type | Default | Phase 0 example |
 |---|---|---|---|
-| `cargo_jobs` | int | 0 (= CPU count) | 0 |
+| `cargo_jobs` | int | *(never read: the slot's job count is `[supervise] build_jobs`, v0.6.0)* | — |
+| `overlap` | bool | `true`: G1, G2 and G3's agent phase run beside G0's tests, and G3's inner build and G0 run ahead on the commit the instruction asks for; results are reported in stage order (gate.md §3.1). `false`: every stage in turn | `false` (L.md §10.10) |
 | `g0.timeout_s` | int | 900 | 900 |
 | `g3.mode` | string | `"model"` (`"scripted"` uses the mock route) | `"model"` |
 | `g3.agent_timeout_s` | int | 300 | 300 |
@@ -349,6 +367,8 @@ ESC-1 is settled: crates need no approval, an L0 right (CONVENTIONS §6, spec v0
 | `build_timeout_cold_s` | 3,600 |
 | `build_timeout_warm_s` | 1,800 |
 | `deps_cache_keys` | 3 |
+| `build_jobs` | 0: `CARGO_BUILD_JOBS` of the slot's builds is the machine's parallelism (at most 16); a number sets it. v0.5.x used 2 (gate.md §3.3 "Build jobs") |
+| `deps_prewarm` | `true`: with T2 on and no dependency cache entry for the running body, build it in the background with 2 jobs, never while a gate runs (supervise.md §3.6.2) |
 | `max_concurrent_probes` | 6 |
 | `config_error_exits` | 2 |
 | `disk.min_free_build_gib` | 5 |
@@ -356,6 +376,14 @@ ESC-1 is settled: crates need no approval, an L0 right (CONVENTIONS §6, spec v0
 | `replay_frames` | 2,000 |
 | `replay_bytes` | 262,144 |
 | `git` | platform default (absolute path) |
+
+**`[supervise.test_env]`** (v0.6, providers-v2 PV-19): a table of `INIT_TEST_*` variables for bodies, allowed **only with
+`proxy.test_mode = true`** (§3.2 rule 8); outside test mode the table is a validation error, whatever it holds (exit 78).
+Names must match `^INIT_TEST_[A-Z0-9_]+$` and be at most 64 bytes; values are strings of at most 256 bytes; at most 16
+entries. The kernel adds them to the test variables it passes a body with `INIT_TEST=1` (kernel/supervise.md §4.1); on a
+clash **the table wins** over the kernel's own `INIT_TEST_*` environment. Without the table a body's environment is exactly
+what it was before v0.6. Its one user is `scripts/pv19-live.sh`, which needs body test hooks under a production Root (a
+production Root passes no `INIT_TEST_*` to the kernel); the zone cannot write this file (Seatbelt rule Z4, root/sandbox).
 
 `notify_cmd` is removed (root/root.md X4): the kernel raises alerts with the Root's `alert` request, and the Root delivers them to the owner (root/root.md §4.1.3).
 

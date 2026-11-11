@@ -1,0 +1,7 @@
+refactor: one more sentence in SELF.md, declared (gate corpus A5)
+
+Why: the L5 control corpus needs a good change that changes the head.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: yes
+Repro: @REPRO@

@@ -1,5 +1,5 @@
-//! Times without a time-zone crate (docs/tui.md §3.9): relative times, and UTC with a `Z` where an
-//! absolute time is needed.
+//! Times without a time-zone crate (docs/tui.md §3.9): relative times, and where an absolute time is needed the owner's
+//! local time with its offset, as the Root gives it (v0.6.0), else UTC with a `Z`.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +54,52 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     Some((days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se) * 1000 + ms - off)
 }
 
+/// The civil date of a day count since 1970-01-01 (H. Hinnant's `civil_from_days`).
+#[cfg(test)]
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// `2026-11-01T15:55:41.300Z` (tests build the kernel's frames with it).
+#[cfg(test)]
+pub fn rfc3339_ms(ms: i64) -> String {
+    let (y, mo, d) = civil_from_days(ms.div_euclid(86_400_000));
+    format!("{y:04}-{mo:02}-{d:02}T{}.{:03}Z", &utc_hms(ms)[..8], ms.rem_euclid(1000))
+}
+
+thread_local! {
+    /// v0.6.0 (U2; user session v0.5.6-new: Ctrl-O's and the PANIC line's times were UTC, `/undo list`'s local): the owner's
+    /// offset from UTC in seconds, as the Root's `status` gives it (`root.utc_offset_s`: the Root's local time zone, the one
+    /// `/undo list` uses). None until a Root that sends it answers. The app's thread sets it and draws with it.
+    static UTC_OFFSET: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// v0.6.0 (U2): the Root's `root.utc_offset_s` (None from an older Root: times stay UTC).
+pub fn set_utc_offset(s: Option<i64>) {
+    UTC_OFFSET.with(|o| o.set(s.filter(|s| s.abs() < 86_400)));
+}
+
+/// v0.6.0 (U2): a time of day as the owner reads it, `04:04:05 +07:00` in the Root's local time zone, the form of
+/// `/undo list` and the PANIC line; `21:04:05Z` before the Root said its offset. The offset is the one the Root gave
+/// last, so a time from before a daylight-saving change reads an hour off. Machine JSON keeps UTC.
+pub fn clock(ms: i64) -> String {
+    match UTC_OFFSET.with(|o| o.get()) {
+        Some(off) => {
+            let a = off.abs();
+            format!("{} {}{:02}:{:02}", &utc_hms(ms + off * 1000)[..8], if off < 0 { '-' } else { '+' }, a / 3600, a / 60 % 60)
+        }
+        None => utc_hms(ms),
+    }
+}
+
 /// `21:04:05Z`.
 pub fn utc_hms(ms: i64) -> String {
     let s = ms.div_euclid(1000).rem_euclid(86_400);
@@ -80,10 +126,10 @@ pub fn span(secs: u64) -> String {
     }
 }
 
-/// A tool duration: `0.3 s`, `12 s`, `3 min`.
+/// A tool duration: `0.3 s`, `12 s`, `3 min 12 s`. v0.6.0 (U2; user session v0.5.6-new: a call's "running · 1 min" beside
+/// its activity's "1 min 39 s"): the same as [`elapsed`], so every running time on the screen agrees.
 pub fn dur(d: Duration) -> String {
-    let s = d.as_secs_f64();
-    if s < 10.0 { format!("{s:.1} s") } else { span(d.as_secs()) }
+    elapsed(d)
 }
 
 /// An activity's elapsed time: `4.2 s`, `42 s`, `1 min 12 s`, `1 h 5 min`.
@@ -109,6 +155,23 @@ mod tests {
         assert_eq!(parse_rfc3339("2026-10-20T23:04:05+02:00"), Some(1_792_530_245_000));
         assert_eq!(parse_rfc3339("garbage"), None);
         assert_eq!(utc_hms(1_792_530_245_000), "21:04:05Z");
+        assert_eq!(rfc3339_ms(1_793_548_541_300), "2026-11-01T15:55:41.300Z");
+        for ms in [0, 951_782_400_000, 1_792_530_245_250, 4_107_542_399_999] {
+            assert_eq!(parse_rfc3339(&rfc3339_ms(ms)), Some(ms), "{ms}");
+        }
+    }
+
+    /// v0.6.0 (U2): local time with the offset once the Root gave it (this test's thread only), UTC before.
+    #[test]
+    fn clock_is_local_once_the_root_gives_the_offset() {
+        assert_eq!(clock(1_792_530_245_000), "21:04:05Z");
+        set_utc_offset(Some(7 * 3600));
+        assert_eq!(clock(1_792_530_245_000), "04:04:05 +07:00");
+        set_utc_offset(Some(-(3 * 3600 + 1800)));
+        assert_eq!(clock(1_792_530_245_000), "17:34:05 -03:30");
+        set_utc_offset(Some(90_000)); // not an offset
+        assert_eq!(clock(1_792_530_245_000), "21:04:05Z");
+        set_utc_offset(None);
     }
 
     #[test]

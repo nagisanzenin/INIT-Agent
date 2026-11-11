@@ -40,7 +40,7 @@ fn boot_record(home: &Path, cfg: &KernelCfg, sha: &str) -> Value {
 
 fn check_request(home: &Path, cfg: &KernelCfg, boot: &Value) -> SpawnRequest {
     let run_dir = home.join("run");
-    let test_vars = crate::spawnspec::own_test_vars();
+    let test_vars = crate::spawnspec::test_vars(cfg);
     let env = crate::spawnspec::body_env(&crate::spawnspec::BodyEnv {
         root: home,
         run_dir: &run_dir,

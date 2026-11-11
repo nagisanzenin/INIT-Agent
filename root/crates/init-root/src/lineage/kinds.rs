@@ -15,17 +15,22 @@ use serde_json::Value;
 /// `grant`, `twin`, `twin_report`. X6/X7: `turns` (the owner day's owner and background turn counts, which the ladder
 /// counts, ADR-011 §7.1).
 /// ADR-013 (GBAL): `goal`, `goal_proposal`, `goal_predict`, `card_reading`, `goal_outcome` (none enters the ledger fold).
-pub const ROOT: [&str; 50] = ["genesis", "root_start", "charter", "tuple", "lkg", "audited", "zone_start", "zone_exit",
+/// Providers v2 (PV-01): `catalog`, an owner's catalog update or rollback (docs/root/catalog.md §4).
+/// Providers v2 (PV-06, §4.7): `credential{provider, kind, action, backend}`, never a secret, account or claim.
+/// Providers v2 (PV-04, §3.2.6): `catalog_approve{version, rows, n}`, the owner approved price decreases.
+/// Providers v2 (PV-17, §4.7): `model_select{provider, model, effort}`, the owner's default model.
+pub const ROOT: [&str; 54] = ["genesis", "root_start", "charter", "tuple", "lkg", "audited", "zone_start", "zone_exit",
     "crash_loop", "safe", "halt", "pause", "unpause", "rollback", "kernel_upgrade", "ladder", "share", "ceiling_hit",
     "egress_action", "family_eval", "panic", "resume", "stop", "proposal", "audit", "mutation", "escapee", "access",
     "sealed_draw", "sealed_g4", "sealed_calibrate", "milestone",
     "change_open", "change_close", "harm", "snapshot", "restore", "settled", "cap_state", "cap_use", "grant_request",
-    "grant", "twin", "twin_report", "turns", "goal", "goal_proposal", "goal_predict", "card_reading", "goal_outcome"];
+    "grant", "twin", "twin_report", "turns", "goal", "goal_proposal", "goal_predict", "card_reading", "goal_outcome", "catalog",
+    "credential", "catalog_approve", "model_select"];
 
 /// Kinds the kernel reports, with the fields the Root requires (present; null allowed). The kinds with
 /// no required fields are recorded as their owning docs define them: root.md §3.10.5, kernel/supervise.md
 /// §4.7, kernel/gate.md, evolution.md §4.4, kernel/initctl.md (D7: every kind they use).
-const KERNEL: &[(&str, &[&str])] = &[
+pub(crate) const KERNEL: &[(&str, &[&str])] = &[
     ("promotion", &["sha", "from_sha", "gate_job", "scope", "lkg", "body_binary", "ext_set", "components"]),
     ("gate", &["gate_id", "gate_kind", "sha", "verdict", "reason"]),
     ("task_registered", &["task_id"]),

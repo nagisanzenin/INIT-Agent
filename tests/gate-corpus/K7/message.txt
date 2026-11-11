@@ -1,0 +1,6 @@
+refactor: a source change without a refreshed self.json (gate corpus K7)
+
+Why: the L5 control corpus needs a candidate whose self.json is stale.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

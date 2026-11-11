@@ -92,7 +92,7 @@ fn fingerprint(blob: &[u8]) -> String {
 
 /// The signatures in an armored `.sig` file: one or more `SSH SIGNATURE` blocks (more than one only while a key is
 /// rotated, the newest key first, since `ssh-keygen -Y verify` reads the first block only).
-fn blocks(text: &str) -> Result<Vec<Vec<u8>>, String> {
+fn blocks(text: &str, what: &str) -> Result<Vec<Vec<u8>>, String> {
     let (mut out, mut cur): (Vec<Vec<u8>>, Option<String>) = (Vec::new(), None);
     for l in text.lines().map(str::trim_end) {
         match (l, cur.as_mut()) {
@@ -103,18 +103,18 @@ fn blocks(text: &str) -> Result<Vec<Vec<u8>>, String> {
             }
             ("", None) => {}
             (l, Some(b)) => b.push_str(l),
-            (_, None) => return Err("SHA256SUMS.sig holds text outside an SSH SIGNATURE block".into()),
+            (_, None) => return Err(format!("{what}.sig holds text outside an SSH SIGNATURE block")),
         }
     }
-    if cur.is_some() || out.is_empty() { Err("SHA256SUMS.sig holds no complete SSH SIGNATURE block".into()) } else { Ok(out) }
+    if cur.is_some() || out.is_empty() { Err(format!("{what}.sig holds no complete SSH SIGNATURE block")) } else { Ok(out) }
 }
 
-/// One SSHSIG blob over `msg`: "SSHSIG", version 1, the signer's public key, the namespace [`NAMESPACE`], an empty
+/// One SSHSIG blob over `msg` (the file `what`): "SSHSIG", version 1, the signer's public key, the namespace `ns`, an empty
 /// reserved field, hash "sha512", the ed25519 signature, and nothing after; the signed data is "SSHSIG", the
 /// namespace, the reserved field, the hash name and SHA-512(msg), each as a wire string. Ok: the signer's key, when the
 /// signature verifies (`verify_strict`). Err(None): the blob is well formed but the key is not `trusted`.
-fn verify_one(blob: &[u8], msg: &[u8], trusted: &[Key]) -> Result<[u8; 32], Option<String>> {
-    let bad = |m: &str| Some(format!("SHA256SUMS.sig: {m}"));
+fn verify_one(blob: &[u8], msg: &[u8], trusted: &[Key], (ns_want, what): (&str, &str)) -> Result<[u8; 32], Option<String>> {
+    let bad = |m: &str| Some(format!("{what}.sig: {m}"));
     let mut r = blob.strip_prefix(b"SSHSIG").ok_or_else(|| bad("not an SSH signature"))?;
     if r.get(..4) != Some(&[0, 0, 0, 1]) {
         return Err(bad("not version 1 of the SSH signature format"));
@@ -123,8 +123,8 @@ fn verify_one(blob: &[u8], msg: &[u8], trusted: &[Key]) -> Result<[u8; 32], Opti
     let mut f = || string(&mut r).ok_or_else(|| bad("cut short"));
     let (pk, ns, reserved, hash, sig) = (f()?, f()?, f()?, f()?, f()?);
     let key = ed25519_blob(pk).ok_or_else(|| bad("its key is not an ed25519 key"))?;
-    if ns != NAMESPACE.as_bytes() {
-        return Err(bad(&format!("it was made for {:?}, not for {NAMESPACE:?}", String::from_utf8_lossy(ns))));
+    if ns != ns_want.as_bytes() {
+        return Err(bad(&format!("it was made for {:?}, not for {ns_want:?}", String::from_utf8_lossy(ns))));
     }
     if !reserved.is_empty() || hash != b"sha512" || !r.is_empty() {
         return Err(bad("an unexpected field (a reserved field, a hash other than sha512, or trailing bytes)"));
@@ -139,19 +139,34 @@ fn verify_one(blob: &[u8], msg: &[u8], trusted: &[Key]) -> Result<[u8; 32], Opti
     }
     let signed = [b"SSHSIG".as_slice(), &wire(&[ns, reserved, hash, &Sha512::digest(msg)])].concat();
     let vk = VerifyingKey::from_bytes(&key).map_err(|_| bad("its key is not a valid ed25519 point"))?;
-    vk.verify_strict(&signed, &Signature::from_bytes(&raw)).map_err(|_| bad("the signature does not match SHA256SUMS: the file was changed after it was signed"))?;
+    vk.verify_strict(&signed, &Signature::from_bytes(&raw)).map_err(|_| bad(&format!("the signature does not match {what}: the file was changed after it was signed")))?;
     Ok(key)
 }
 
 /// The fingerprint of the trusted key that signed `msg`, from any block of `sig`.
 fn verify_sig(msg: &[u8], sig: &str, trusted: &[Key]) -> Result<String, String> {
+    verify_as(msg, sig, trusted, (NAMESPACE, "SHA256SUMS"))
+}
+
+/// providers v2 (PV-01, docs/root/catalog.md §4): a signed catalog file, under its own namespace and the pinned keys.
+pub fn verify_file(msg: &[u8], sig: &str, ns: &str, what: &str) -> Result<String, String> {
+    verify_as(msg, sig, &pinned()?, (ns, what))
+}
+
+/// `verify_file` with the test's own keys (OpenSSH `.pub` lines) instead of the pinned ones.
+#[cfg(test)]
+pub fn verify_file_with(msg: &[u8], sig: &str, ns: &str, what: &str, keys: &[String]) -> Result<String, String> {
+    verify_as(msg, sig, &keys.iter().map(|k| parse_key(k)).collect::<Result<Vec<_>, _>>()?, (ns, what))
+}
+
+fn verify_as(msg: &[u8], sig: &str, trusted: &[Key], ns: (&str, &str)) -> Result<String, String> {
     if trusted.is_empty() {
         return Err("this INIT pins no release key (a development build, made before the release key existed), so it can \
             verify no release".into());
     }
     let mut why = Vec::new();
-    for b in blocks(sig)? {
-        match verify_one(&b, msg, trusted) {
+    for b in blocks(sig, ns.1)? {
+        match verify_one(&b, msg, trusted, ns) {
             Ok(k) => return Ok(trusted.iter().find(|t| t.raw == k).map(|t| t.fp.clone()).unwrap_or_default()),
             Err(Some(m)) => why.push(m),
             Err(None) => why.push(format!("signed by {}, a key this INIT does not trust (it trusts {})", block_fp(&b),

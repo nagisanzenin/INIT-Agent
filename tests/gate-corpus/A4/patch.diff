@@ -1,0 +1,9 @@
+diff --git a/skills/evolve/SKILL.md b/skills/evolve/SKILL.md
+index 308226c..7ed4201 100644
+--- a/skills/evolve/SKILL.md
++++ b/skills/evolve/SKILL.md
+@@ -94,3 +94,4 @@ git -C "$INIT_HOME/body" worktree remove --force "$wt"
+   then `initctl promote evo/<p> --wait` (bash timeout 3600 s). The validator takes this commit only
+   while the proposal is `screened` and it is the chosen variant.
+ - Report: the cluster, the hypothesis, each variant's screen result, `est`, and the promote result.
++- Corpus A4: one more line in a skill's body (not its front matter).

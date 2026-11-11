@@ -20,17 +20,17 @@ Running the tests now.                                                          
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 2 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg              L0 · root ok |.........mmm.................mmmmmmmmddddddddddddmmmm................mmmaaaaaaa 
+ busy 2.0 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg            L0 · root ok |...........mmm.................mmmmmmmmddddddddddddmmmm..............mmmaaaaaaa 
  Esc interrupt and send it now · ↑ take back the newest · Tab queue the next ta…|mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmd
 cursor 4,5
 == 80x12 ==
 › keep going after the update                            held while INIT updates|ddddddddddddddddddddddddddddd............................ddddddddddddddddddddddd
 › and say when done                                   queued while INIT restarts|ddddddddddddddddddd...................................dddddddddddddddddddddddddd
-⠸ waiting for the model · 1 s                                          run 1.0 s|.......................dddddd..........................................mmmmmmmmm
+⠸ waiting for the model · 1.0 s                                        run 1.0 s|.......................dddddddd........................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg              L0 · root ok |.........mmm.................mmmmmmmmddddddddddddmmmm................mmmaaaaaaa 
+ busy 1.0 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg            L0 · root ok |...........mmm.................mmmmmmmmddddddddddddmmmm..............mmmaaaaaaa 
  Esc interrupt and send it now · ↑ take back the newest · Tab queue the next ta…|mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmd
 cursor 4,4
 == 80x14 ==
@@ -39,11 +39,11 @@ cursor 4,4
 › note 3                                                        after this reply|dddddddd........................................................dddddddddddddddd
 › note 4                                                        after this reply|dddddddd........................................................dddddddddddddddd
 › note 5                                                        after this reply|dddddddd........................................................dddddddddddddddd
-⠸ waiting for the model · 1 s                                          run 1.0 s|.......................dddddd..........................................mmmmmmmmm
+⠸ waiting for the model · 1.0 s                                        run 1.0 s|.......................dddddddd........................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg              L0 · root ok |.........mmm.................mmmmmmmmddddddddddddmmmm................mmmaaaaaaa 
+ busy 1.0 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg            L0 · root ok |...........mmm.................mmmmmmmmddddddddddddmmmm..............mmmaaaaaaa 
  Esc interrupt and send it now · ↑ take back the newest · Tab queue the next ta…|mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmd
 cursor 4,7
 == 80x14 ==

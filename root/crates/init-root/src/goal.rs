@@ -817,7 +817,7 @@ fn stop(root: &Root, a: &Value) -> Result<Value, Err3> {
 /// time, however the agent picks its moment to stop. A reading recorded before v0.5.3 has no p and attributes nothing.
 /// `attributed` is None when the threshold is not reached, `Some(Null)` when it is reached with no such change
 /// (`met_unattributed`). Pure: the null simulations (goal/sim.rs) call it as `stop` does.
-fn met_check(g: &Goal, recs: &[Value], preds: &[Pred]) -> (Value, Option<Value>) {
+pub(crate) fn met_check(g: &Goal, recs: &[Value], preds: &[Pred]) -> (Value, Option<Value>) {
     // the goal card's readings in this goal on changes that were not rolled back (by a guardrail or gate, or by the
     // sentinel: v0.5.3), oldest first; V9 (v0.5.3): only the first completed one of each change, since a later
     // `card.measure` of the same live change is a second look at it, which the α spent per round does not cover

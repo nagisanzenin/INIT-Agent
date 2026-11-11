@@ -2,9 +2,11 @@
 //! RFC 3339, atomic writes (R-F3, kernel/supervise.md §3.12), secrets (R-F4), the Root log.
 
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -173,11 +175,13 @@ pub fn read_secret(path: &Path) -> io::Result<Vec<u8>> {
     Ok(v)
 }
 
-/// N1 (v0.5.6): copy `from` to `to` only if `from` is a regular file, opened with `O_NOFOLLOW` so a link at its name is
-/// never followed, not even one swapped in after a check (the zone writes the trees T0 is copied from). `Ok(false)`:
-/// a link, a folder or anything else that is not a regular file, or nothing there; nothing is copied.
-pub fn copy_regular(from: &Path, to: &Path) -> io::Result<bool> {
-    let mut f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(from) {
+/// N1 (v0.5.6, race closed v0.5.7): copy the regular file `name` from the directory `dir` (a descriptor the caller
+/// opened with `O_NOFOLLOW | O_DIRECTORY`, [`crate::sys::open_dir_nofollow`], so no link on the way to it was
+/// followed) to `to`, opening `name` relative to `dir` with `O_NOFOLLOW` so a link swapped in at its name — even one
+/// swapped in after a check — is never followed. `Ok(false)`: `name` is a link, a folder or anything else that is not
+/// a regular file, or nothing there; nothing is copied.
+pub fn copy_regular_at(dir: BorrowedFd, name: &OsStr, to: &Path) -> io::Result<bool> {
+    let mut f = match crate::sys::open_file_at(Some(dir), Path::new(name)) {
         Ok(f) => f,
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) || e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
@@ -187,6 +191,62 @@ pub fn copy_regular(from: &Path, to: &Path) -> io::Result<bool> {
     }
     io::copy(&mut f, &mut File::create(to)?).map(|_| true)
 }
+
+/// N1 (v0.5.6, race closed v0.5.7): copy the directory tree rooted at the descriptor `dir` (opened
+/// `O_NOFOLLOW | O_DIRECTORY`) into `to` (created 0700), through `openat` relative to `dir` all the way down, so no
+/// link at `dir`'s path or inside the tree is ever followed. Like `cp -R -P` (its replacement here): a symlink entry
+/// is recreated as a symlink and never followed, a regular file is copied with its mode, a subdirectory is recursed
+/// into; anything else (fifo, socket, device) is skipped. `to` is under the Root-controlled run root, never the zone's.
+pub fn copy_tree_at(dir: BorrowedFd, to: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(to)?;
+    for name in crate::sys::list_at(dir)? {
+        let child = Path::new(&name);
+        let st = crate::sys::stat_at(Some(dir), child)?;
+        let dst = to.join(&name);
+        if st.is_symlink() {
+            std::os::unix::fs::symlink(crate::sys::readlink_at(dir, child)?, &dst)?;
+        } else if st.is_dir() {
+            let sub = crate::sys::open_dir_at(Some(dir), child)?;
+            copy_tree_at(sub.as_fd(), &dst)?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(st.mode & 0o7777))?;
+        } else if st.is_file() {
+            let mut f = crate::sys::open_file_at(Some(dir), child)?;
+            let mut out = OpenOptions::new().write(true).create_new(true).mode(st.mode & 0o7777).custom_flags(libc::O_NOFOLLOW).open(&dst)?;
+            io::copy(&mut f, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+// Test-only (unit-test builds; compiled out of every other build, release included): a point the T0 copy passes right
+// after it has opened the source tree descriptor, so a test can swap a link in at the tree's path and prove the pinned
+// descriptor is used, never the path. The hook is a per-thread closure the test installs (`set_copy_fault`); the copy
+// runs on the test's own thread, so no other test is affected.
+#[cfg(test)]
+type CopyFault = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    static COPY_FAULT: std::cell::RefCell<Option<CopyFault>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Fire the per-thread T0-copy fault hook, if a test installed one ([`set_copy_fault`]).
+#[cfg(test)]
+pub(crate) fn copy_fault_point(point: &str) {
+    COPY_FAULT.with(|c| {
+        if let Some(f) = c.borrow_mut().as_mut() {
+            f(point);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn set_copy_fault(f: Option<CopyFault>) {
+    COPY_FAULT.with(|c| *c.borrow_mut() = f);
+}
+
+#[cfg(not(test))]
+pub(crate) fn copy_fault_point(_: &str) {}
 
 /// One ICJ line appended to a 0600 JSONL file (logs, alerts, queues), synced.
 pub fn append_line(path: &Path, v: &Value) -> io::Result<()> {

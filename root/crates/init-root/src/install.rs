@@ -545,7 +545,11 @@ pub fn install_with(p: &Paths, o: &Opts, bo: &BundleOpts) -> Result<(), (u8, Str
     }
     let fp = &util::sha256_hex(&vk.to_bytes())[..32];
     println!("init-root installed.\n  ROOT_HOME {}\n  INIT_HOME {}\n  lineage key fingerprint {fp}", p.rh.display(), p.ih.display());
-    println!("  mirror deploy key {}.pub (add it to the mirror repository as a deploy key with write access)", mk.display());
+    // v0.6.0 (U2; user sessions v0.5.4-new to v0.5.6-new: printed by every install, it read as a step to take): only with
+    // a mirror set; the charter's `[mirror]` comment names the key for one set up later
+    if !l.ch.mirror.url.is_empty() {
+        println!("  mirror deploy key {}.pub (add it to the mirror repository as a deploy key with write access)", mk.display());
+    }
     match svc {
         Some(f) => println!("  service file {} (load it to run the Root at login)", f.display()),
         None => println!("  no service file (--no-service)"),
@@ -700,13 +704,18 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// `--toolchain`, else the toolchain of `~/.cargo/bin/rustup which rustc`, canonical; None if neither.
+/// `--toolchain`, else the toolchain of `~/.cargo/bin/rustup which rustc`: v0.6.0, rustup's 1.97.1 for this host first,
+/// whatever the default is (a default `stable` of 1.99.1 was taken, then refused); canonical; None if neither.
 fn toolchain(p: &Paths, o: &Opts) -> Option<PathBuf> {
-    let found = || {
-        let out = Command::new(p.home.join(".cargo/bin/rustup")).args(["which", "rustc"]).env_clear().env("HOME", &p.home).output().ok()?;
+    let found = |pin: Option<String>| {
+        let mut c = Command::new(p.home.join(".cargo/bin/rustup"));
+        c.arg("which").args(pin.iter().flat_map(|t| ["--toolchain", t.as_str()])).arg("rustc");
+        // only asked: a rustup from 1.28.1 may otherwise install a missing toolchain it resolves
+        let out = c.env_clear().env("HOME", &p.home).env("RUSTUP_AUTO_INSTALL", "0").output().ok()?;
         Some(PathBuf::from(String::from_utf8(out.stdout).ok()?.trim()).parent()?.parent()?.to_path_buf())
     };
-    o.toolchain.clone().or_else(found).and_then(|t| fs::canonicalize(t).ok())
+    let pinned = || HOST_TRIPLE.and_then(|h| found(Some(format!("1.97.1-{h}"))));
+    o.toolchain.clone().or_else(pinned).or_else(|| found(None)).and_then(|t| fs::canonicalize(t).ok())
 }
 
 /// Absolute `DEVDIR` remains part of V2/V3 on every platform. Linux uses its
@@ -729,12 +738,43 @@ pub fn service_path(p: &Paths) -> PathBuf {
     p.home.join(if cfg!(target_os = "macos") { "Library/LaunchAgents/dev.init.root.plist" } else { ".config/systemd/user/init-root.service" })
 }
 
+/// The service file when it runs THIS Root (ROOTFIX5): it names this `ROOT_HOME` (`INIT_ROOT_HOME` in the plist's
+/// `EnvironmentVariables` or the unit's `Environment=`, as [`service_file`] writes it and install.sh checks it), or it names
+/// none and this Root is the default home. Another install's service file under the same account (a second home, its own
+/// `INIT_ROOT_HOME`) is not this Root's: its start or stop line would act on that other install.
+pub fn own_service(p: &Paths) -> Option<PathBuf> {
+    let f = service_path(p);
+    let text = fs::read_to_string(&f).ok()?;
+    let mine = match service_root_home(&text) {
+        Some(h) => Path::new(&h) == p.rh,
+        None => p.rh == p.home.join(".init-root"),
+    };
+    mine.then_some(f)
+}
+
+/// The `INIT_ROOT_HOME` a service file names: the plist's string after `<key>INIT_ROOT_HOME</key>` (XML-escaped), or the
+/// unit's `Environment="INIT_ROOT_HOME=…"` (systemd-quoted: `\\`, `\"`, `%%`).
+fn service_root_home(text: &str) -> Option<String> {
+    if let Some(i) = text.find("<key>INIT_ROOT_HOME</key>") {
+        let rest = &text[i..];
+        let s = rest.find("<string>")? + "<string>".len();
+        let e = s + rest[s..].find("</string>")?;
+        return Some(rest[s..e].replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"));
+    }
+    let v = text.lines().find_map(|l| l.trim().strip_prefix("Environment=\"INIT_ROOT_HOME=")?.strip_suffix('"'))?;
+    let (mut out, mut it) = (String::new(), v.chars());
+    while let Some(c) = it.next() {
+        out.push(if c == '\\' { it.next()? } else { c });
+    }
+    Some(out.replace("%%", "%"))
+}
+
 /// ROOT-MSG (v0.5.1): how the owner starts the Root daemon, runnable as printed: through its service when the service
-/// file is installed, else in a terminal of its own (`start` runs the daemon in the calling process until Ctrl-C).
+/// file is installed and runs this Root ([`own_service`]), else in a terminal of its own (`start` runs the daemon in the calling process until Ctrl-C).
 /// On macOS it loads the LaunchAgent again (`bootstrap`), as install.sh does: `stop_hint`'s `bootout` unloads the job,
 /// after which `kickstart` fails; `kickstart` is only the fallback for a job launchd still has loaded.
 pub fn start_hint(p: &Paths) -> String {
-    if !service_path(p).is_file() {
+    if own_service(p).is_none() {
         return format!("run this in a terminal of its own and leave it open: {}", p.cmd("start --foreground"));
     }
     if cfg!(target_os = "macos") {
@@ -748,7 +788,7 @@ pub fn start_hint(p: &Paths) -> String {
 
 /// ROOT-MSG (v0.5.1): how the owner stops the Root daemon itself (`init-root stop` and `/root stop` stop only the agent).
 pub fn stop_hint(p: &Paths) -> String {
-    if !service_path(p).is_file() {
+    if own_service(p).is_none() {
         "Ctrl-C in the terminal where it runs".into()
     } else if cfg!(target_os = "macos") {
         format!("/bin/launchctl bootout gui/{}/dev.init.root", sys::euid())
@@ -909,6 +949,37 @@ mod tests {
         assert!(set_sandbox_toolchain("schema_version = 2\n", Path::new("/tc")).is_err());
     }
 
+    /// ROOTFIX5: the start and stop lines (the restart line after a foreground Root's Ctrl-C, `status` with the Root down)
+    /// name the service only when its file runs this Root; a second home beside another install's service is told the
+    /// foreground line. The systemd unit is checked by its text only here (the host's format is the one written).
+    #[test]
+    fn the_start_and_stop_lines_name_only_this_roots_service() {
+        let top = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/test-homes/svc-own-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let default = Paths { rh: top.join(".init-root"), ih: top.join(".init"), home: top.clone() };
+        let other = Paths { rh: top.join("second/rh"), ih: top.join("second/ih"), home: top.clone() };
+        let foreground = |p: &Paths| format!("run this in a terminal of its own and leave it open: {}", p.cmd("start --foreground"));
+        let service = if cfg!(target_os = "macos") { "/bin/launchctl bootstrap gui/" } else { "/usr/bin/systemctl --user start init-root.service" };
+        // `--no-service`: no file
+        assert_eq!((start_hint(&default), stop_hint(&default).as_str()), (foreground(&default), "Ctrl-C in the terminal where it runs"));
+        // the default home installed with its service
+        service_file(&default).unwrap();
+        assert!(own_service(&default).is_some() && start_hint(&default).starts_with(service), "{}", start_hint(&default));
+        // a second home beside it: that file runs the other install, so neither line may name it
+        assert_eq!(own_service(&other), None);
+        assert_eq!((start_hint(&other), stop_hint(&other).as_str()), (foreground(&other), "Ctrl-C in the terminal where it runs"));
+        // the second home's own service (one label per account: it replaces the first's)
+        service_file(&other).unwrap();
+        assert!(own_service(&other).is_some() && start_hint(&other).starts_with(service) && own_service(&default).is_none());
+        // a file that names no home runs the default home
+        fs::write(service_path(&default), "<plist><dict><key>Label</key><string>dev.init.root</string></dict></plist>\n").unwrap();
+        assert!(own_service(&default).is_some() && own_service(&other).is_none());
+        // both formats, as `service_file` escapes them
+        assert_eq!(service_root_home("[Service]\nEnvironment=\"INIT_ROOT_HOME=/h/a \\\"b\\\" \\\\ 100%%\"\n").as_deref(), Some("/h/a \"b\" \\ 100%"));
+        assert_eq!(service_root_home("<key>INIT_ROOT_HOME</key><string>/h/a&amp;b&lt;c</string>").as_deref(), Some("/h/a&b<c"));
+        let _ = fs::remove_dir_all(&top); // exact path, made here
+    }
+
     #[test]
     fn evolution_tiers_follow_the_recorded_toolchain() {
         let top = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/test-homes/evo-tiers-{}", std::process::id()));
@@ -937,9 +1008,7 @@ mod tests {
         assert!(hint.contains("stops the Root (Ctrl-C in the terminal where it runs)") && !hint.contains(" stop && "), "{hint}");
         // with the service: the Root is stopped by unloading it, so it starts again by loading it (install.sh's sequence;
         // after `launchctl bootout`, `launchctl kickstart` fails: launchd no longer knows the job)
-        let svc = service_path(&p);
-        fs::create_dir_all(svc.parent().unwrap()).unwrap();
-        fs::write(&svc, "service\n").unwrap(); // the test's own fake home
+        let svc = service_file(&p).unwrap(); // the test's own fake home; ROOTFIX5: a file that names this ROOT_HOME
         let hint = evolution(&p)["hint"].as_str().unwrap().to_string();
         let (stop, start) = if cfg!(target_os = "macos") {
             (format!("(/bin/launchctl bootout gui/{}/dev.init.root)", sys::euid()), format!("(/bin/launchctl bootstrap gui/{} {}", sys::euid(), service_shown(&p)))
@@ -974,6 +1043,40 @@ mod tests {
         assert_eq!(rust_folder(home, Some("".into())), want("/Users/o/.rustup"), "an empty one");
         assert_eq!(HOST_TRIPLE, Some(if cfg!(target_os = "macos") { "aarch64-apple-darwin" } else if cfg!(target_arch = "aarch64") {
             "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" }), "install.sh's HOST_TRIPLE for this machine");
+    }
+
+    /// v0.6.0 (INT-B): without a folder, `toolchain --set` (and `install` without `--toolchain`) takes rustup's 1.97.1 for
+    /// this host whatever the default is (a `stable` of 1.99.1 was taken, then refused), and the default only when rustup
+    /// has no such toolchain. A stand-in rustup per home, which answers `which` as rustup does and only when told not to
+    /// install anything.
+    #[test]
+    fn without_a_folder_the_toolchain_is_rustups_1_97_1_whatever_the_default() {
+        let top = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/test-homes/tc-pin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let host = HOST_TRIPLE.unwrap();
+        let home = |name: &str, with_pin: bool| {
+            let h = top.join(name);
+            let tcs = h.join(".rustup/toolchains");
+            let (pin, stable) = (tcs.join(format!("1.97.1-{host}")), tcs.join(format!("stable-{host}")));
+            for t in [&pin, &stable] {
+                fs::create_dir_all(t.join("bin")).unwrap();
+            }
+            let arm = if with_pin { format!("\"which --toolchain 1.97.1-{host} rustc\") echo '{}/bin/rustc' ;;\n", pin.display()) } else { String::new() };
+            let rustup = h.join(".cargo/bin/rustup");
+            fs::create_dir_all(rustup.parent().unwrap()).unwrap();
+            fs::write(&rustup, format!("#!/bin/sh\n[ \"$RUSTUP_AUTO_INSTALL\" = 0 ] || exit 3\ncase \"$*\" in\n{arm}\"which rustc\") echo '{}/bin/rustc' ;;\n\
+                *) echo 'error: toolchain is not installed' >&2; exit 1 ;;\nesac\n", stable.display())).unwrap();
+            fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+            (Paths { rh: h.join("rh"), ih: h.join("ih"), home: h.clone() }, fs::canonicalize(pin).unwrap(), fs::canonicalize(stable).unwrap())
+        };
+        let o = |toolchain: Option<PathBuf>| Opts { release: None, charter: None, git: String::new(), with_testkit: false, toolchain,
+            seed_source: None, seed_tag: None, no_service: true, bin_dir: None };
+        let (p, pin, stable) = home("both", true);
+        assert_eq!(toolchain(&p, &o(None)), Some(pin), "1.97.1, not the default");
+        assert_eq!(toolchain(&p, &o(Some(stable.clone()))), Some(stable), "a folder given is the one taken");
+        let (p, _, stable) = home("default-only", false);
+        assert_eq!(toolchain(&p, &o(None)), Some(stable), "the default, as before (toolchain --set then checks its version)");
+        fs::remove_dir_all(&top).unwrap(); // exact path, this test's own
     }
 
     #[test]

@@ -72,7 +72,7 @@ fn short(v: &Value) -> String {
 }
 
 fn hms(v: &Value) -> String {
-    v.as_str().and_then(crate::time::parse_rfc3339).map_or_else(|| s(v), crate::time::utc_hms)
+    v.as_str().and_then(crate::time::parse_rfc3339).map_or_else(|| s(v), crate::time::clock)
 }
 
 fn level(o: &Map<String, Value>, used: &mut Vec<&'static str>) -> String {
@@ -106,14 +106,43 @@ fn status_rows(o: &Map<String, Value>) -> Vec<(String, String)> {
     used.extend(["panic", "halted"]);
     rows.push(("level".into(), level(o, &mut used)));
     let t = g("tuples");
-    let mut tuples = format!("current {} · lkg {} · audited {}", s(&t["current"]), s(&t["lkg"]), s(&t["audited"]));
+    // v0.6.0 (user sessions v0.5.6: four ids for one version): each tuple with its body, the commit the status bar shows,
+    // once per tuple (`body_sha`, from a v0.6.0 Root)
+    let mut seen: Vec<&str> = Vec::new();
+    let mut one = |k: &str| {
+        let id = s(&t[k]);
+        let b = g("body_sha")[k].as_str().filter(|b| !b.is_empty() && !seen.contains(&id.as_str()));
+        let out = match b {
+            Some(b) => format!("{k} {id} (body {})", b.chars().take(12).collect::<String>()),
+            None => format!("{k} {id}"),
+        };
+        if b.is_some() {
+            seen.push(t[k].as_str().unwrap_or(""));
+        }
+        out
+    };
+    let mut tuples = [one("current"), one("lkg"), one("audited")].join(" · ");
     for k in ["settled", "twin"] {
         if !t[k].is_null() {
             tuples.push_str(&format!(" · {k} {}", s(&t[k])));
         }
     }
-    used.push("tuples");
+    used.extend(["tuples", "body_sha"]);
     rows.push(("tuples".into(), tuples));
+    // v0.6.0 (user session v0.5.6-new, finding 2): why `current` is not `lkg`: the rollback that moved it there
+    let r = g("last_rollback");
+    if r.is_object() {
+        // v0.6.0 (user session us-new2: `/rollback lkg` moved forward to the kept change and the row said "(parent)"): the
+        // Root's `parent` is "the tuple an owner's /rollback named", which may be newer; it is labelled by what it is now
+        // (the last-known-good), else not labelled
+        let target = match r["target"].as_str() {
+            Some("parent") if r["to"].is_string() && g("tuples")["lkg"] == r["to"] => " (lkg)".to_string(),
+            Some("parent") => String::new(),
+            x => x.map(|x| format!(" ({x})")).unwrap_or_default(),
+        };
+        rows.push(("rolled back".into(), format!("{} → {}{target} · {} · {}", s(&r["from"]), s(&r["to"]), s(&r["reason"]), hms(&r["at"]))));
+    }
+    used.push("last_rollback");
     let k = g("kernel");
     let kernel = if k.is_null() {
         "none running".into()
@@ -125,6 +154,13 @@ fn status_rows(o: &Map<String, Value>) -> Vec<(String, String)> {
     };
     used.push("kernel");
     rows.push(("kernel".into(), kernel));
+    // v0.6.0 (U9b): a hand-edited `[model] effort` the model does not take, which the kernel runs its default over
+    let e = g("effort");
+    if let Some(c) = e["configured"].as_str() {
+        let runs = e["runs"].as_str().map_or_else(|| "no effort (the model's own default)".into(), String::from);
+        rows.push(("effort".into(), format!("effort = {c:?} in {} is ignored · runs {runs} · fix: {}", s(&e["file"]), s(&e["fix"]))));
+        used.push("effort");
+    }
     if let Some(a) = g("instances").as_array() {
         let list: Vec<String> = a
             .iter()
@@ -168,7 +204,8 @@ fn status_rows(o: &Map<String, Value>) -> Vec<(String, String)> {
         rows.push(("mirror".into(), m));
         used.push("mirror");
     }
-    rows.push(("last audit".into(), s(g("last_audit"))));
+    // v0.6.0 (user session v0.6.0-new): which audit: the Root's sealed audit (root/sealed-eval.md), not the resume line's
+    rows.push(("sealed audit".into(), s(g("last_audit"))));
     used.push("last_audit");
     if o.contains_key("charter_sha256") {
         let pending = if g("charter_pending") == &Value::Bool(true) { " · a change is pending (/root help)" } else { "" };
@@ -252,6 +289,52 @@ mod tests {
         for l in rows(Line::from_span("[root]", Style::PLAIN), title, &r, 40) {
             assert!(l.width() <= 40, "{}", l.text());
         }
+    }
+
+    /// v0.6.0 (user session v0.5.6-new, finding 2, and "four different IDs"): session C's `/root status` after /panic and
+    /// /resume, from a v0.6.0 Root: each tuple with its body (once), and the rollback that put `current` where it is.
+    #[test]
+    fn status_names_each_tuples_body_and_the_rollback() {
+        let after = r#"{"body_sha":{"audited":"0f2dc45c10884b57fe96da2defa7537c35545d88","current":"0f2dc45c10884b57fe96da2defa7537c35545d88","lkg":"748f7cafcf3c3705921fb4162168e4d13504021e"},"last_rollback":{"at":"2026-11-01T16:32:29.519Z","from":"t561da949c62e","reason":"panic","target":"audited","to":"t3d78df0047bb"},"mode":"normal","slot":"running","tuples":{"audited":"t3d78df0047bb","current":"t3d78df0047bb","lkg":"t561da949c62e","settled":null,"twin":null},"v":1}"#;
+        let (title, r) = root_answer(after).unwrap();
+        let t = text(title, &r, 140);
+        for want in [
+            "  tuples       current t3d78df0047bb (body 0f2dc45c1088) · lkg t561da949c62e (body 748f7cafcf3c) · audited t3d78df0047bb\n",
+            "  rolled back  t561da949c62e → t3d78df0047bb (audited) · panic · 16:32:29Z",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in\n{t}");
+        }
+        // v0.6.0 (user session us-new2): the owner's `/rollback lkg` is recorded with target `parent` and went to the newer,
+        // kept tuple: labelled by what it is now (lkg), never "(parent)"; an owner's rollback elsewhere is not labelled
+        let lkg = r#"{"last_rollback":{"at":"2026-11-10T18:06:06.399Z","from":"t391898991a63","reason":"rollback_system","target":"parent","to":"t0e2ade8741cb"},"slot":"running","tuples":{"audited":"t391898991a63","current":"t0e2ade8741cb","lkg":"t0e2ade8741cb"},"v":1}"#;
+        let (title, r) = root_answer(lkg).unwrap();
+        let t = text(title, &r, 140);
+        assert!(t.contains("  rolled back  t391898991a63 → t0e2ade8741cb (lkg) · rollback_system · 18:06:06Z") && !t.contains("parent"), "{t}");
+        let other = lkg.replace(r#""lkg":"t0e2ade8741cb""#, r#""lkg":"t5555""#);
+        let (title, r) = root_answer(&other).unwrap();
+        let t = text(title, &r, 140);
+        assert!(t.contains("  rolled back  t391898991a63 → t0e2ade8741cb · rollback_system") && !t.contains("parent"), "{t}");
+        assert!(!t.contains("body sha") && !t.contains("last rollback"), "shown once: {t}");
+        // an older Root: ids only, no rollback row
+        let (_, r) = root_answer(STATUS).unwrap();
+        assert!(!text(title, &r, 140).contains("rolled back"));
+    }
+
+    /// v0.6.0 (U9b): `effort`, while the kernel runs the model's default over an ignored `[model] effort` line, is a row
+    /// of its own after the kernel's: the line, the file, what runs and the fix.
+    #[test]
+    fn status_shows_an_ignored_effort_line() {
+        let st = STATUS.replace(r#""v":1,"#, r#""v":1,"effort":{"configured":"medium","file":"/Users/o/.init/kernel/config.toml","fix":"~/.init-root/bin/init-root model use deepseek/deepseek-flash --effort high","runs":"high"},"#);
+        let (title, r) = root_answer(&st).unwrap();
+        let t = text(title, &r, 200);
+        let want = "  kernel       ready · start 1 since the Root started · pid 19998 · cold\n  effort       effort = \"medium\" in \
+            /Users/o/.init/kernel/config.toml is ignored · runs high · fix: ~/.init-root/bin/init-root model use deepseek/deepseek-flash --effort high\n";
+        assert!(t.contains(want), "missing {want:?} in\n{t}");
+        let custom = st.replace(r#""runs":"high""#, r#""runs":null"#);
+        let (_, r) = root_answer(&custom).unwrap();
+        assert!(text(title, &r, 200).contains("is ignored · runs no effort (the model's own default) · fix: "), "{}", text(title, &r, 200));
+        let (_, r) = root_answer(STATUS).unwrap();
+        assert!(!text(title, &r, 200).contains("effort"), "no field, no row");
     }
 
     #[test]

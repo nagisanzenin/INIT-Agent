@@ -504,6 +504,7 @@ fn the_pointer_refreeze_capture_and_report_on_a_root() {
     let rh = p.rh.clone();
     assert!(freeze(&root, "enable").unwrap_err().contains("no lkg"), "nothing to freeze before an lkg tuple");
     w(&p.ih.join("state/mem/data"), "frozen");
+    root.append("tuple", json!({"id": "tAAAAAAAAAAAA", "tuple": {}})); // lkg names a tuple that ran (ptr.rs, INV-3)
     root.append("lkg", json!({"tuple": "tAAAAAAAAAAAA"}));
     let pin = freeze(&root, "enable").unwrap();
     let snap = pin.snapshot.clone().expect("a system snapshot");
@@ -514,6 +515,7 @@ fn the_pointer_refreeze_capture_and_report_on_a_root() {
     let metas = crate::snapshot::metas(&rh);
     assert!(crate::snapshot::keep_set(&metas, &recs, i64::MAX / 2).contains(&snap), "the twin's snapshot is pinned whatever its age");
 
+    root.append("tuple", json!({"id": "tBBBBBBBBBBBB", "tuple": {}}));
     root.append("lkg", json!({"tuple": "tBBBBBBBBBBBB"}));
     assert!(owner_text(&root, "/twin refreeze"));
     assert_eq!(lock(&root.sup.ptrs).twin.as_deref(), Some("tAAAAAAAAAAAA"), "no re-freeze without the typed confirmation");

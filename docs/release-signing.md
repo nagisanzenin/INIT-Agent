@@ -38,6 +38,7 @@ Every claim below carries one of these statuses (the Math First discipline):
 | A10 | mixes the page's files: latest.json of one release with SHA256SUMS of another, or a bundle whose `VERSION` is not the signed release | — | refused: latest.json's version, its sha256 and the bundle's `VERSION` must all be the signed ones | measured |
 | A11 | **the agent** changes the downloaded files during an upgrade | the download, its check and the unpacked copy live in `ROOT_HOME/cache/upgrade/`, which the zone cannot write (v0.5.1) | unchanged: the signature files sit there too | measured (tests/install/test_upgrade_trust.py) |
 | A12 | crafts a SHA256SUMS that two parsers read differently | — | the Root verifies the signature over the raw bytes before it parses them, then reads a strict grammar (§3); get.sh reads the same fixed lines | proved by construction; measured |
+| A13 | controls the repository's `main` branch (a stolen session or token, a malicious collaborator, a fault at GitHub), or what serves it | until v0.5.6 the uninstall line every install and README print ran `main`'s `scripts/uninstall.sh` as the owner, unsigned: the branch's controller chose what every uninstall ran (REL-056 N2) | from v0.6.0 the line downloads the release's `uninstall.sh` asset (`releases/download/v<version>/uninstall.sh`, immutable once published) and runs it only when the SHA-256 of what bash would run is the one in the line: the one the release's signed SHA256SUMS lists. get.sh pins it (`UNINSTALL_TAG`, `UNINSTALL_SHA256`), install.sh takes the bundle's own copy, which get.sh checks against the signed list, and sign-release.sh refuses a release where they differ. The check is `/usr/bin/python3 -I` in the line itself, so it needs no working INIT: no Root, no key file, nothing written before it. An old line keeps running its own release's uninstaller; README shows the latest | refusal: measured (test_uninstall.py, test_install_summary.py `Pins`, test_release_signature.py, test_sign_release.py); an attacker who can also change the line the owner pastes (README on the same account, A1): not claimed |
 
 ## 3. The signed object
 
@@ -53,6 +54,7 @@ Each release gets two assets beside the bundles:
 <sha256>  init-v0.5.3-preview-macos-arm64.tar.gz
 <sha256>  init-v0.5.3-preview-macos-arm64.tar.gz.sha256
 <sha256>  latest.json
+<sha256>  uninstall.sh            (from v0.6.0)
 ```
 
 - `SHA256SUMS` lists every other asset of the release, as uploaded. The grammar is exact (release.rs `parse_sums`): the
@@ -60,6 +62,12 @@ Each release gets two assets beside the bundles:
   `# expires: YYYY-MM-DD`, the last valid day in UTC; then one `<64 lowercase hex>  <name>` line per asset, names
   sorted (C locale) and unique, from `[A-Za-z0-9._+-]`; LF line ends, a final LF, nothing else.
 - It is not the `SHA256SUMS` inside a bundle, which lists the bundle's own files and stays as it was.
+- From v0.6.0 `uninstall.sh` is an asset too, the tagged commit's `scripts/uninstall.sh`, byte for byte the copy every
+  bundle ships. The uninstall line pins its sha256 (A13), so a release's get.sh names it: `UNINSTALL_TAG=v<version>` and
+  `UNINSTALL_SHA256=<its sha256>` (tests/install checks them against the tree). The line hashes `printf "%s\n" "$s"`
+  after `s="$(curl …)"`, which is the file's bytes because the file ends with one newline and holds no NUL. Never
+  `echo "$s"`: with `POSIXLY_CORRECT` set, macOS's `/bin/bash -p` decodes escapes in echo, so a forged file could hash
+  as the signed one (the v0.6.0 §4.3 review, B1).
 - `shasum -a 256 -c` (macOS, measured) and GNU `sha256sum -c`, also with `--strict` (coreutils 9.12, measured), skip the
   `#` lines, so a user can check the files with the usual tools.
 - `SHA256SUMS.sig` is the signature (§4). With more than one key during a rotation it holds one block per key, the newest
@@ -301,17 +309,26 @@ before the rotation of §6.
 ## 9. Signing a release
 
 Each release, in the order of release-protocol.md §6:
-1. Put the assets, exactly as they will be uploaded, in one directory, for example `target/dist/upload-v0.5.3/`:
-   get.sh (the tagged commit's), each bundle with its `.sha256` (the Linux one from the CI artifact, checked against
-   its `MANIFEST.json`), and the merged latest.json.
-2. `scripts/sign-release.sh sums --version 0.5.3-preview target/dist/upload-v0.5.3` (online; no key).
+1. Put the assets, exactly as they will be uploaded, in one directory, for example `target/dist/upload-v0.6.0/`:
+   get.sh and uninstall.sh (the tagged commit's), each bundle with its `.sha256` (the Linux one from the CI artifact,
+   checked against its `MANIFEST.json`), and the merged latest.json. `sums` and `check` refuse an uninstall.sh that
+   get.sh does not pin under `v<version>`, or that a bundle does not ship.
+2. (v0.6.0) The model catalog, with the key mounted as in step 3: `scripts/sign-release.sh catalog --key
+   /Volumes/INITRK/init-release-1 target/dist/upload-v0.6.0` copies the release tag's root/catalog/models.toml (the copy
+   its Root embeds; never the working tree's, which a later commit may have changed) in as `catalog-<version>.toml` and
+   signs it under the namespace `init-catalog` (docs/root/catalog.md §4), so it is listed by the next step; it refuses
+   once `SHA256SUMS` exists. Then `scripts/sign-release.sh sums --version 0.6.0-preview target/dist/upload-v0.6.0`
+   (online; no key), which checks that signature with the keys get.sh pins.
 3. The offline step: network off, mount INITRK,
-   `scripts/sign-release.sh sign --key /Volumes/INITRK/init-release-1 target/dist/upload-v0.5.3`. It shows the file and
+   `scripts/sign-release.sh sign --key /Volumes/INITRK/init-release-1 target/dist/upload-v0.6.0`. It shows the file and
    the key's fingerprint and asks; ssh-keygen asks for passphrase B. Then eject, network on.
 4. `sign` runs `check` itself: the signature under the key the release's get.sh pins, every asset's sha256, every file
    listed, the version against latest.json, the days left, and, on the Mac, the macOS bundle's own init-root verifying
-   it with its compiled-in key. Run `scripts/sign-release.sh check target/dist/upload-v0.5.3` again after any copy.
+   it with its compiled-in key. Run `scripts/sign-release.sh check target/dist/upload-v0.6.0` again after any copy.
 5. Upload all of them, `SHA256SUMS` and `SHA256SUMS.sig` included, to the draft; check names and sizes; publish.
+   Publish the release before the public mirror's `main` is pushed, in the same minute (release-protocol.md §6): the
+   README's uninstall line names this release's `uninstall.sh`, which answers 404 until the release is published. The
+   mirror's tag is pushed alone first, since the release is made on it.
 
 ## 10. Who is protected, from when
 
@@ -376,6 +393,7 @@ prints, with `--bundle NEW --sha256 HEX` added before the publish (the bundle co
 | get.sh: the installed Root not asked on an upgrade | `test_an_upgrade_asks_the_installed_root_and_a_fresh_install_ssh_keygen` (added after this mutation first survived) |
 | init-agent: the opt-outs not passed on | `LauncherFlags` |
 | sign-release.sh: a key others can read; a key in a git work tree; `check` ignores ssh-keygen; a stale `.sha256` | the matching case of test_sign_release.py |
+| v0.6.0, the uninstaller (A13): the line's hash check dropped; get.sh's pin not this tree's; install.sh's pin not its bundle's; get.sh not comparing the bundle's uninstall.sh with the signed list; sign-release.sh not requiring the asset, or not comparing it with get.sh's pin or a bundle's copy | test_uninstall.py `test_a_changed_download_runs_nothing`; test_install_summary.py `Pins`; test_release_signature.py `test_the_bundles_uninstaller_must_be_the_signed_one`; test_sign_release.py `test_sums_and_check_refuse_an_uninstaller_the_line_would_not_run` (lanes-060/I.md) |
 
 ## 12. Open questions, and what is not built
 

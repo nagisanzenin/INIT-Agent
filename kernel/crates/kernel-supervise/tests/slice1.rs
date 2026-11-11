@@ -93,6 +93,27 @@ fn slice1_owner_message_reaches_the_body_and_the_reply_comes_back() {
     remove_home(&home);
 }
 
+/// v0.6.0: the Root's `hello` `model` block, which it sends only for a `[model] effort` line the selected model does not
+/// take, replaces that line in the body's boot.json (null: no effort, as with no line); with no block the line is
+/// copied as written (supervise.md §4.3).
+#[test]
+fn the_roots_model_block_replaces_the_effort_line_in_boot_json() {
+    let _wd = init_testkit::watchdog::arm("the_roots_model_block_replaces_the_effort_line_in_boot_json", WD);
+    let cfg = "[model]\nprovider = \"deepseek\"\nid = \"deepseek-flash\"\neffort = \"medium\"\n";
+    for (name, model, want) in [("ef-none", None, json!("medium")), ("ef-high", Some(json!({"effort": "high"})), json!("high")),
+        ("ef-null", Some(json!({"effort": null})), serde_json::Value::Null)] {
+        let home = make_home(name, cfg);
+        let fr = FakeRoot::new(&home, Opts { model, ..Opts::default() });
+        let (_h, code) = fr.start_in_process();
+        running(&fr);
+        let boot: serde_json::Value = serde_json::from_slice(&std::fs::read(home.join("state/kernel/boot.json")).unwrap()).unwrap();
+        assert_eq!((boot["model"]["model"].as_str(), &boot["model"]["effort"]), (Some("deepseek-flash"), &want), "{name}");
+        fr.request(&RootRequest::Stop(StopArgs { reason: "t".into(), grace_ms: 2000 }), T).unwrap();
+        assert_eq!(code.recv_timeout(T).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
 #[test]
 fn f_crash_boot_c_lkg_crash_loop_enters_body_safe_mode_then_halts() {
     let _wd = init_testkit::watchdog::arm("f_crash_boot_c_lkg_crash_loop_enters_body_safe_mode_then_halts", Duration::from_secs(90));

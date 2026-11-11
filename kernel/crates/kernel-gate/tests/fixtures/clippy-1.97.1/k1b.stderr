@@ -1,0 +1,4 @@
+    Checking k1b v0.1.0 (/x/k1b)
+error: could not compile `k1b` (lib test) due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `k1b` (lib) due to 2 previous errors

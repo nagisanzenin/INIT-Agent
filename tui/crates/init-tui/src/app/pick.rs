@@ -28,7 +28,8 @@ impl App {
     /// ask at any time, and the confirmation's answer comes from the box, never from a picker; the
     /// question shows when the confirmation is over (`panic_over`). Setup's answers wait there too.
     pub(super) fn open_picker(&mut self, p: Picker) {
-        let busy = self.ed.picker.is_some() || self.secret.is_some() || self.panic_ask;
+        // the §4.3 review (S1): and while the Root's background-consent question waits for its typed phrase
+        let busy = self.ed.picker.is_some() || self.secret.is_some() || self.panic_ask || self.setup.awaiting().is_some();
         if p.who == Who::Agent && busy {
             if let Some(old) = self.ed.picker_next.replace(p) {
                 self.info_block(format!("{} · replaced by a newer question", old.record()));
@@ -51,7 +52,7 @@ impl App {
     }
 
     fn setup_idle(&self) -> bool {
-        !self.setup.busy() && !self.setup.secret_mode()
+        !self.setup.busy() && !self.setup.secret_mode() && self.setup.awaiting().is_none()
     }
 
     /// A display frame with an `ask` (from the agent, always): the picker opens. True when it was one
@@ -377,7 +378,9 @@ mod tests {
         }
         json!({"ready": ready, "selected": {"provider": "deepseek", "model": "deepseek-flash"}, "providers": providers, "models": models,
             "catalog": [{"preset": "deepseek", "display": "DeepSeek", "tested": "live", "needs_url": false, "needs_key": true, "default_url": null,
-                         "models": [{"id": "deepseek-flash", "input_usd": "0.30", "output_usd": "1.20"}, {"id": "deepseek-v4-pro", "input_usd": "1.32", "output_usd": "3.96"}]},
+                         // v0.6.0 (U2): the cache-read price, as the Root's catalog sends it from v0.6.0; an older Root's has none
+                         "models": [{"id": "deepseek-flash", "input_usd": "0.30", "cache_read_usd": "0.006", "output_usd": "1.20"},
+                             {"id": "deepseek-v4-pro", "input_usd": "1.32", "output_usd": "3.96"}]},
                         {"preset": "gateway", "display": "OpenAI-compatible gateway", "tested": "experimental", "needs_url": true, "needs_key": true, "default_url": null, "models": []},
                         {"preset": "local", "display": "Local server", "tested": "experimental", "needs_url": true, "needs_key": false,
                          "default_url": "http://127.0.0.1:11434/v1", "models": []}]})
@@ -404,7 +407,9 @@ mod tests {
         assert!(a.secret.is_none());
         answer(&mut a, Op::Key, json!({"provider": "deepseek", "stored": true}));
         let s = text(&a);
-        assert!(s.contains("Choose a DeepSeek model") && !s.contains("$1.32 in · $3.96 out per 1M tokens") && s.contains("$0.30 in · $1.20 out per 1M tokens"), "{s}");
+        // v0.6.0 (U2; user session v0.5.6-new: "No cached-token price is shown, so I couldn't check exactly")
+        assert!(s.contains("Choose a DeepSeek model") && !s.contains("$1.32 in · $3.96 out per 1M tokens")
+            && s.contains("$0.30 in · $0.006 cache read · $1.20 out per 1M tokens"), "{s}");
         key(&mut a, KeyCode::Down);
         let s = text(&a);
         assert!(s.contains("› 2. deepseek-v4-pro") && s.contains("$1.32 in · $3.96 out per 1M tokens"), "{s}");
@@ -457,5 +462,42 @@ mod tests {
         assert!(blocks(&a).iter().any(|b| b.contains("anthropic API key")), "{:?}", blocks(&a));
         key(&mut a, KeyCode::Esc);
         assert!(a.secret.is_none());
+    }
+
+    /// v0.6.0 (the reasoning effort per model), keys to frames: `/model` with the Root's effort values, a model by
+    /// number, then the effort picker on the screen (the cost note, the default tagged, the effort that runs on Enter
+    /// focused); the choice goes out in one `model.use`, and the transcript keeps both committed lines.
+    #[test]
+    fn model_then_effort_pickers() {
+        let (mut a, _r, _rx) = app();
+        let mut l = list(true, true);
+        l["selected"]["effort"] = json!("high");
+        for m in l["models"].as_array_mut().unwrap().iter_mut().filter(|m| m["provider"] == "deepseek") {
+            m["effort"] = json!(["low", "high", "max"]);
+            m["default_effort"] = json!("high");
+        }
+        answer(&mut a, Op::List, l.clone());
+        typed(&mut a, "/model");
+        key(&mut a, KeyCode::Enter);
+        answer(&mut a, Op::List, l);
+        key(&mut a, KeyCode::Char('2')); // deepseek-v4-pro
+        assert_eq!(a.ed.picker.as_ref().map(|p| p.key.as_str()), Some("effort"));
+        let s = text(&a);
+        assert!(s.contains("setup · effort") && s.contains("Reasoning effort for deepseek/deepseek-v4-pro (higher effort = more reasoning tokens")
+            && s.contains("   1. low\n › 2. high  default\n   3. max"), "{s}");
+        assert!(!a.setup.busy(), "nothing is sent before the effort is chosen");
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.setup.busy(), "model.use in flight");
+        let b = blocks(&a);
+        assert_eq!(b[b.len() - 2..], ["› model · deepseek/deepseek-v4-pro".to_string(), "› effort · max".into()]);
+        answer(&mut a, Op::Use, json!({"provider": "deepseek", "model": "deepseek-v4-pro", "effort": "max", "changed": true, "restart": "now"}));
+        assert!(blocks(&a).last().unwrap().contains("✓ model deepseek/deepseek-v4-pro (effort max): selected; the agent restarts with it"), "{:?}", blocks(&a));
+        // the model with one value or none (anthropic here, from this list): no second picker
+        typed(&mut a, "/model");
+        key(&mut a, KeyCode::Enter);
+        answer(&mut a, Op::List, list(true, true));
+        key(&mut a, KeyCode::Char('3'));
+        assert!(a.ed.picker.is_none() && a.setup.busy());
     }
 }

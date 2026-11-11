@@ -133,7 +133,8 @@ fn x5_live_relay_is_unchanged_and_caps_never_leave() {
         [actions.post-api]\nkind = \"http\"\nmin_level = 0\ndestinations = [\"127.0.0.1:{port}\"]\nmethods = [\"POST\"]\npaths = [\"*\"]\nrequests_per_day = 100\nbytes_per_day = 1000000\nrate_per_min = 60\n");
     let cmd = || {
         let mut c = Command::new(BIN);
-        c.env_clear().env("HOME", &dir).env("INIT_ROOT_HOME", &rh).env("INIT_HOME", &ih).env("PATH", "/usr/bin:/bin");
+        c.env_clear().env("HOME", &dir).env("INIT_ROOT_HOME", &rh).env("INIT_HOME", &ih).env("PATH", "/usr/bin:/bin")
+            .env("INIT_TEST_EGRESS_PEER", "parent"); // PEER: the egress serves this test's process beside the kernel
         c
     };
     fs::write(dir.join("charter.toml"), charter).unwrap();
@@ -151,7 +152,7 @@ fn x5_live_relay_is_unchanged_and_caps_never_leave() {
     assert_eq!(fs::metadata(ih.join("root/caps.json")).unwrap().permissions().mode() & 0o777, 0o644);
     let bodies = [r#"{"max_tokens":256,"messages":[],"model":"deepseek-flash","stream":true}"#,
         r#"{"max_tokens":256,"messages":[],"model":"deepseek-flash","stream":true}"#,
-        r#"{"input":[],"max_output_tokens":256,"model":"deepseek-flash","stream":true}"#];
+        r#"{"input":[],"max_output_tokens":256,"model":"deepseek-flash","store":false,"stream":true}"#]; // providers v2 §3.5.3: Responses sets store:false
     for (i, ((_, path), want)) in cases.iter().zip(&fixtures).enumerate() {
         let hs = [("content-type", "application/json"), ("x-egress-caps", "mem/vec_index,loop/plan2"), ("x-egress-scope", "live"), ("x-init-caps", "mem/x"),
             ("x-egress-subtask", "delegate-call_7")]; // MERGE: the sub-task label stays inside the Root too

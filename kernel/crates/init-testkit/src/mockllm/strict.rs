@@ -2,6 +2,7 @@
 //! and an OpenAI-style error body, and recorded as `protocol_error`.
 
 use super::Mode;
+use super::dialect::{self, Dialect, ReplayRule};
 use super::wire::{Family, ReqView, Role};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -18,30 +19,10 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 
 /// The first violation, if any. Header checks apply to every family; body checks to Chat.
 pub fn check(mode: Mode, headers: &[(String, String)], view: &ReqView) -> Option<String> {
-    match mode {
-        Mode::Socket => {
-            for h in CREDENTIAL_HEADERS {
-                if header(headers, h).is_some() {
-                    return Some(format!(
-                        "credential header {h} reached the mock (socket mode)"
-                    ));
-                }
-            }
-            for h in ["x-init-session", "x-init-purpose"] {
-                if header(headers, h).is_none() {
-                    return Some(format!("{h} header missing (socket mode)"));
-                }
-            }
-        }
-        Mode::Upstream => {
-            if let Some((k, _)) = headers.iter().find(|(k, _)| k.starts_with("x-init-")) {
-                return Some(format!(
-                    "{k} header reached the upstream (the proxy must strip x-init-*)"
-                ));
-            }
-        }
+    if let Some(e) = check_headers(mode, headers) {
+        return Some(e);
     }
-    if view.family != Family::Chat {
+    if view.family != Family::Chat || view.gemini.is_some() {
         return None;
     }
     let v = &view.value;
@@ -67,6 +48,39 @@ pub fn check(mode: Mode, headers: &[(String, String)], view: &ReqView) -> Option
             }
         }
     }
+    check_pairing(view)
+}
+
+/// The header half of [`check`]: credentials and `x-init-*` per mode.
+pub fn check_headers(mode: Mode, headers: &[(String, String)]) -> Option<String> {
+    match mode {
+        Mode::Socket => {
+            for h in CREDENTIAL_HEADERS {
+                if header(headers, h).is_some() {
+                    return Some(format!(
+                        "credential header {h} reached the mock (socket mode)"
+                    ));
+                }
+            }
+            for h in ["x-init-session", "x-init-purpose"] {
+                if header(headers, h).is_none() {
+                    return Some(format!("{h} header missing (socket mode)"));
+                }
+            }
+        }
+        Mode::Upstream => {
+            if let Some((k, _)) = headers.iter().find(|(k, _)| k.starts_with("x-init-")) {
+                return Some(format!(
+                    "{k} header reached the upstream (the proxy must strip x-init-*)"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The tool-result pairing half of [`check`] (every family's normalized view).
+pub fn check_pairing(view: &ReqView) -> Option<String> {
     // Tool-result pairing: each tool message answers a call of the assistant message right before
     // its group, and every call is answered before anything else follows.
     let mut pending: Option<(usize, BTreeSet<String>)> = None;
@@ -105,6 +119,219 @@ pub fn check(mode: Mode, headers: &[(String, String)], view: &ReqView) -> Option
 /// The 400 body for a violation.
 pub fn error_body(message: &str) -> Value {
     serde_json::json!({"error": {"message": message, "type": "invalid_request_error"}})
+}
+
+/// `--strict dialect` (PV-18): the request rules of dialect `d` (dialect.rs; providers-v2 §3.3.6): refused
+/// fields, the output-limit field, `include_usage`, `tool_choice`, always-on thinking, reasoning replay and
+/// id rules. Returns the refused parameter (if one) and the message.
+pub fn check_dialect(d: &Dialect, view: &ReqView) -> Option<(Option<String>, String)> {
+    let v = &view.value;
+    for f in d.never_send {
+        if v.get(*f).is_some() {
+            return Some((
+                Some(f.to_string()),
+                format!(
+                    "Unsupported parameter: '{f}' is not supported by this provider (mock dialect {}).",
+                    d.id
+                ),
+            ));
+        }
+    }
+    if let Some(want) = d.max_tokens_field {
+        let other = if want == "max_tokens" {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        if v.get(other).is_some() {
+            return Some((
+                Some(other.into()),
+                format!(
+                    "Unsupported parameter: '{other}' is not supported with this model. Use '{want}' instead."
+                ),
+            ));
+        }
+    }
+    if d.require_include_usage
+        && v.get("stream") == Some(&Value::Bool(true))
+        && v.pointer("/stream_options/include_usage") != Some(&Value::Bool(true))
+    {
+        return Some((
+            Some("stream_options".into()),
+            "stream_options.include_usage must be true: this provider reports usage only with it (mock harness check)"
+                .into(),
+        ));
+    }
+    if let Some(tc) = v.get("tool_choice") {
+        let ok = match tc {
+            Value::String(s) => d.tool_choice.contains(&s.as_str()),
+            _ => !d.tool_choice.is_empty() && d.tool_choice.contains(&"required"),
+        };
+        if !ok {
+            return Some((
+                Some("tool_choice".into()),
+                format!("tool_choice {tc} is not supported by this provider"),
+            ));
+        }
+    }
+    for (k, want) in d.required {
+        let want: Value = serde_json::from_str(want).unwrap_or(Value::Null);
+        if v.get(*k) != Some(&want) {
+            return Some((
+                Some(k.to_string()),
+                format!(
+                    "{k} must be {want} on this provider (mock dialect {})",
+                    d.id
+                ),
+            ));
+        }
+    }
+    if d.thinking_always_on && view.thinking_disabled {
+        return Some((
+            Some("thinking".into()),
+            "thinking cannot be disabled on this model".into(),
+        ));
+    }
+    let msgs: &[Value] = v
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let tools_present = v
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    for (i, m) in msgs.iter().enumerate() {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let has_calls = m
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let preserved = v.pointer("/thinking/clear_thinking") == Some(&Value::Bool(false));
+        let field = match d.replay {
+            ReplayRule::FieldWithTools(f) if tools_present && !view.thinking_disabled => Some(f),
+            ReplayRule::FieldAlways(f) if !view.thinking_disabled => Some(f),
+            ReplayRule::FieldIfPreserved(f) if preserved => Some(f),
+            _ => None,
+        };
+        if let Some(f) = field
+            && !m.get(f).is_some_and(Value::is_string)
+        {
+            return Some((
+                Some("messages".into()),
+                format!("{f} missing in assistant message {i}"),
+            ));
+        }
+        if d.replay == ReplayRule::DetailsInToolLoops
+            && has_calls
+            && !m.get("reasoning_details").is_some_and(Value::is_array)
+        {
+            return Some((
+                Some("messages".into()),
+                format!(
+                    "reasoning_details missing in assistant message {i} (required in tool loops)"
+                ),
+            ));
+        }
+    }
+    if d.strict_ids {
+        let ids = msgs.iter().flat_map(|m| {
+            let calls = m
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            calls
+                .into_iter()
+                .filter_map(|c| c.get("id").and_then(Value::as_str).map(String::from))
+                .chain(
+                    m.get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                )
+        });
+        for id in ids {
+            if !dialect::id_ok(d.ids, &id) {
+                return Some((
+                    Some("messages".into()),
+                    format!("Tool call id was {id} but must be a-z, A-Z, 0-9, with a length of 9."),
+                ));
+            }
+        }
+    }
+    check_pairing(view).map(|e| (Some("messages".into()), e))
+}
+
+/// `--strict siwc` (PV-18): the ChatGPT-plan Responses rules of providers-v2 §3.3.3 and D-facts W-D-06
+/// (`store: false`, `stream: true`, `input` an array without `system` items, none of the omitted fields,
+/// function and custom tools only). Returns the parameter and the message.
+pub fn check_siwc(view: &ReqView) -> Option<(String, String)> {
+    let v = &view.value;
+    if v.get("store") != Some(&Value::Bool(false)) {
+        return Some(("store".into(), "store must be false on this route".into()));
+    }
+    if v.get("stream") != Some(&Value::Bool(true)) {
+        return Some(("stream".into(), "stream must be true on this route".into()));
+    }
+    let Some(input) = v.get("input").and_then(Value::as_array) else {
+        return Some((
+            "input".into(),
+            "input must be an array on this route".into(),
+        ));
+    };
+    if input
+        .iter()
+        .any(|i| i.get("role").and_then(Value::as_str) == Some("system"))
+    {
+        return Some((
+            "input".into(),
+            "role \"system\" input items are not supported on this route; use instructions or a developer message"
+                .into(),
+        ));
+    }
+    // The omit list of lane D's D-facts.md W-D-06 (OpenAI's SIWC preview limits).
+    for f in [
+        "background",
+        "conversation",
+        "max_output_tokens",
+        "max_tool_calls",
+        "metadata",
+        "moderation",
+        "multi_agent",
+        "previous_response_id",
+        "prompt",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "temperature",
+        "top_logprobs",
+        "top_p",
+        "truncation",
+        "user",
+    ] {
+        if v.get(f).is_some() {
+            return Some((
+                f.into(),
+                format!("Unsupported parameter: '{f}' is not supported on this route."),
+            ));
+        }
+    }
+    for t in v
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let ty = t.get("type").and_then(Value::as_str).unwrap_or("");
+        if !matches!(ty, "function" | "custom") {
+            return Some((
+                "tools".into(),
+                format!("Tool type '{ty}' is not supported on this route."),
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

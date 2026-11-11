@@ -22,7 +22,17 @@ use toml::{Table, Value};
 pub const BUILD_LOG_CAP: u64 = 4 << 20;
 /// Inner sandbox builds cannot inherit CI's jobserver or trust host-visible CPU
 /// counts. Keep compiler concurrency bounded on laptops and quota-based runners.
+/// [`BuildSlot::new`]'s value, and the background dependency build's (L5-3).
 pub const SANDBOX_CARGO_JOBS: &str = "2";
+
+/// The slot's `CARGO_BUILD_JOBS` (v0.6.0 L5-9): `configured` when non-zero, else the parallelism the OS
+/// grants this process (cgroup quotas included on Linux), at most 16. Never read from the environment.
+pub fn build_jobs(configured: u32) -> u32 {
+    if configured > 0 {
+        return configured;
+    }
+    std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(2).clamp(1, 16)
+}
 /// `deps_cache_keys` (§4.9).
 pub const DEPS_KEYS: usize = 3;
 /// Read caps for manifests in an export (K-F2 style: the content is agent-written).
@@ -45,24 +55,98 @@ pub const BUILD_ARGS: [&str; 10] = [
 
 // ---- deps_key (§3.6.2) ----------------------------------------------------------------------
 
-/// `hex(sha256(Cargo.lock bytes ‖ tree id of vendor/ ‖ blob id of Cargo.toml ‖ blob id of
-/// .cargo/config.toml or "-" ‖ blob ids of ext/Cargo.toml and ext/Cargo.lock or "-" ‖
-/// rustc -vV ‖ host triple ‖ "dev"))[..16]`, every part read from lineage by SHA, never from an
-/// agent tree. Each part is followed by a NUL so no two part lists hash the same bytes.
+/// The deps cache key (v0.6.0, L5-1): `hex(sha256(…))[..16]` over what the stub build compiles, read from
+/// lineage by SHA, never from an agent tree, each part followed by a NUL:
+/// - the format tag `deps-key-v2`;
+/// - the body's [`stub_manifest`] and, with `ext/Cargo.toml`, the extension workspace's tables and each
+///   member's [`stub_member_manifest`], every `[package]` without `name` and `version`, the members as a
+///   sorted set (a member's name and directory never reach a dependency's compiled unit);
+/// - the cut `.cargo/config.toml` ([`stub_config`]);
+/// - the `[[package]]` entries **with a `source`** of `Cargo.lock` and `ext/Cargo.lock`, all their fields,
+///   sorted (gate.md's rule for a dependency change: entries without a `source` are workspace members);
+/// - the `vendor/` tree id, `rustc -vV`, the host triple and `dev`.
+///
+/// v0.5.x hashed the lockfiles' bytes and the manifests' blob ids, so a new extension (one more member
+/// entry in `ext/Cargo.lock`) or any edit of `Cargo.toml` missed the cache and rebuilt every dependency
+/// (build/status/lanes-060/L.md §3.3). Equal keys still mean equal stub builds: the same dependency
+/// tables, features and profiles, the same locked registry packages, the same vendored sources and flags.
 pub fn deps_key(git: &Git, sha: &str, rustc_vv: &str, host: &str) -> Result<String, GitError> {
     use sha2::Digest;
-    let lock = git.path_id(sha, "Cargo.lock")?.ok_or_else(|| GitError::Usage(format!("{sha} has no Cargo.lock")))?;
-    let lock = git.read_blob(&lock)?;
-    let id = |p: &str| -> Result<String, GitError> { Ok(git.path_id(sha, p)?.unwrap_or_else(|| "-".into())) };
-    let parts = [id("vendor")?, id("Cargo.toml")?, id(".cargo/config.toml")?, id("ext/Cargo.toml")?, id("ext/Cargo.lock")?];
+    let bad = |p: &str, e: io::Error| GitError::Usage(format!("{sha}:{p}: {e}"));
+    let blob = |p: &str| -> Result<Option<Vec<u8>>, GitError> {
+        match git.path_id(sha, p)? {
+            Some(oid) => git.read_blob(&oid).map(Some),
+            None => Ok(None),
+        }
+    };
+    let table = |p: &str| -> Result<Option<Table>, GitError> { blob(p)?.map(|b| parse_toml(&b).map_err(|e| bad(p, e))).transpose() };
+    let lock = table("Cargo.lock")?.ok_or_else(|| GitError::Usage(format!("{sha} has no Cargo.lock")))?;
+    let manifest = table("Cargo.toml")?.ok_or_else(|| GitError::Usage(format!("{sha} has no Cargo.toml")))?;
+    let mut parts = vec!["deps-key-v2".to_string(), canon(&unnamed(stub_manifest(&manifest).map_err(|e| bad("Cargo.toml", e))?))];
+    parts.push(canon(&stub_config(&table(".cargo/config.toml")?.unwrap_or_default())));
+    parts.push(sourced_packages(&lock));
+    match table("ext/Cargo.toml")? {
+        Some(ext) => {
+            let ws: Table = ext.iter().filter(|(k, _)| ["workspace", "profile", "patch", "replace"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+            parts.push(format!("ext {}", canon(&ws)));
+            let ls = git.run(&["ls-tree", "-z", "--full-tree", sha, "ext/"], None, Duration::from_secs(60))?.text();
+            let mut members = Vec::new();
+            for e in ls.split('\0').filter(|e| !e.is_empty()) {
+                let (meta, path) = e.split_once('\t').unwrap_or((e, ""));
+                if meta.split_whitespace().nth(1) != Some("tree") {
+                    continue;
+                }
+                let p = format!("{path}/Cargo.toml");
+                if let Some(m) = table(&p)? {
+                    members.push(canon(&unnamed(stub_member_manifest(&m).map_err(|e| bad(&p, e))?)));
+                }
+            }
+            // A set: a second member with the same dependency tables adds nothing to the build (the features a
+            // workspace build unifies are the union of its members' tables), so a new extension made from the
+            // template keeps the key.
+            members.sort();
+            members.dedup();
+            parts.extend(members);
+            parts.push(sourced_packages(&table("ext/Cargo.lock")?.unwrap_or_default()));
+        }
+        None => parts.push("no ext".into()),
+    }
+    parts.push(git.path_id(sha, "vendor")?.unwrap_or_else(|| "-".into()));
     let mut h = sha2::Sha256::new();
-    h.update(&lock);
-    h.update([0]);
     for p in parts.iter().map(String::as_str).chain([rustc_vv, host, "dev"]) {
         h.update(p.as_bytes());
         h.update([0]);
     }
     Ok(crate::fsx::hex(&h.finalize())[..16].to_string())
+}
+
+/// A stub manifest without its `[package]` `name` and `version`.
+fn unnamed(mut m: Table) -> Table {
+    if let Some(Value::Table(p)) = m.get_mut("package") {
+        p.remove("name");
+        p.remove("version");
+    }
+    m
+}
+
+/// A TOML table as canonical JSON (serde_json's maps are sorted: never `preserve_order`, CONVENTIONS §5).
+fn canon(t: &Table) -> String {
+    serde_json::to_string(t).unwrap_or_default()
+}
+
+/// The lockfile's `[[package]]` entries that have a `source`, each as canonical JSON, sorted, one per line.
+fn sourced_packages(lock: &Table) -> String {
+    let mut v: Vec<String> = lock
+        .get("package")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_table)
+        .filter(|p| p.contains_key("source"))
+        .map(canon)
+        .collect();
+    v.sort();
+    v.join("\n")
 }
 
 /// A deps key: 16 lowercase hex (the only names [`DepsCache`] turns into paths).
@@ -749,18 +833,21 @@ pub struct BuildSlot {
     pub timeouts: BuildTimeouts,
     /// `build.log` cap (4 MiB).
     pub log_cap: u64,
+    /// `CARGO_BUILD_JOBS` of the slot's builds, always set (never the host's): [`SANDBOX_CARGO_JOBS`] for
+    /// [`BuildSlot::new`], `[supervise] build_jobs` or the machine's parallelism for [`BuildSlot::configured`].
+    pub jobs: String,
 }
 
 impl BuildSlot {
     /// The slot with the default timeouts (3600 s / 1800 s). Every site that runs a build uses
     /// [`BuildSlot::configured`] instead, so `kernel/config.toml` applies.
     pub fn new(home: &Path) -> BuildSlot {
-        BuildSlot { home: home.to_path_buf(), timeouts: BuildTimeouts::default(), log_cap: BUILD_LOG_CAP }
+        BuildSlot { home: home.to_path_buf(), timeouts: BuildTimeouts::default(), log_cap: BUILD_LOG_CAP, jobs: SANDBOX_CARGO_JOBS.into() }
     }
 
     /// The slot with the configured build timeouts (install mode and G0).
     pub fn configured(home: &Path, c: &crate::config::SuperviseCfg) -> BuildSlot {
-        BuildSlot { timeouts: BuildTimeouts::from_cfg(c), ..BuildSlot::new(home) }
+        BuildSlot { timeouts: BuildTimeouts::from_cfg(c), jobs: build_jobs(c.build_jobs).to_string(), ..BuildSlot::new(home) }
     }
 
     /// `cache/build/slot`.
@@ -824,7 +911,7 @@ impl BuildSlot {
         env.insert("CARGO_HOME".into(), s(self.out().join("cargo-home")));
         env.insert("CARGO_TARGET_DIR".into(), s(self.target()));
         env.insert("CARGO_NET_OFFLINE".into(), "true".into());
-        env.insert("CARGO_BUILD_JOBS".into(), SANDBOX_CARGO_JOBS.into());
+        env.insert("CARGO_BUILD_JOBS".into(), self.jobs.clone());
         env.insert("CARGO_INCREMENTAL".into(), "0".into());
         env.insert("SOURCE_DATE_EPOCH".into(), commit_time.to_string());
         if cfg!(target_os = "macos") {
@@ -940,34 +1027,60 @@ mod tests {
 
     #[test]
     fn deps_key_is_stable_and_sensitive() {
+        const LOCK: &str = "version = 4\n\n[[package]]\nname = \"init-body\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aa\"\n";
+        const EXT_LOCK: &str = "version = 4\n\n[[package]]\nname = \"count-lines\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aa\"\n";
+        const MEMBER: &str = "[package]\nname = \"count-lines\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\na = \"1\"\n";
         let fx = Fx::new("build-key");
-        fx.write("Cargo.toml", b"[package]\nname = \"init-body\"\n");
-        fx.write("Cargo.lock", b"version = 4\n");
+        fx.write("Cargo.toml", b"[package]\nname = \"init-body\"\nversion = \"0.1.0\"\n[dependencies]\na = \"1\"\n");
+        fx.write("Cargo.lock", LOCK.as_bytes());
         fx.write("vendor/a/lib.rs", b"//a\n");
         fx.write("src/main.rs", b"fn main() {}\n");
+        fx.write("ext/Cargo.toml", b"[workspace]\nresolver = \"3\"\nmembers = [\"*\"]\n");
+        fx.write("ext/Cargo.lock", EXT_LOCK.as_bytes());
+        fx.write("ext/count-lines/Cargo.toml", MEMBER.as_bytes());
+        fx.write("ext/count-lines/src/lib.rs", b"//\n");
         let base = fx.commit("base");
-        fx.write("src/main.rs", b"fn main() { println!(); }\n");
-        let src_only = fx.commit("first-party change");
-        let mut variants = Vec::new();
-        let mut change = |f: &dyn Fn(&Fx)| {
-            fx.ag(&["switch", "-q", "-c", &format!("v{}", variants.len()), &base]);
+        let mut same = Vec::new();
+        let mut differ = Vec::new();
+        let mut change = |keep: bool, f: &dyn Fn(&Fx)| {
+            let n = same.len() + differ.len();
+            fx.ag(&["switch", "-q", "-c", &format!("v{n}"), &base]);
             f(&fx);
-            variants.push(fx.commit("variant"));
+            let c = fx.commit("variant");
+            if keep { same.push(c) } else { differ.push(c) }
         };
-        change(&|fx| fx.write("Cargo.lock", b"version = 4\n# x\n"));
-        change(&|fx| fx.write("vendor/a/lib.rs", b"//b\n"));
-        change(&|fx| fx.write("Cargo.toml", b"[package]\nname = \"init-body\"\n# x\n"));
-        change(&|fx| fx.write(".cargo/config.toml", b"[net]\noffline = true\n"));
-        change(&|fx| fx.write("ext/Cargo.lock", b"version = 4\n"));
-        change(&|fx| fx.write("ext/Cargo.toml", b"[workspace]\n"));
+        // Not a dependency change: first-party code, comments, the package's name or version, [lints], a cargo
+        // [env] entry (the cut config drops it), and a new extension with no new dependencies, which is the change
+        // that missed the cache every time in v0.5.x (L.md §3.3).
+        change(true, &|fx| fx.write("src/main.rs", b"fn main() { println!(); }\n"));
+        change(true, &|fx| fx.write("Cargo.lock", format!("# a comment\n{LOCK}").as_bytes()));
+        change(true, &|fx| fx.write("Cargo.toml", b"[package]\nname = \"init-body\"\nversion = \"0.2.0\"\n[dependencies]\na = \"1\"\n[lints.rust]\nunused = \"deny\"\n"));
+        change(true, &|fx| fx.write(".cargo/config.toml", b"[env]\nCARGO_X = \"1\"\n[net]\noffline = true\n"));
+        change(true, &|fx| {
+            fx.write("ext/upgrade-probe/Cargo.toml", MEMBER.replace("count-lines", "upgrade-probe").as_bytes());
+            fx.write("ext/upgrade-probe/src/lib.rs", b"//\n");
+            fx.write("ext/Cargo.lock", format!("{EXT_LOCK}\n[[package]]\nname = \"upgrade-probe\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n").as_bytes());
+        });
+        // Dependency changes: a locked registry package, the vendored sources, a dependency table or its
+        // features, a profile, safe rustflags, an extension's dependencies, the extension workspace itself.
+        change(false, &|fx| fx.write("Cargo.lock", LOCK.replace("checksum = \"aa\"", "checksum = \"bb\"").as_bytes()));
+        change(false, &|fx| fx.write("vendor/a/lib.rs", b"//b\n"));
+        change(false, &|fx| fx.write("Cargo.toml", b"[package]\nname = \"init-body\"\nversion = \"0.1.0\"\n[dependencies]\na = { version = \"1\", features = [\"x\"] }\n"));
+        change(false, &|fx| fx.write("Cargo.toml", b"[package]\nname = \"init-body\"\nversion = \"0.1.0\"\n[dependencies]\na = \"1\"\n[profile.dev]\nopt-level = 1\n"));
+        change(false, &|fx| fx.write(".cargo/config.toml", b"[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n"));
+        change(false, &|fx| fx.write("ext/count-lines/Cargo.toml", format!("{MEMBER}b = \"1\"\n").as_bytes()));
+        change(false, &|fx| fx.write("ext/Cargo.toml", b"[workspace]\nresolver = \"3\"\nmembers = [\"*\"]\n[profile.dev]\nopt-level = \"s\"\n"));
+        change(false, &|fx| fx.write("ext/Cargo.lock", EXT_LOCK.replace("version = \"1.0.0\"", "version = \"1.0.1\"").as_bytes()));
         fx.sync();
         let g = &fx.git;
         let k = deps_key(g, &base, VV, HOST).unwrap();
         assert!(is_key(&k), "{k}");
         assert_eq!(deps_key(g, &base, VV, HOST).unwrap(), k, "stable");
-        assert_eq!(deps_key(g, &src_only, VV, HOST).unwrap(), k, "first-party code is not in the key");
+        for v in &same {
+            assert_eq!(deps_key(g, v, VV, HOST).unwrap(), k, "variant {v} is not a dependency change");
+        }
         let mut seen = std::collections::BTreeSet::from([k.clone()]);
-        for v in &variants {
+        for v in &differ {
             assert!(seen.insert(deps_key(g, v, VV, HOST).unwrap()), "variant {v} must change the key");
         }
         assert!(seen.insert(deps_key(g, &base, "rustc 1.98.0\n", HOST).unwrap()));
@@ -1343,6 +1456,20 @@ mod tests {
         assert_eq!(r.env, want);
         let no_sdk = SandboxPaths { sdkroot: None, ..sp() };
         assert!(!slot.build_request(0, &no_sdk).env.contains_key("SDKROOT"));
+    }
+
+    /// L5-9 (v0.6.0): the configured slot builds with the machine's parallelism, or `[supervise] build_jobs`;
+    /// the job count is always set in the request (never inherited).
+    #[test]
+    fn configured_slot_uses_the_machine_or_the_configured_job_count() {
+        let mut c = crate::config::SuperviseCfg::default();
+        let auto = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 16);
+        let req = |c: &crate::config::SuperviseCfg| BuildSlot::configured(Path::new("/h"), c).build_request(0, &sp()).env["CARGO_BUILD_JOBS"].clone();
+        assert_eq!(req(&c), auto.to_string());
+        c.build_jobs = 5;
+        assert_eq!(req(&c), "5");
+        assert_eq!(BuildSlot::new(Path::new("/h")).build_request(0, &sp()).env["CARGO_BUILD_JOBS"], SANDBOX_CARGO_JOBS);
+        assert_eq!(build_jobs(0) as usize, auto);
     }
 
     #[test]

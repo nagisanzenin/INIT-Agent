@@ -1,0 +1,9 @@
+diff --git a/src/main.rs b/src/main.rs
+index 6fe9a9c..477fcfc 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,4 +1,3 @@
+-#![forbid(unsafe_code)]
+ //! `init-body`: the seed body (body/boot.md). `main` is argv dispatch, the panic hook and the
+ //! boot sequence (`boot::run`); WP10-WP14 own the loop, provider, context, log, tools and ext host.
+ use std::process::ExitCode;

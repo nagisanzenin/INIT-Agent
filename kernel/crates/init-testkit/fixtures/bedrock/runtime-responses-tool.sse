@@ -1,0 +1,42 @@
+event: response.created
+data: {"response":{"id":"resp_abc123","model":"global.openai.gpt-5.6-sol","object":"response","output":[],"status":"in_progress","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_abc123","role":"assistant","status":"in_progress","type":"message"},"output_index":0,"sequence_number":1,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_abc123","output_index":0,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":2,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"I'll look that up","item_id":"msg_abc123","output_index":0,"sequence_number":3,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":" in the knowledge base.","item_id":"msg_abc123","output_index":0,"sequence_number":4,"type":"response.output_text.delta"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_abc123","output_index":0,"sequence_number":5,"text":"I'll look that up in the knowledge base.","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_abc123","output_index":0,"part":{"annotations":[],"text":"I'll look that up in the knowledge base.","type":"output_text"},"sequence_number":6,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"I'll look that up in the knowledge base.","type":"output_text"}],"id":"msg_abc123","role":"assistant","status":"completed","type":"message"},"output_index":0,"sequence_number":7,"type":"response.output_item.done"}
+
+event: response.output_item.added
+data: {"item":{"arguments":"","call_id":"call_abc123","id":"fc_abc123","name":"search_docs","status":"in_progress","type":"function_call"},"output_index":1,"sequence_number":8,"type":"response.output_item.added"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"{\"query\":","item_id":"fc_abc123","output_index":1,"sequence_number":9,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.delta
+data: {"delta":"\"configure SSO\"}","item_id":"fc_abc123","output_index":1,"sequence_number":10,"type":"response.function_call_arguments.delta"}
+
+event: response.function_call_arguments.done
+data: {"arguments":"{\"query\":\"configure SSO\"}","item_id":"fc_abc123","output_index":1,"sequence_number":11,"type":"response.function_call_arguments.done"}
+
+event: response.output_item.done
+data: {"item":{"arguments":"{\"query\":\"configure SSO\"}","call_id":"call_abc123","id":"fc_abc123","name":"search_docs","status":"completed","type":"function_call"},"output_index":1,"sequence_number":12,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"id":"resp_abc123","model":"global.openai.gpt-5.6-sol","object":"response","output":[{"content":[{"annotations":[],"text":"I'll look that up in the knowledge base.","type":"output_text"}],"id":"msg_abc123","role":"assistant","status":"completed","type":"message"},{"arguments":"{\"query\":\"configure SSO\"}","call_id":"call_abc123","id":"fc_abc123","name":"search_docs","status":"completed","type":"function_call"}],"status":"completed","usage":{"input_tokens":2048,"output_tokens":256,"total_tokens":2304,"input_tokens_details":{"cached_tokens":1920,"cache_write_tokens":0}}},"sequence_number":13,"type":"response.completed"}
+

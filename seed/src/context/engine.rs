@@ -18,13 +18,13 @@ use super::hash;
 use super::head::Head;
 use super::mask;
 use super::model::{
-    Api, Calib, MANUAL_COMPACT_MIN, SUMMARY_MAX_OUTPUT, SUMMARY_SOFT_CAP, THRASH_MAX, THRASH_WINDOW,
+    Calib, MANUAL_COMPACT_MIN, SUMMARY_MAX_OUTPUT, SUMMARY_SOFT_CAP, THRASH_MAX, THRASH_WINDOW,
     Target, Thresholds,
 };
 use super::project::{
     Loaded, Msg, View, build_view, masked_tokens, project, project_for_estimate, push_loaded,
 };
-use super::render::{Renderer, assemble, head_fields, native_request, system_message};
+use super::render::{Layout, Renderer, layout};
 use crate::log::clock::{id_hex, parse_id};
 use crate::log::event::{
     Block, BootEv, BranchEv, CommandEv, DisplayEv, ErrorEv, EventBody, GateEv, Kind, LabelEv,
@@ -33,6 +33,7 @@ use crate::log::event::{
 };
 use crate::log::icj;
 use crate::log::session::OpenReport;
+use crate::model::EditRule;
 use crate::log::{LOCK_WAIT, SessionLog};
 
 // ---------------------------------------------------------------------------------------------
@@ -212,12 +213,21 @@ pub struct Context {
     emergency: bool,
     signal_due: bool,
     // Rendering.
-    fields: Map<String, Value>,
-    system_bytes: Vec<u8>,
+    layout: Layout,
     cache: Vec<Vec<u8>>,
+    /// gpt-oss (`drop_after_final`): the last final answer the cached bytes were rendered for. When a
+    /// newer final answer arrives, the reasoning of the turns before it is dropped, so their cached
+    /// bytes are cut from that point (one cache miss per final answer, inherent to Harmony).
+    cache_final: Option<usize>,
     last_meta: RequestMeta,
     last_owner_input: Option<String>,
     paused: Option<(u64, Option<u64>)>,
+    /// A mask epoch was requested whatever the thresholds (`request_mask`).
+    force_mask: bool,
+    /// Requests rendered since this context was built, and the one that forces a mask epoch
+    /// (`force_mask_at`).
+    requests: u64,
+    force_at: Option<u64>,
 }
 
 impl Context {
@@ -258,25 +268,25 @@ impl Context {
             pending_compact: None,
             emergency: false,
             signal_due: false,
-            fields: Map::new(),
-            system_bytes: Vec::new(),
+            layout: Layout::default(),
             cache: Vec::new(),
+            cache_final: None,
             last_meta: RequestMeta::default(),
             last_owner_input: None,
             paused: None,
+            force_mask: false,
+            requests: 0,
+            force_at: None,
         };
         c.set_head_bytes()?;
         c.last_owner_input = c.scan_last_owner_input()?;
         Ok(c)
     }
 
+    /// The request's fixed part for this head, target and session (Responses' `prompt_cache_key` is
+    /// the session id), its head hash, and an empty byte cache.
     fn set_head_bytes(&mut self) -> Result<(), ContextError> {
-        self.fields = if self.target.api == Api::ChatCompletions {
-            head_fields(&self.head, &self.target)?
-        } else {
-            Map::new() // native adapter owns the entire Messages/Responses request
-        };
-        self.system_bytes = icj::to_vec(&system_message(&self.head))?;
+        self.layout = layout(&self.head, &self.target, &self.log.home, self.log.sid())?;
         self.head_hash = self.compute_head_hash()?;
         self.cache.clear();
         Ok(())
@@ -284,11 +294,7 @@ impl Context {
 
     /// The head hash of the head this body sends (from a request body with only the head in it).
     fn compute_head_hash(&self) -> Result<String, ContextError> {
-        let body = if self.target.api == Api::ChatCompletions {
-            assemble(&self.fields, self.target.max_tokens, &[&self.system_bytes])?
-        } else {
-            native_request(&self.head, &self.target, &self.log.home, self.log.sid(), &[], self.target.max_tokens)?
-        };
+        let body = self.layout.request(self.target.max_tokens, &[&self.layout.lead])?;
         let v: Value =
             serde_json::from_slice(&body).map_err(|e| ContextError::Render(e.to_string()))?;
         Ok(hash::prefix_hash(
@@ -396,7 +402,63 @@ impl Context {
         for i in new {
             self.push_appended(i)?;
         }
+        // A model switch into an open tool round (body/provider.md §3.10; providers-v2 §3.3.12):
+        // on a `closed_round` codec the previous model's last step cannot be returned as a tool
+        // round (its reasoning, if any, is another model's), so an epoch closes it.
+        if self.open_round().is_some() && self.newest_assistant_is_foreign()? {
+            let est = self.estimate_now();
+            self.mask_epoch(Vec::new(), est, Some("handoff"))?;
+        }
         Ok(id)
+    }
+
+    /// The round an epoch must close (providers-v2 §3.3.12): on a `closed_round` codec, the newest
+    /// assistant message when it made tool calls. Its results are what the next request returns, and
+    /// its reasoning is bound to the prefix the epoch edits.
+    fn open_round(&self) -> Option<String> {
+        if self.target.edit_rule != EditRule::ClosedRound {
+            return None;
+        }
+        let l = self.view.window.iter().rev().find(
+            |l| matches!(&l.ev.body, EventBody::Message(m) if m.is_assistant()),
+        )?;
+        match &l.ev.body {
+            EventBody::Message(m) if m.tool_uses().next().is_some() => Some(id_hex(l.id())),
+            _ => None,
+        }
+    }
+
+    /// Whether another model wrote the newest assistant message (read from the log: the view keeps
+    /// no response metadata). A message that names no model counts as foreign: closing a round is
+    /// always valid.
+    fn newest_assistant_is_foreign(&self) -> io::Result<bool> {
+        let Some(l) = self.view.window.iter().rev().find(
+            |l| matches!(&l.ev.body, EventBody::Message(m) if m.is_assistant()),
+        ) else {
+            return Ok(false);
+        };
+        let Some(pos) = self.log.index.pos(l.id()) else {
+            return Ok(true);
+        };
+        Ok(match self.log.load(pos)?.body {
+            EventBody::Message(m) => {
+                m.provider.as_deref() != Some(self.target.provider.as_str())
+                    || m.model.as_deref() != Some(self.target.model.as_str())
+            }
+            _ => true,
+        })
+    }
+
+    /// Starts a mask epoch at the next request whatever the thresholds (tests; providers-v2 PV-19's
+    /// forced epoch inside an open round).
+    pub fn request_mask(&mut self) {
+        self.force_mask = true;
+    }
+
+    /// Forces a mask epoch at this context's `n`-th request (1-based): `INIT_TEST_FORCE_EPOCH`, for
+    /// providers-v2 PV-19's live check of an epoch inside an open round.
+    pub fn force_mask_at(&mut self, n: u64) {
+        self.force_at = Some(n);
     }
 
     /// The model response is complete: append the message and its `tool_call` markers, then sync (D1).
@@ -513,6 +575,7 @@ impl Context {
             self.command(c, &mut out)?;
         }
         // 3. Reload (one event per tier).
+        let mut epochs = false;
         for r in input.reload {
             let before = self.head_hash.clone();
             if r.ok
@@ -527,6 +590,9 @@ impl Context {
             if changed {
                 self.from_scratch = true;
             }
+            // A changed head is an epoch where reasoning binds to it (project::build_view).
+            let epoch = changed && self.target.profile.strip_thinking_before_epoch;
+            epochs |= epoch;
             out.reload_prefix_changed.push(changed);
             let text = if r.text.starts_with("[init:reload]") {
                 r.text
@@ -542,7 +608,12 @@ impl Context {
                 head_hash_after: after,
                 error: r.error,
                 text,
+                round_closed: if epoch { self.open_round() } else { None },
             }))?;
+        }
+        if epochs {
+            self.log.sync()?;
+            self.rebuild_view()?;
         }
         // 4. Kernel notices.
         for n in input.notices {
@@ -697,6 +768,7 @@ impl Context {
         self.last_usage = None;
         self.signal_due = false; // the batch it would describe is in the old session
         self.rebuild_view()?;
+        self.set_head_bytes().map_err(|e| io::Error::other(e.to_string()))?;
         Ok(sid)
     }
 
@@ -818,7 +890,8 @@ impl Context {
         }
     }
 
-    /// Renders a request for `msgs`, using the per-epoch byte cache for closed messages.
+    /// Renders a request for `msgs`, using the per-epoch byte cache for closed messages (those up to
+    /// the last assistant message, whose pieces cannot change within an epoch).
     fn render(
         &mut self,
         msgs: &[Msg],
@@ -826,42 +899,48 @@ impl Context {
         use_cache: bool,
     ) -> Result<Vec<u8>, ContextError> {
         let max_tokens = crate::provider::models::request_tokens(&self.target.provider, &self.target.model, max_tokens);
-        if self.target.api != Api::ChatCompletions {
-            return Ok(native_request(
-                &self.head, &self.target, &self.log.home, self.log.sid(), msgs, max_tokens,
-            )?);
-        }
         let closed = msgs
             .iter()
             .rposition(Msg::is_assistant)
             .map(|i| i + 1)
             .unwrap_or(0);
+        // `drop_after_final` (providers-v2 §3.3.8): this model's reasoning is sent only after its last
+        // final answer (an assistant message without tool calls).
+        let last_final = (self.target.replay == crate::model::Replay::DropAfterFinal)
+            .then(|| msgs.iter().rposition(is_final_answer))
+            .flatten();
+        let keep = |i: usize| last_final.is_none_or(|f| i > f);
         let r = Renderer {
             target: &self.target,
             home: &self.log.home,
         };
         let mut fresh: Vec<Vec<u8>> = Vec::new();
         if use_cache {
+            if self.cache_final != last_final {
+                let from = self.cache_final.min(last_final).map_or(0, |f| f + 1);
+                self.cache.truncate(from);
+                self.cache_final = last_final;
+            }
             if self.cache.len() > closed {
                 self.cache.truncate(closed);
             }
-            for m in &msgs[self.cache.len()..closed] {
-                self.cache.push(r.msg_bytes(m)?);
+            for i in self.cache.len()..closed {
+                self.cache.push(r.piece(msgs, i, keep(i))?);
             }
-            for m in &msgs[closed..] {
-                fresh.push(r.msg_bytes(m)?);
+            for i in closed..msgs.len() {
+                fresh.push(r.piece(msgs, i, keep(i))?);
             }
         } else {
-            for m in msgs {
-                fresh.push(r.msg_bytes(m)?);
+            for i in 0..msgs.len() {
+                fresh.push(r.piece(msgs, i, keep(i))?);
             }
         }
-        let mut pieces: Vec<&[u8]> = vec![&self.system_bytes];
+        let mut pieces: Vec<&[u8]> = vec![&self.layout.lead];
         if use_cache {
             pieces.extend(self.cache.iter().map(Vec::as_slice));
         }
         pieces.extend(fresh.iter().map(Vec::as_slice));
-        Ok(assemble(&self.fields, max_tokens, &pieces)?)
+        Ok(self.layout.request(max_tokens, &pieces)?)
     }
 
     /// Full serialization without the cache (T-CTX-4 compares the two).
@@ -892,6 +971,10 @@ impl Context {
         signal: &mut dyn SignalSource,
         max_tokens: u32,
     ) -> Result<RequestOut, ContextError> {
+        self.requests += 1;
+        if self.force_at == Some(self.requests) {
+            self.force_mask = true;
+        }
         let rebuilt = self.rebuild_check()?;
         self.rebuild_hist.push_back(rebuilt.is_some());
         while self.rebuild_hist.len() > THRASH_WINDOW - 1 {
@@ -982,6 +1065,14 @@ impl Context {
     /// §3.11 decision rule (boundary step 5).
     fn rebuild_check(&mut self) -> Result<Option<&'static str>, ContextError> {
         let est = self.estimate_now();
+        if std::mem::take(&mut self.force_mask) {
+            let tokens = self.window_tokens();
+            let protect =
+                choose_cut(&self.view.window, &tokens, self.th.keep, u64::MAX).unwrap_or(0);
+            let cands = mask::candidates(&self.view, protect, &self.calib);
+            self.mask_epoch(cands, est, Some("forced"))?;
+            return Ok(Some("mask"));
+        }
         let manual = self.pending_compact.take();
         let emergency = std::mem::take(&mut self.emergency);
         if let Some(focus) = manual.clone() {
@@ -1015,7 +1106,7 @@ impl Context {
         let cands = mask::candidates(&self.view, protect, &self.calib);
         let saved: u64 = cands.iter().map(|c| c.saved).sum();
         if !forced && est.saturating_sub(saved) <= self.th.t_target && !cands.is_empty() {
-            self.mask_epoch(cands, est)?;
+            self.mask_epoch(cands, est, None)?;
             return Ok(Some("mask"));
         }
         let trigger = if emergency {
@@ -1053,9 +1144,15 @@ impl Context {
             .count() as u64
     }
 
-    /// A mask epoch: one `mask` event with every placeholder (sync D3).
-    fn mask_epoch(&mut self, cands: Vec<mask::Candidate>, est: u64) -> io::Result<Option<u64>> {
-        if cands.is_empty() {
+    /// A mask epoch: one `mask` event with every placeholder (sync D3), closing the open round on
+    /// a `closed_round` codec. Without candidates there is no epoch unless it has a `cause`.
+    fn mask_epoch(
+        &mut self,
+        cands: Vec<mask::Candidate>,
+        est: u64,
+        cause: Option<&str>,
+    ) -> io::Result<Option<u64>> {
+        if cands.is_empty() && cause.is_none() {
             return Ok(None);
         }
         let saved: u64 = cands.iter().map(|c| c.saved).sum();
@@ -1065,6 +1162,8 @@ impl Context {
             tokens_before: est,
             tokens_after_est: est.saturating_sub(saved),
             n,
+            round_closed: self.open_round(),
+            cause: cause.map(str::to_string),
         }))?;
         self.log.sync()?;
         self.rebuild_view()?;
@@ -1075,7 +1174,7 @@ impl Context {
         let tokens = self.window_tokens();
         let protect = choose_cut(&self.view.window, &tokens, self.th.keep, u64::MAX).unwrap_or(0);
         let cands = mask::candidates(&self.view, protect, &self.calib);
-        self.mask_epoch(cands, est)?;
+        self.mask_epoch(cands, est, None)?;
         Ok(())
     }
 
@@ -1260,6 +1359,7 @@ impl Context {
             return Ok("mask");
         }
         let owner_ids: Vec<String> = owner.iter().map(|m| m.id.clone()).collect();
+        let round_closed = self.open_round();
         let mut summarizer = json!({"model": summarizer_model});
         if let Some(u) = summarizer_usage {
             summarizer["usage"] = icj::to_value(&u)?;
@@ -1280,6 +1380,7 @@ impl Context {
                 summarizer: Some(summarizer),
                 retries,
                 repaired_ids: repaired,
+                round_closed,
             },
         )))?;
         self.log.sync()?; // D3
@@ -1299,7 +1400,7 @@ impl Context {
                 Some(protect),
                 &self.calib,
             );
-            self.mask_epoch(cands, est2)?;
+            self.mask_epoch(cands, est2, None)?;
             let est3 = self.estimate_now();
             if est3 >= self.th.t_trigger {
                 return Err(self.overflow(est3)?);
@@ -1381,6 +1482,14 @@ impl Context {
     /// The leaf is an owner message, a steer, a harness message, or a complete result set.
     /// A result set holding a successful `ask_owner` is not pending: that call ended the turn and
     /// the agent waits for the owner's answer, also after a restart (tools/ask.rs).
+    /// Nor is a turn the body ended itself and reported: the owner's pause (`[init:paused]`,
+    /// loop.md §3.5.1) as the last message, or a turn-ending `error` (`ends_turn`) after the last
+    /// message or result set. The task waits for the owner's next message, also after a restart.
+    /// Events the body writes after the end (`boot`, `reload`, notices, signals, other errors) do
+    /// not change that; an owner message or a steer does. A turn cut off with no end recorded stays
+    /// pending when its leaf is an owner message or a result set (a crash, a kill, a swap, a stop
+    /// that lands while tools run or at a boundary); a stop or EOF that cuts the model's reply
+    /// leaves an `aborted` assistant message last, which is not pending.
     pub fn has_pending_work(&self) -> bool {
         let (mut results, mut asked) = (false, false);
         for l in self.view.window.iter().rev() {
@@ -1390,13 +1499,38 @@ impl Context {
                     asked |= r.name == crate::tools::ask::NAME && !r.is_error;
                 }
                 _ if results => return !asked,
-                EventBody::Message(m) => return !m.is_assistant(),
+                EventBody::Message(m) => return !m.is_assistant() && !is_paused_note(m),
                 EventBody::Steer(_) => return true,
+                EventBody::Error(e) if ends_turn(e) => return false,
                 _ => {}
             }
         }
         results && !asked
     }
+}
+
+/// The tag that starts `loop::PAUSED_NOTE` (loop.md §3.5.1).
+pub const PAUSED_TAG: &str = "[init:paused]";
+
+/// The harness note an owner interrupt appends (`source:"harness"`, text `[init:paused] …`).
+fn is_paused_note(m: &MessageEv) -> bool {
+    m.source.as_deref() == Some("harness")
+        && matches!(m.content.first(), Some(Block::Text { text }) if text.starts_with(PAUSED_TAG))
+}
+
+/// The `error` the body logs when it gives up on a turn and shows the owner why (loop.md §3.6,
+/// §3.10): a provider failure it does not retry further (after its retries, or at once for a proxy
+/// error or a non-retryable status), a budget or cap refusal by the Root's proxy, a provider
+/// context overflow, a provider refusal, the length guard, a context overflow after compaction, a
+/// render failure. Not `aborted_in_retry`, an abort, not a failure. A new stream warning code
+/// (logged as `provider/<code>` in mid-turn) must not take one of these names.
+fn ends_turn(e: &ErrorEv) -> bool {
+    matches!(
+        (e.where_.as_str(), e.code.as_str()),
+        ("provider", "provider" | "budget" | "context_overflow" | "refusal")
+            | ("loop", "length_guard")
+            | ("context", "context_overflow" | "render")
+    )
 }
 
 fn user_msg(text: &str, calib: &Calib) -> Msg {
@@ -1442,4 +1576,9 @@ pub fn update_failed_from(v: &Value, text: Option<String>) -> UpdateFailedEv {
         notice_id: s("notice_id"),
         extra,
     }
+}
+
+/// A final answer: an assistant message without tool calls (gpt-oss's `drop_after_final` boundary).
+fn is_final_answer(m: &Msg) -> bool {
+    matches!(m, Msg::Assistant { blocks, .. } if !blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })))
 }

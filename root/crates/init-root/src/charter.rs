@@ -1,4 +1,4 @@
-//! R5: the charter (root/root.md §3.12): schema with every default, validation C1–C18, digest,
+//! R5: the charter (root/root.md §3.12): schema with every default, validation C1–C22, digest,
 //! published view, diff. `egress::validate_actions` (C11) and `sealed::validate` (C12) own their tables.
 //! ADR-011 (X7): the `[extend]` section and its rule C17; `check` re-validates an effective charter (grant.rs).
 
@@ -87,6 +87,28 @@ fn is_mem_cap_default(v: &i64) -> bool {
 }
 fn is_disk_floor_default(v: &i64) -> bool {
     *v == DISK_FLOOR_GIB.0
+}
+// `[keys]` (providers v2 §3.4.2, rule C19): where new credentials go, `auto`, `keychain` or `file`. Left out of the
+// effective JSON at its default, so a charter without `[keys]` keeps its digest.
+table!(KeysCfg { store: String = crate::keys::STORES[0] });
+impl KeysCfg {
+    fn is_default(&self) -> bool {
+        *self == KeysCfg::default()
+    }
+}
+// Providers v2 (§4.2, rule C21): `[meter] window` (the off-peak rule the Root may grant, §3.2.4) and `[catalog]
+// accept_unverified (CAT-11 rows enabled by the owner). Left out of the effective JSON at their defaults.
+table!(MeterCfg { window: String = "conservative" });
+table!(CatalogCfg { accept_unverified: Vec<String> = Vec::<String>::new() });
+impl MeterCfg {
+    fn is_default(&self) -> bool {
+        *self == MeterCfg::default()
+    }
+}
+impl CatalogCfg {
+    fn is_default(&self) -> bool {
+        *self == CatalogCfg::default()
+    }
 }
 table!(PanicCfg { watch_paths: Vec<String> = Vec::<String>::new(), mirror_ref: bool = false, mirror_poll_s: i64 = 300 });
 table!(Notify { cmd: Vec<String> = Vec::<String>::new() });
@@ -192,8 +214,8 @@ const ROOT_MIN: [(&str, i64); 22] = [("kernel_hello_timeout_s", 10), ("kernel_re
     ("kernel_probation_s", 300), ("safe_auto_clear_s", 3600), ("stop_grace_s", 5), ("swap_prepare_timeout_s", 60),
     ("store_keep_tuples", 2), ("kernel_lineage_per_hour", 1), ("lineage_verify_tail", 100), ("replay_frames", 100),
     ("replay_bytes", 65536), ("owner_queue_max", 10)];
-const SECTIONS: [&str; 15] = ["schema_version", "purpose", "constitution", "autonomy", "money", "quotas", "actions",
-    "sandbox", "panic", "notify", "mirror", "ladder", "sealed", "root", "extend"];
+const SECTIONS: [&str; 19] = ["schema_version", "purpose", "constitution", "autonomy", "money", "quotas", "actions",
+    "sandbox", "panic", "notify", "mirror", "ladder", "sealed", "root", "extend", "keys", "providers", "meter", "catalog"];
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Charter {
@@ -214,6 +236,16 @@ pub struct Charter {
     /// ADR-011: left out of the effective JSON at its defaults, so a charter without `[extend]` keeps its digest.
     #[serde(skip_serializing_if = "Extend::is_default")]
     pub extend: Extend,
+    #[serde(skip_serializing_if = "KeysCfg::is_default")]
+    pub keys: KeysCfg,
+    /// Providers v2 (§3.5, §4.2): the registry's `[providers.<id>]` entries, checked against the catalog (C20). Left out
+    /// of the effective JSON when empty, so a charter without them keeps its digest.
+    #[serde(skip_serializing_if = "toml::Table::is_empty")]
+    pub providers: toml::Table,
+    #[serde(skip_serializing_if = "MeterCfg::is_default")]
+    pub meter: MeterCfg,
+    #[serde(skip_serializing_if = "CatalogCfg::is_default")]
+    pub catalog: CatalogCfg,
 }
 
 /// A validation finding with its TOML key path; warnings do not make a charter invalid.
@@ -277,9 +309,16 @@ fn sect<T: DeserializeOwned + Default>(t: &toml::Table, pre: &str, k: &str, req:
 pub fn parse(src: &str, cx: &Ctx) -> Result<(Charter, String, Vec<Finding>), Vec<Finding>> {
     let t: toml::Table = toml::from_str(src).map_err(|x| vec![err("", "C1", x.to_string().trim().to_string())])?;
     let mut e: Vec<Finding> = t.keys().filter(|k| !SECTIONS.contains(&k.as_str())).map(|k| err(k, "C1", "unknown key")).collect();
-    if t.get("schema_version").and_then(toml::Value::as_integer) != Some(1) {
-        e.push(err("schema_version", "C1", "must be the integer 1"));
+    // providers v2 §3.9: schema 2 takes its model providers from [providers.<id>]; schema 1 is read as before
+    let schema = t.get("schema_version").and_then(toml::Value::as_integer).filter(|v| matches!(v, 1 | 2));
+    if schema.is_none() {
+        e.push(err("schema_version", "C1", "must be the integer 1 or 2"));
     }
+    let providers = match t.get("providers") {
+        None => toml::Table::new(),
+        Some(toml::Value::Table(p)) => p.clone(),
+        Some(_) => { e.push(err("providers", "C1", "must be a table of [providers.<id>] entries")); toml::Table::new() }
+    };
     let lt = match t.get("ladder") {
         Some(toml::Value::Table(l)) => l.clone(),
         Some(_) => { e.push(err("ladder", "C1", "must be a table")); toml::Table::new() }
@@ -288,13 +327,13 @@ pub fn parse(src: &str, cx: &Ctx) -> Result<(Charter, String, Vec<Finding>), Vec
     e.extend(lt.keys().filter(|k| !["l1", "l2", "l3", "l4"].contains(&k.as_str())).map(|k| err(&format!("ladder.{k}"), "C1", "unknown key")));
     let test_mode = t.get("root").and_then(|r| r.get("test_mode")).and_then(toml::Value::as_bool) == Some(true);
     let ch = Charter {
-        schema_version: 1,
+        schema_version: schema.unwrap_or(1),
         purpose: sect(&t, "", "purpose", true, &mut e),
         constitution: sect(&t, "", "constitution", false, &mut e),
         autonomy: sect(&t, "", "autonomy", true, &mut e),
         money: sect(&t, "", "money", false, &mut e),
         quotas: sect(&t, "", "quotas", false, &mut e),
-        actions: egress::effective_actions(t.get("actions"), test_mode, &mut e),
+        actions: egress::effective_actions_for(schema.unwrap_or(1), t.get("actions"), test_mode, &mut e),
         sandbox: sect(&t, "", "sandbox", false, &mut e),
         panic: sect(&t, "", "panic", false, &mut e),
         notify: sect(&t, "", "notify", false, &mut e),
@@ -304,6 +343,10 @@ pub fn parse(src: &str, cx: &Ctx) -> Result<(Charter, String, Vec<Finding>), Vec
         sealed: sect(&t, "", "sealed", false, &mut e),
         root: sect(&t, "", "root", false, &mut e),
         extend: sect(&t, "", "extend", false, &mut e),
+        keys: sect(&t, "", "keys", false, &mut e),
+        providers,
+        meter: sect(&t, "", "meter", false, &mut e),
+        catalog: sect(&t, "", "catalog", false, &mut e),
     };
     // the rules run on the parsed values; a table that failed C1 holds defaults, so its rule findings are dropped
     let c1: Vec<String> = e.iter().map(|f| f.key.split('.').next().unwrap_or("").to_string()).collect();
@@ -449,6 +492,42 @@ fn rules(c: &Charter, cx: &Ctx, e: &mut Vec<Finding>) {
     if !SANDBOX_MODES.contains(&c.sandbox.mode.as_str()) {
         e.push(err("sandbox.mode", "C18", "must be \"full\" or \"workspace\""));
     }
+    // C22 (providers v2 §3.4.5): a `command` provider's program is the owner's, out of the agent's reach (schema 1 and 2).
+    for (pid, cmd) in egress::commands(c, &crate::catalog::active(cx.root_home).0.cat) {
+        let key = if c.providers.contains_key(&pid) { format!("providers.{pid}.command") } else { format!("actions.providers.providers.{pid}.command") };
+        if let Err(m) = cmd.check(cx.home, cx.init_home, cx.root_home) {
+            e.push(err(&key, "C22", m));
+        } else if c.sandbox.allow_full {
+            e.push(warn(&key, "C22", "with full access (sandbox.allow_full) the agent can write most of your files: whatever the program reads \
+                from them (its configuration, plugins, profiles, a script it runs) could be changed to run the agent's code outside the sandbox; \
+                prefer a native auth kind".into()));
+        }
+    }
+    // PV-20 S2: with full access the agent may hold a local server's port, so the egress never sends that server's key
+    if c.sandbox.allow_full {
+        for pid in egress::keyed_locals(c, &crate::catalog::active(cx.root_home).0.cat) {
+            e.push(warn(&format!("providers.{pid}.auth"), "C20", "a local server's key is not sent while sandbox.allow_full is on (the agent could listen \
+                on the server's port while it is down and receive the key): its requests are refused; run the server without a key, or set \
+                sandbox.allow_full = false".into()));
+        }
+    }
+    // C19 (providers v2 §3.4.2): where new credentials go.
+    if !crate::keys::STORES.contains(&c.keys.store.as_str()) {
+        e.push(err("keys.store", "C19", "must be \"auto\", \"keychain\" or \"file\""));
+    }
+    // C20 (providers v2 §3.5, §4.2): the registry entries against the active catalog (ROOT_HOME/catalog, else built in);
+    // a schema-1 charter without them reads no catalog, so its checks cost what they did
+    if c.schema_version == 2 || !c.providers.is_empty() {
+        e.extend(egress::check_providers(c, &crate::catalog::active(cx.root_home).0.cat));
+    }
+    // C21: the meter's window rule and the unverified rows the owner enables (`<provider>/<model>` or `<provider>/*`).
+    if !["conservative", "peak"].contains(&c.meter.window.as_str()) {
+        e.push(err("meter.window", "C21", "must be \"conservative\" or \"peak\""));
+    }
+    if c.catalog.accept_unverified.iter().any(|a| !a.split_once('/').is_some_and(|(p, m)| crate::providers::provider_id_ok(p) && !m.is_empty() && m.len() <= 128
+        && m.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:@/+-*".contains(&b)))) {
+        e.push(err("catalog.accept_unverified", "C21", "entries are \"<provider>/<model>\" or \"<provider>/*\""));
+    }
     // C15 (ADR-009): read_deny entries; a deny on a missing path still blocks its creation, so none need exist.
     if c.sandbox.read_deny.len() > init_sandbox_profiles::access::MAX_CHARTER_DENY {
         e.push(err("sandbox.read_deny", "C15", "at most 32 entries"));
@@ -534,6 +613,12 @@ pub fn view(c: &Charter, digest: &str) -> Value {
     v["constitution"] = json!({"sha256": format!("sha256:{}", sha256_hex(c.constitution.text.as_bytes()))});
     v["actions"] = c.actions.iter().map(|(k, t)| (k.clone(), json!({"kind": t.get("kind").and_then(|x| x.as_str()),
         "min_level": t.get("min_level").and_then(|x| x.as_integer())}))).collect::<serde_json::Map<_, _>>().into();
+    // providers v2 §4.3: ids, kinds, model ids and their levels; params, endpoints, auth and prices stay in the Root
+    if !c.providers.is_empty() {
+        v["providers"] = c.providers.iter().map(|(id, p)| (id.clone(), json!({"kind": p.get("kind").and_then(|x| x.as_str()).unwrap_or("catalog"),
+            "models": p.get("models").and_then(|m| m.as_table()).map(|m| m.iter().map(|(k, x)| (k.clone(), json!(x.as_integer()
+                .or_else(|| x.get("min_level").and_then(|l| l.as_integer()))))).collect::<serde_json::Map<_, _>>())}))).collect::<serde_json::Map<_, _>>().into();
+    }
     v["charter_sha256"] = json!(digest);
     v["supported_max_level"] = json!(ledger::SUPPORTED_MAX_LEVEL);
     v
@@ -616,7 +701,7 @@ mod tests {
     fn each_rule_reports_its_key_path() {
         let t = valid_template();
         let cases: Vec<(String, &str, &str)> = vec![
-            (t.replace("schema_version = 1", "schema_version = 2"), "schema_version", "C1"),
+            (t.replace("schema_version = 1", "schema_version = 3"), "schema_version", "C1"),
             (format!("{t}\n[bogus]\nx = 1\n"), "bogus", "C1"),
             (t.replace("max_instances = 12", "max_instances = 12\nmax_instancez = 3"), "quotas.max_instancez", "C1"),
             (t.replace("[autonomy]\nmax_level = 4", "[autonomy]"), "autonomy.max_level", "C1"),
@@ -650,6 +735,8 @@ mod tests {
             (t.replace("read_home = true", "read_home = 1"), "sandbox", "C1"),
             (t.replace("mode = \"full\"", "mode = \"open\""), "sandbox.mode", "C18"),
             (t.replace("mode = \"full\"", "mode = \"Full\""), "sandbox.mode", "C18"),
+            (format!("{t}\n[keys]\nstore = \"vault\"\n"), "keys.store", "C19"),
+            (format!("{t}\n[keys]\nstore = \"file\"\nbackend = \"x\"\n"), "keys.backend", "C1"),
             (t.replace("read_deny = []", "read_deny = []\nmem_cap_mib = 511"), "sandbox.mem_cap_mib", "C16"),
             (t.replace("read_deny = []", "read_deny = []\nmem_cap_mib = 65537"), "sandbox.mem_cap_mib", "C16"),
             (t.replace("read_deny = []", "read_deny = []\nmem_cap_mib = \"4G\""), "sandbox", "C1"),
@@ -687,6 +774,11 @@ mod tests {
         let (w, dw, _) = check(&t.replace("mode = \"full\"", "mode = \"workspace\"")).unwrap();
         assert_eq!((w.sandbox.mode.as_str(), effective(&w)["sandbox"]["mode"].as_str()), ("workspace", Some("workspace")));
         assert_ne!(dw, d);
+        // providers v2 (C19): `[keys]` at its default keeps the digest too; another store changes it
+        assert_eq!(check(&format!("{t}\n[keys]\nstore = \"auto\"\n")).unwrap().1, d);
+        let (k, dk, _) = check(&format!("{t}\n[keys]\nstore = \"keychain\"\n")).unwrap();
+        assert_eq!((k.keys.store.as_str(), effective(&k)["keys"]["store"].as_str()), ("keychain", Some("keychain")));
+        assert_ne!(dk, d);
     }
 
     /// MEM-RUNAWAY (C16): `sandbox.mem_cap_mib` 512–65536 (default 4096) and `sandbox.disk_floor_gib` 1–1024 (default 5);

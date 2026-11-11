@@ -1,6 +1,7 @@
 //! The terminal (docs/tui.md §3.4, §3.7, §5): raw mode, the keyboard flags, bracketed paste, the
 //! alternate screen for the transcript view, and the restore on every exit path (normal exit,
-//! signals and panics). Styles reach the terminal only through the crossterm commands built here.
+//! signals and panics), each within a bound (`exit_within`). Styles reach the terminal only through
+//! the crossterm commands built here.
 
 use crate::render::palette::{self, Bg, Paint, Palette, Tier};
 use crate::render::{Line, Style};
@@ -10,9 +11,14 @@ use crossterm::style::{Attribute, Print, ResetColor, SetAttribute, SetBackground
 use crossterm::terminal::{self, EndSynchronizedUpdate, LeaveAlternateScreen};
 use crossterm::{QueueableCommand, execute};
 use std::io::{self, Write};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// v0.6.0 (U1): how long a quit (a key, SIGTERM, SIGHUP) may take before `exit_now` ends the process.
+pub const QUIT_GRACE: Duration = Duration::from_millis(1500);
+/// The same once the terminal is gone: there is nothing left to restore, only `detach` to send.
+pub const GONE_GRACE: Duration = Duration::from_millis(250);
 
 static RAW: AtomicBool = AtomicBool::new(false);
 static KBD: AtomicBool = AtomicBool::new(false);
@@ -72,9 +78,91 @@ pub fn restore() {
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         restore();
-        eprintln!("\ninit-tui: internal error: {info}");
+        // not `eprintln!`, which panics (here: aborts) when stderr is a terminal that is gone
+        let _ = writeln!(io::stderr(), "\ninit-tui: internal error: {info}");
         std::process::exit(101);
     }));
+}
+
+/// What `wait_tty` saw on the terminal.
+#[derive(Debug, PartialEq)]
+pub enum Tty {
+    /// Input is waiting to be read.
+    Input,
+    /// Nothing within the timeout.
+    Quiet,
+    /// Hung up (macOS: the terminal closed its side, `POLLHUP`; reads give 0) or revoked (the session
+    /// leader exited, `POLLNVAL`; reads give EIO).
+    Gone,
+}
+
+/// v0.6.0 (U1): waits up to `timeout` for input on the terminal (stdin) without reading it. crossterm
+/// 0.29's reader never returns from a terminal that is gone: its read loop retries a read that gives 0
+/// or EIO for ever, with its event lock held (vendor/crossterm src/event/source/unix/mio.rs
+/// `try_read`). So the input thread waits here, and hands crossterm only a terminal that is still
+/// there; `spawn_watch` asks the same every 100 ms.
+pub fn wait_tty(timeout: Duration) -> Tty {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let stdin = io::stdin();
+    let ts = Timespec { tv_sec: timeout.as_secs() as _, tv_nsec: timeout.subsec_nanos() as _ };
+    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+    match poll(&mut fds, Some(&ts)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => Tty::Quiet,
+        Ok(_) if fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) => Tty::Gone,
+        Ok(_) => Tty::Input,
+        Err(_) => {
+            std::thread::sleep(timeout); // never a busy loop
+            Tty::Quiet
+        }
+    }
+}
+
+/// v0.6.0 (U1): the bound on every way out. Once a quit is under way, the process ends with `code`
+/// within `d` even if a thread is stuck (in crossterm's reader, or writing to a terminal that does not
+/// read): then `exit_now`. Called again, the earlier deadline wins, at once (SIGTERM's, then the
+/// terminal gone). A timer thread, started once.
+pub fn exit_within(d: Duration, code: i32) {
+    static DEADLINE: Mutex<Option<(Instant, i32)>> = Mutex::new(None);
+    static MOVED: Condvar = Condvar::new();
+    let at = Instant::now() + d;
+    let mut g = DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
+    let first = g.is_none();
+    if g.is_none_or(|(t, _)| at < t) {
+        *g = Some((at, code));
+        MOVED.notify_all();
+    }
+    drop(g);
+    if first {
+        std::thread::spawn(|| {
+            let mut g = DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let Some((at, code)) = *g else { return };
+                let left = at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    drop(g);
+                    exit_now(code);
+                }
+                g = MOVED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        });
+    }
+}
+
+/// Ends the process now, the terminal restored as far as that cannot wait on a stuck thread:
+/// `restore` writes through std's stdout, whose lock a thread blocked in a write holds, so it gets
+/// 300 ms in a thread of its own; then the terminal modes go back without the writes.
+pub fn exit_now(code: i32) -> ! {
+    if RAW.load(Ordering::SeqCst) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            restore();
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(Duration::from_millis(300)).is_err() && RAW.swap(false, Ordering::SeqCst) {
+            let _ = terminal::disable_raw_mode();
+        }
+    }
+    std::process::exit(code)
 }
 
 /// Sets the palette for every later write (once; later calls are ignored).

@@ -31,7 +31,9 @@ fn formed(recs: &[Value], id: &str) -> u64 {
 /// (`already`, `behind`, `open_group`), which the `audit` record names as `lkg_cas`.
 /// v0.5.3 (V1): also refused when `tc` is no longer `current` (`not_current`: the sentinel or the owner rolled it back,
 /// or a newer tuple replaced it, while the audit ran) or when a change group that admitted `tc` closed `rolled_back` or
-/// `collateral` (`rolled_back`). These two refusals also keep `audited` where it was ([`marks_audited`]).
+/// `collateral` (`rolled_back`). v0.6.0 (lane E2): and while the owner's gated `/rollback` waits for the zone to restart
+/// on its target (`owner_rollback`; tuple.rs `owner_rollback_pending`): `tc` is then the kept change the owner is undoing.
+/// These three refusals also keep `audited` where it was ([`marks_audited`]).
 fn lkg_cas(recs: &[Value], tc: &str, current: Option<&str>, lkg: Option<&str>) -> &'static str {
     let (mut open, mut undone) = (std::collections::BTreeMap::<u64, bool>::new(), false); // group → one of its changes admitted `tc`
     for r in recs.iter().filter(|r| r["by"] == "root") {
@@ -45,6 +47,7 @@ fn lkg_cas(recs: &[Value], tc: &str, current: Option<&str>, lkg: Option<&str>) -
         }
     }
     match lkg {
+        _ if crate::tuple::owner_rollback_pending(recs) => "owner_rollback",
         _ if current != Some(tc) => "not_current",
         _ if undone => "rolled_back",
         Some(lk) if lk == tc => "already",
@@ -57,7 +60,7 @@ fn lkg_cas(recs: &[Value], tc: &str, current: Option<&str>, lkg: Option<&str>) -
 /// V1: whether a complete audit with no regression may record `tc` as `audited`: not when the `lkg` compare-and-set found
 /// it rolled back or no longer current, since audited-good is where a demotion rolls back to.
 fn marks_audited(cas: &str) -> bool {
-    !matches!(cas, "not_current" | "rolled_back")
+    !matches!(cas, "not_current" | "rolled_back" | "owner_rollback" | "probation")
 }
 
 fn pm(x: f64) -> i64 {
@@ -138,14 +141,21 @@ pub fn audit(root: &Root, reason: &str) -> Result<Value, String> {
     let st = json!({"at": rfc3339(now_ms()), "cursor": (cursor + n) % total, "delta_permille": pm(delta),
         "double": underpowered, "n": k, "repeats": r, "s1": state["s1"], "v": 1}); // `s1`: M7 calibration's δ_S
     let _ = write_atomic(&state_p, format!("{}\n", icj(&st).unwrap_or_default()).as_bytes(), 0o600);
-    // `audit`, `audited` and the `lkg` compare-and-set under one lineage lock, so nothing moves `lkg` in between (INV-5)
-    let mut data = data;
+    let recs = conclude(root, &env.rh, &tc, data, complete && !regression)?;
+    Ok(json!({"audit": recs[0]["data"], "seq": recs[0]["seq"]}))
+}
+
+/// The audit's records: `audit`, then for a complete clean audit (`ok`) `audited` and the `lkg` compare-and-set, under one
+/// lineage lock, so nothing moves `lkg` in between (INV-5). Returns them, `audit` first.
+pub(crate) fn conclude(root: &Root, rh: &std::path::Path, tc: &str, mut data: Value, ok: bool) -> Result<Vec<Value>, String> {
     let mut lg = lock(&root.lin);
-    let ok = complete && !regression;
     if ok {
-        let recs = crate::lineage::records(&env.rh).map_err(|e| format!("lineage: {e}"))?;
-        let ptrs = lock(&root.sup.ptrs).clone();
-        data["lkg_cas"] = json!(lkg_cas(&recs, &tc, ptrs.current.as_deref(), ptrs.lkg.as_deref()));
+        let recs = crate::lineage::records(rh).map_err(|e| format!("lineage: {e}"))?;
+        let core = lock(&root.sup.ptrs);
+        // v0.6.0 (INV-12): never onto a swap's candidate in probation, an owner upgrade's included (ptr.rs)
+        let cas = if core.swap().is_some_and(|s| s.tuple == tc) { "probation" } else { lkg_cas(&recs, tc, core.current.as_deref(), core.lkg.as_deref()) };
+        drop(core);
+        data["lkg_cas"] = json!(cas);
     }
     let lin = |e: std::io::Error| format!("lineage: {e}");
     let mut recs = vec![root.append_locked(&mut lg, "root", "audit", data.clone()).map_err(lin)?];
@@ -157,7 +167,7 @@ pub fn audit(root: &Root, reason: &str) -> Result<Value, String> {
     }
     drop(lg);
     recs.iter().for_each(|r| root.after(r));
-    Ok(json!({"audit": data, "seq": recs[0]["seq"]}))
+    Ok(recs)
 }
 
 #[cfg(test)]
@@ -208,5 +218,19 @@ mod tests {
         recs[4]["data"]["outcome"] = json!("clean");
         assert_eq!(lkg_cas(&recs[..5], "tB", Some("tB"), Some("tA")), "moved");
         assert!(["moved", "already", "behind", "open_group"].iter().all(|c| marks_audited(c)));
+    }
+
+    /// E2 (props/ptr_sm.rs, fails before v0.6.0): an audit of the newest kept change that ends while the owner's gated
+    /// `/rollback` of that change waits for its restart neither moves `lkg` back onto it nor marks it audited-good.
+    #[test]
+    fn the_audit_never_undoes_the_owners_rollback() {
+        let r = |seq: u64, kind: &str, data: Value| json!({"by": "root", "data": data, "kind": kind, "seq": seq});
+        let mut recs = vec![r(1, "tuple", json!({"id": "tG"})), r(2, "lkg", json!({"tuple": "tG"})), r(3, "tuple", json!({"id": "tA"})),
+            r(4, "lkg", json!({"tuple": "tA"})), r(5, "lkg", json!({"reason": "owner_rollback", "tuple": "tG", "undo": "tA"}))];
+        let cas = lkg_cas(&recs, "tA", Some("tA"), Some("tG"));
+        assert_eq!(cas, "owner_rollback");
+        assert!(!marks_audited(cas));
+        recs.push(r(6, "rollback", json!({"from": "tA", "target": "parent", "to": "tG"})));
+        assert_eq!(lkg_cas(&recs, "tA", Some("tG"), Some("tG")), "not_current", "after the restart");
     }
 }

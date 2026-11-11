@@ -1,0 +1,1882 @@
+{
+ "access": [
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:35:37Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:35:52Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:35:55Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:36:00Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:36:05Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:36:20Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:36:25Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:36:30Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:36:33Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:36:46Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:36:50Z"
+  },
+  {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:36:54Z"
+  }
+ ],
+ "balance_reconciliation": "not run: v0.6.0 has no owner-facing route for user/balance",
+ "bounds": {
+  "body_test_mode": {
+   "INIT_TEST_MAX_TOKENS": 2048,
+   "L4": 64
+  },
+  "goal_usd": "0.40",
+  "kernel": {
+   "max_request_bytes": 64000
+  },
+  "root": {
+   "bytes_per_day": 6000000,
+   "requests_per_day": 48
+  },
+  "watchdog_musd": [
+   250000,
+   400000
+  ]
+ },
+ "bundle": "init-v0.6.0-preview-macos-arm64.tar.gz",
+ "bundle_sha256": "79b076ff8da63bf8c7072d340dd49c375fafed697057c9ea73a3b614c7b9a220",
+ "carriers": {
+  "chat_completions": {
+   "event_types": [],
+   "reasoning_fields": [
+    "reasoning_content"
+   ]
+  },
+  "messages": {
+   "event_types": [
+    "content_block_delta",
+    "content_block_start",
+    "content_block_stop",
+    "message_delta",
+    "message_start",
+    "message_stop",
+    "ping"
+   ],
+   "reasoning_fields": [
+    "signature",
+    "thinking"
+   ]
+  },
+  "responses": {
+   "event_types": [
+    "response.completed",
+    "response.content_part.added",
+    "response.content_part.done",
+    "response.created",
+    "response.function_call_arguments.delta",
+    "response.function_call_arguments.done",
+    "response.in_progress",
+    "response.incomplete",
+    "response.output_item.added",
+    "response.output_item.done",
+    "response.output_text.delta",
+    "response.output_text.done",
+    "response.reasoning_text.delta",
+    "response.reasoning_text.done"
+   ],
+   "reasoning_fields": [
+    "encrypted_content",
+    "reasoning",
+    "reasoning_text"
+   ]
+  }
+ },
+ "checks": [
+  {
+   "apis": [
+    "chat_completions"
+   ],
+   "attempt": 1,
+   "check": "L1",
+   "cost_musd": 404,
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "pv19 one two three",
+   "requests": 1,
+   "routes": [
+    "POST chat/completions"
+   ],
+   "settled_musd": 404,
+   "statuses": [
+    200
+   ],
+   "surface": "chat_completions",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 5504,
+     "input": 7487,
+     "output": 150
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "chat_completions"
+   ],
+   "attempt": 1,
+   "check": "L2",
+   "cost_musd": 459,
+   "digest_expected": "ca2e78b5d219",
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "ca2e78b5d219",
+   "requests": 5,
+   "routes": [
+    "POST chat/completions"
+   ],
+   "settled_musd": 459,
+   "statuses": [
+    200,
+    200,
+    200,
+    200,
+    200
+   ],
+   "surface": "chat_completions",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 7552,
+     "input": 7827,
+     "output": 70
+    },
+    {
+     "cache_read": 7808,
+     "input": 7986,
+     "output": 85
+    },
+    {
+     "cache_read": 7936,
+     "input": 8160,
+     "output": 65
+    },
+    {
+     "cache_read": 8064,
+     "input": 8314,
+     "output": 65
+    },
+    {
+     "cache_read": 8320,
+     "input": 8468,
+     "output": 9
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "chat_completions"
+   ],
+   "attempt": 1,
+   "cache_read": 8320,
+   "check": "L3",
+   "cost_musd": 59,
+   "cost_vs_list": [
+    59,
+    59
+   ],
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "ca2e78b5d219",
+   "requests": 1,
+   "routes": [
+    "POST chat/completions"
+   ],
+   "settled_musd": 59,
+   "statuses": [
+    200
+   ],
+   "surface": "chat_completions",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 8320,
+     "input": 8506,
+     "output": 9
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "chat_completions"
+   ],
+   "attempt": 1,
+   "check": "L5",
+   "cost_musd": 237,
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "mask_events": [
+    {
+     "cause": "forced",
+     "n": 1,
+     "round_closed": null
+    }
+   ],
+   "pass": true,
+   "reply": "done",
+   "requests": 2,
+   "routes": [
+    "POST chat/completions"
+   ],
+   "settled_musd": 237,
+   "statuses": [
+    200,
+    200
+   ],
+   "surface": "chat_completions",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 8448,
+     "input": 9171,
+     "output": 63
+    },
+    {
+     "cache_read": 9088,
+     "input": 9330,
+     "output": 2
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "chat_completions"
+   ],
+   "attempt": 1,
+   "check": "L4",
+   "cost_musd": 11061,
+   "display_errors": [],
+   "held_musd": 10881,
+   "idle": true,
+   "ledger_finish": "length",
+   "note": "interrupted after the first max_tokens stop; the body's length guard (loop.md \u00a73.10, 3 strikes, next request max_tokens x2) would otherwise continue",
+   "output_tokens": 64,
+   "pass": true,
+   "reply": "1. aardvark\n2. albatross\n3. alligator\n4. alpaca\n5. anaconda\n6. antelope\n7. armadillo\n8. baboon\n9. badger\n10. barnacle",
+   "requests": 2,
+   "routes": [
+    "POST chat/completions"
+   ],
+   "settled_musd": 180,
+   "statuses": [
+    200,
+    200
+   ],
+   "stop_reason": "max_tokens",
+   "surface": "chat_completions",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 9216,
+     "input": 9974,
+     "output": 64
+    },
+    null
+   ],
+   "windows": [
+    "offpeak",
+    "peak"
+   ]
+  },
+  {
+   "apis": [
+    "chat_completions"
+   ],
+   "attempt": 1,
+   "bad_cost_musd": [],
+   "bad_requests": 0,
+   "check": "L6",
+   "corrupted_request": 2,
+   "cost_musd": 685,
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "kernel_retries": [
+    0,
+    0
+   ],
+   "note": "Chat Completions: request 2 (inside the tool round) is corrupted; the body's DeepSeek fallback re-sends once with empty reasoning_content (then flattens)",
+   "pass": false,
+   "provider_errors": [],
+   "reply": "done",
+   "requests": 2,
+   "routes": [
+    "POST chat/completions"
+   ],
+   "settled_musd": 685,
+   "statuses": [
+    200,
+    200
+   ],
+   "surface": "chat_completions",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 9984,
+     "input": 10859,
+     "output": 68
+    },
+    {
+     "cache_read": 7936,
+     "input": 10977,
+     "output": 2
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "messages"
+   ],
+   "attempt": 1,
+   "check": "L7",
+   "cost_musd": 940,
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "The bash commands printed the sha256-derived chain f39f66efca4b \u2192 84b67e0b87dc \u2192 8c675e0fc47d \u2192 ca2e78b5d219, plus the literal strings pv19-l5-1f2ec0a3b3fe and pv19-l6-1f2ec0a3b3fe.",
+   "requests": 1,
+   "routes": [
+    "POST anthropic/v1/messages"
+   ],
+   "session_after": "20261110-203533-79a5c2",
+   "session_before": "20261110-203533-79a5c2",
+   "sessions": [
+    "20261110-203533-79a5c2"
+   ],
+   "settled_musd": 940,
+   "statuses": [
+    200
+   ],
+   "surface": "messages",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 5632,
+     "input": 11438,
+     "output": 86
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "messages"
+   ],
+   "attempt": 1,
+   "check": "L1",
+   "cost_musd": 132,
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "pv19 one two three",
+   "requests": 1,
+   "routes": [
+    "POST anthropic/v1/messages"
+   ],
+   "settled_musd": 132,
+   "statuses": [
+    200
+   ],
+   "surface": "messages",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 5504,
+     "input": 5710,
+     "output": 140
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "messages"
+   ],
+   "attempt": 1,
+   "check": "L2",
+   "cost_musd": 432,
+   "digest_expected": "ca2e78b5d219",
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "ca2e78b5d219",
+   "requests": 5,
+   "routes": [
+    "POST anthropic/v1/messages"
+   ],
+   "settled_musd": 432,
+   "statuses": [
+    200,
+    200,
+    200,
+    200,
+    200
+   ],
+   "surface": "messages",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 5760,
+     "input": 6040,
+     "output": 70
+    },
+    {
+     "cache_read": 6016,
+     "input": 6199,
+     "output": 64
+    },
+    {
+     "cache_read": 6144,
+     "input": 6352,
+     "output": 65
+    },
+    {
+     "cache_read": 6272,
+     "input": 6506,
+     "output": 65
+    },
+    {
+     "cache_read": 6400,
+     "input": 6660,
+     "output": 9
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "messages"
+   ],
+   "attempt": 1,
+   "cache_read": 6528,
+   "check": "L3",
+   "cost_musd": 61,
+   "cost_vs_list": [
+    61,
+    61
+   ],
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "ca2e78b5d219",
+   "requests": 1,
+   "routes": [
+    "POST anthropic/v1/messages"
+   ],
+   "settled_musd": 61,
+   "statuses": [
+    200
+   ],
+   "surface": "messages",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 6528,
+     "input": 6698,
+     "output": 25
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "messages"
+   ],
+   "attempt": 1,
+   "check": "L5",
+   "cost_musd": 219,
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "mask_events": [
+    {
+     "cause": "forced",
+     "n": 1,
+     "round_closed": null
+    }
+   ],
+   "pass": true,
+   "reply": "done",
+   "requests": 2,
+   "routes": [
+    "POST anthropic/v1/messages"
+   ],
+   "settled_musd": 219,
+   "statuses": [
+    200,
+    200
+   ],
+   "surface": "messages",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 6656,
+     "input": 7378,
+     "output": 53
+    },
+    {
+     "cache_read": 7296,
+     "input": 7527,
+     "output": 2
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "messages"
+   ],
+   "attempt": 1,
+   "check": "L4",
+   "cost_musd": 266,
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "ledger_finish": "length",
+   "note": "interrupted after the first max_tokens stop; the body's length guard (loop.md \u00a73.10, 3 strikes, next request max_tokens x2) would otherwise continue",
+   "output_tokens": 64,
+   "pass": true,
+   "reply": "",
+   "requests": 2,
+   "routes": [
+    "POST anthropic/v1/messages"
+   ],
+   "settled_musd": 173,
+   "statuses": [
+    200,
+    200
+   ],
+   "stop_reason": "max_tokens",
+   "surface": "messages",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 7424,
+     "input": 8168,
+     "output": 64
+    },
+    {
+     "cache_read": 8064,
+     "input": 8266,
+     "output": 0,
+     "partial": true
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [],
+   "attempt": 1,
+   "bad_cost_musd": [
+    0
+   ],
+   "bad_requests": 1,
+   "check": "L6",
+   "corrupted_request": 1,
+   "cost_musd": 0,
+   "display_errors": [
+    "model request failed: HTTP 422 invalid_request: Failed to deserialize the JSON body into the target type: messages: invalid type: string \"pv19 L6: messages must be an array\", expected a sequence at line 1 column 66 (request_id: 451fa4fe-54bb-4a04-a925-93bd1fe4e07b)"
+   ],
+   "held_musd": 0,
+   "idle": true,
+   "kernel_retries": [
+    0
+   ],
+   "pass": true,
+   "provider_errors": [
+    {
+     "code": "provider",
+     "data": {
+      "attempts": 1,
+      "kind": "invalid_request",
+      "request_id": "01a1c72d345a0000"
+     },
+     "message": "HTTP 422 invalid_request: Failed to deserialize the JSON body into the target type: messages: invalid type: string \"pv19 L6: messages must be an array\", expected a sequence at line 1 column 66 (request_id: 451fa4fe-54bb-4a04-a925-93bd1fe4e07b)"
+    }
+   ],
+   "reply": "",
+   "requests": 1,
+   "routes": [
+    "POST anthropic/v1/messages"
+   ],
+   "settled_musd": 0,
+   "statuses": [
+    422
+   ],
+   "surface": "messages",
+   "tokens_agree": false,
+   "usage": [
+    null
+   ],
+   "windows": [
+    "peak"
+   ]
+  },
+  {
+   "apis": [
+    "responses"
+   ],
+   "attempt": 1,
+   "check": "L1",
+   "cost_musd": 79,
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "pv19 one two three",
+   "requests": 1,
+   "routes": [
+    "POST responses"
+   ],
+   "settled_musd": 79,
+   "statuses": [
+    200
+   ],
+   "surface": "responses",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 5504,
+     "input": 5711,
+     "output": 51
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "responses"
+   ],
+   "attempt": 1,
+   "check": "L2",
+   "cost_musd": 420,
+   "digest_expected": "ca2e78b5d219",
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "ca2e78b5d219",
+   "requests": 5,
+   "routes": [
+    "POST responses"
+   ],
+   "settled_musd": 420,
+   "statuses": [
+    200,
+    200,
+    200,
+    200,
+    200
+   ],
+   "surface": "responses",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 5760,
+     "input": 5952,
+     "output": 78
+    },
+    {
+     "cache_read": 5888,
+     "input": 6120,
+     "output": 86
+    },
+    {
+     "cache_read": 6144,
+     "input": 6296,
+     "output": 65
+    },
+    {
+     "cache_read": 6272,
+     "input": 6451,
+     "output": 65
+    },
+    {
+     "cache_read": 6400,
+     "input": 6606,
+     "output": 9
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "responses"
+   ],
+   "attempt": 1,
+   "cache_read": 6400,
+   "check": "L3",
+   "cost_musd": 62,
+   "cost_vs_list": [
+    62,
+    62
+   ],
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "pass": true,
+   "reply": "ca2e78b5d219",
+   "requests": 1,
+   "routes": [
+    "POST responses"
+   ],
+   "settled_musd": 62,
+   "statuses": [
+    200
+   ],
+   "surface": "responses",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 6400,
+     "input": 6644,
+     "output": 9
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "responses"
+   ],
+   "attempt": 1,
+   "check": "L5",
+   "cost_musd": 217,
+   "display_errors": [],
+   "held_musd": 0,
+   "idle": true,
+   "mask_events": [
+    {
+     "cause": "forced",
+     "n": 1,
+     "round_closed": null
+    }
+   ],
+   "pass": true,
+   "reply": "done",
+   "requests": 2,
+   "routes": [
+    "POST responses"
+   ],
+   "settled_musd": 217,
+   "statuses": [
+    200,
+    200
+   ],
+   "surface": "responses",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 6528,
+     "input": 7308,
+     "output": 53
+    },
+    {
+     "cache_read": 7296,
+     "input": 7458,
+     "output": 2
+    }
+   ],
+   "windows": [
+    "offpeak"
+   ]
+  },
+  {
+   "apis": [
+    "responses"
+   ],
+   "attempt": 1,
+   "check": "L4",
+   "cost_musd": 9666,
+   "display_errors": [],
+   "held_musd": 9504,
+   "idle": true,
+   "ledger_finish": "length",
+   "note": "interrupted after the first max_tokens stop; the body's length guard (loop.md \u00a73.10, 3 strikes, next request max_tokens x2) would otherwise continue",
+   "output_tokens": 64,
+   "pass": true,
+   "reply": "",
+   "requests": 2,
+   "routes": [
+    "POST responses"
+   ],
+   "settled_musd": 162,
+   "statuses": [
+    200,
+    200
+   ],
+   "stop_reason": "max_tokens",
+   "surface": "responses",
+   "tokens_agree": true,
+   "usage": [
+    {
+     "cache_read": 7424,
+     "input": 8099,
+     "output": 64
+    },
+    null
+   ],
+   "windows": [
+    "offpeak",
+    "peak"
+   ]
+  },
+  {
+   "apis": [],
+   "attempt": 1,
+   "bad_cost_musd": [
+    0
+   ],
+   "bad_requests": 1,
+   "check": "L6",
+   "corrupted_request": 1,
+   "cost_musd": 0,
+   "display_errors": [
+    "model request failed: HTTP 422 invalid_request: Failed to deserialize the JSON body into the target type: input: input should be a string or a list of input items at line 1 column 11 (request_id: dd89d9c6-b13e-42c2-ba64-be44703ad878)"
+   ],
+   "held_musd": 0,
+   "idle": true,
+   "kernel_retries": [
+    0
+   ],
+   "pass": true,
+   "provider_errors": [
+    {
+     "code": "provider",
+     "data": {
+      "attempts": 1,
+      "kind": "invalid_request",
+      "request_id": "01a1c72d8f170000"
+     },
+     "message": "HTTP 422 invalid_request: Failed to deserialize the JSON body into the target type: input: input should be a string or a list of input items at line 1 column 11 (request_id: dd89d9c6-b13e-42c2-ba64-be44703ad878)"
+    }
+   ],
+   "reply": "",
+   "requests": 1,
+   "routes": [
+    "POST responses"
+   ],
+   "settled_musd": 0,
+   "statuses": [
+    422
+   ],
+   "surface": "responses",
+   "tokens_agree": false,
+   "usage": [
+    null
+   ],
+   "windows": [
+    "peak"
+   ]
+  }
+ ],
+ "gate": "PV-19 (providers-v2 \u00a73.10.1)",
+ "guard": {
+  "access": {
+   "access": {
+    "access": "workspace_only",
+    "allow_full": false,
+    "full": false,
+    "mode": "workspace",
+    "read_home": false,
+    "restart_pending": false,
+    "snapshot": {
+     "at": "2026-11-10T20:35:34.668Z",
+     "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "groups": 1,
+     "id": "20261110T203534.668Z-project",
+     "reason": "session",
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "workspace": "/Users/quanduong/init-pv19-live/project"
+   },
+   "t_utc": "2026-11-10T20:35:34Z"
+  },
+  "classes": [
+   {
+    "bytes_limit": 6000000,
+    "bytes_today": 0,
+    "enabled": true,
+    "id": "providers",
+    "kind": "model",
+    "min_level": 0,
+    "rate_limit": 600,
+    "rate_tokens": 600,
+    "requests_limit": 48,
+    "requests_today": 0
+   }
+  ],
+  "kernel_sandbox": "toolchain = \"/private/tmp/pv19/i/kernel\"\ndeveloper_dir = \"/Library/Developer/CommandLineTools\"\n\n",
+  "problems": [],
+  "workspace": "/Users/quanduong/init-pv19-live/project"
+ },
+ "key_files": [
+  "r/keys/providers/deepseek"
+ ],
+ "missing_checks": [],
+ "mode": "live",
+ "post_checks": {
+  "key_not_in_outputs": true,
+  "owner_state_unchanged": true
+ },
+ "request_counts": [
+  {
+   "check": "L1",
+   "expected": 1,
+   "off": false,
+   "requests": 1,
+   "surface": "chat_completions"
+  },
+  {
+   "check": "L2",
+   "expected": 5,
+   "off": false,
+   "requests": 5,
+   "surface": "chat_completions"
+  },
+  {
+   "check": "L3",
+   "expected": 1,
+   "off": false,
+   "requests": 1,
+   "surface": "chat_completions"
+  },
+  {
+   "check": "L5",
+   "expected": 2,
+   "off": false,
+   "requests": 2,
+   "surface": "chat_completions"
+  },
+  {
+   "check": "L4",
+   "expected": null,
+   "off": false,
+   "requests": 2,
+   "surface": "chat_completions"
+  },
+  {
+   "check": "L6",
+   "expected": null,
+   "off": false,
+   "requests": 2,
+   "surface": "chat_completions"
+  },
+  {
+   "check": "L7",
+   "expected": 1,
+   "off": false,
+   "requests": 1,
+   "surface": "messages"
+  },
+  {
+   "check": "L1",
+   "expected": 1,
+   "off": false,
+   "requests": 1,
+   "surface": "messages"
+  },
+  {
+   "check": "L2",
+   "expected": 5,
+   "off": false,
+   "requests": 5,
+   "surface": "messages"
+  },
+  {
+   "check": "L3",
+   "expected": 1,
+   "off": false,
+   "requests": 1,
+   "surface": "messages"
+  },
+  {
+   "check": "L5",
+   "expected": 2,
+   "off": false,
+   "requests": 2,
+   "surface": "messages"
+  },
+  {
+   "check": "L4",
+   "expected": null,
+   "off": false,
+   "requests": 2,
+   "surface": "messages"
+  },
+  {
+   "check": "L6",
+   "expected": 1,
+   "off": false,
+   "requests": 1,
+   "surface": "messages"
+  },
+  {
+   "check": "L1",
+   "expected": 1,
+   "off": false,
+   "requests": 1,
+   "surface": "responses"
+  },
+  {
+   "check": "L2",
+   "expected": 5,
+   "off": false,
+   "requests": 5,
+   "surface": "responses"
+  },
+  {
+   "check": "L3",
+   "expected": 1,
+   "off": false,
+   "requests": 1,
+   "surface": "responses"
+  },
+  {
+   "check": "L5",
+   "expected": 2,
+   "off": false,
+   "requests": 2,
+   "surface": "responses"
+  },
+  {
+   "check": "L4",
+   "expected": null,
+   "off": false,
+   "requests": 2,
+   "surface": "responses"
+  },
+  {
+   "check": "L6",
+   "expected": 1,
+   "off": false,
+   "requests": 1,
+   "surface": "responses"
+  }
+ ],
+ "result": "FAIL",
+ "run_checks": {
+  "body_confined": true,
+  "booked_within_cap": true,
+  "every_check_passed": false,
+  "every_check_ran": true,
+  "every_request_offpeak": true,
+  "key_only_in_the_test_keyfile": true,
+  "no_credential_header_in_streams": true,
+  "requests_le_48": true,
+  "root_total_ge_list_price": true,
+  "unpriced_requests_explained": true
+ },
+ "segments": [
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:35:37Z"
+   },
+   "start_error": null,
+   "surface": "chat_completions",
+   "t_utc": "2026-11-10T20:35:36Z",
+   "table": {
+    "INIT_TEST_API": "chat_completions",
+    "INIT_TEST_MAX_TOKENS": "2048"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:35:52Z"
+   },
+   "start_error": null,
+   "surface": "chat_completions",
+   "t_utc": "2026-11-10T20:35:51Z",
+   "table": {
+    "INIT_TEST_API": "chat_completions",
+    "INIT_TEST_FORCE_EPOCH": "2",
+    "INIT_TEST_MAX_TOKENS": "2048"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:35:55Z"
+   },
+   "start_error": null,
+   "surface": "chat_completions",
+   "t_utc": "2026-11-10T20:35:54Z",
+   "table": {
+    "INIT_TEST_API": "chat_completions",
+    "INIT_TEST_MAX_TOKENS": "64"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:36:00Z"
+   },
+   "start_error": null,
+   "surface": "chat_completions",
+   "t_utc": "2026-11-10T20:35:59Z",
+   "table": {
+    "INIT_TEST_API": "chat_completions",
+    "INIT_TEST_BAD_REQUEST": "2",
+    "INIT_TEST_MAX_TOKENS": "2048"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:36:05Z"
+   },
+   "new_session": {
+    "after": "20261110-203606-130d83",
+    "before": "20261110-203533-79a5c2"
+   },
+   "start_error": null,
+   "surface": "messages",
+   "t_utc": "2026-11-10T20:36:04Z",
+   "table": {
+    "INIT_TEST_API": "messages",
+    "INIT_TEST_MAX_TOKENS": "2048"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:36:20Z"
+   },
+   "start_error": null,
+   "surface": "messages",
+   "t_utc": "2026-11-10T20:36:19Z",
+   "table": {
+    "INIT_TEST_API": "messages",
+    "INIT_TEST_FORCE_EPOCH": "2",
+    "INIT_TEST_MAX_TOKENS": "2048"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:36:25Z"
+   },
+   "start_error": null,
+   "surface": "messages",
+   "t_utc": "2026-11-10T20:36:24Z",
+   "table": {
+    "INIT_TEST_API": "messages",
+    "INIT_TEST_MAX_TOKENS": "64"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:36:30Z"
+   },
+   "start_error": null,
+   "surface": "messages",
+   "t_utc": "2026-11-10T20:36:29Z",
+   "table": {
+    "INIT_TEST_API": "messages",
+    "INIT_TEST_BAD_REQUEST": "1",
+    "INIT_TEST_MAX_TOKENS": "2048"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:36:33Z"
+   },
+   "new_session": {
+    "after": "20261110-203633-e80a63",
+    "before": "20261110-203606-130d83"
+   },
+   "start_error": null,
+   "surface": "responses",
+   "t_utc": "2026-11-10T20:36:32Z",
+   "table": {
+    "INIT_TEST_API": "responses",
+    "INIT_TEST_MAX_TOKENS": "2048"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:36:46Z"
+   },
+   "start_error": null,
+   "surface": "responses",
+   "t_utc": "2026-11-10T20:36:45Z",
+   "table": {
+    "INIT_TEST_API": "responses",
+    "INIT_TEST_FORCE_EPOCH": "2",
+    "INIT_TEST_MAX_TOKENS": "2048"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:36:50Z"
+   },
+   "start_error": null,
+   "surface": "responses",
+   "t_utc": "2026-11-10T20:36:49Z",
+   "table": {
+    "INIT_TEST_API": "responses",
+    "INIT_TEST_MAX_TOKENS": "64"
+   }
+  },
+  {
+   "access": {
+    "access": {
+     "access": "workspace_only",
+     "allow_full": false,
+     "full": false,
+     "mode": "workspace",
+     "read_home": false,
+     "restart_pending": false,
+     "snapshot": {
+      "at": "2026-11-10T20:35:34.668Z",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "groups": 1,
+      "id": "20261110T203534.668Z-project",
+      "reason": "session",
+      "workspace": "/Users/quanduong/init-pv19-live/project"
+     },
+     "workspace": "/Users/quanduong/init-pv19-live/project"
+    },
+    "t_utc": "2026-11-10T20:36:54Z"
+   },
+   "goal_stop": [
+    "[root] goal G-000001: stop"
+   ],
+   "start_error": null,
+   "surface": "responses",
+   "t_utc": "2026-11-10T20:36:53Z",
+   "table": {
+    "INIT_TEST_API": "responses",
+    "INIT_TEST_BAD_REQUEST": "1",
+    "INIT_TEST_MAX_TOKENS": "2048"
+   }
+  }
+ ],
+ "spent_musd": null,
+ "stopped": null,
+ "streams": {
+  "captured": 38,
+  "copied": [
+   "sse/chat_completions/2026-11-10T203541-01a1c72c72490000.sse",
+   "sse/chat_completions/2026-11-10T203543-01a1c72c7cdf0001.sse",
+   "sse/chat_completions/2026-11-10T203545-01a1c72c80f60002.sse",
+   "sse/chat_completions/2026-11-10T203546-01a1c72c85f80003.sse",
+   "sse/chat_completions/2026-11-10T203547-01a1c72c89610004.sse",
+   "sse/chat_completions/2026-11-10T203548-01a1c72c8cdd0005.sse",
+   "sse/chat_completions/2026-11-10T203549-01a1c72c91000006.sse",
+   "sse/chat_completions/2026-11-10T203552-01a1c72c9c780000.sse",
+   "sse/chat_completions/2026-11-10T203552-01a1c72c9f830001.sse",
+   "sse/chat_completions/2026-11-10T203555-01a1c72caae70000.sse",
+   "sse/chat_completions/2026-11-10T203556-01a1c72cafb30001.sse",
+   "sse/chat_completions/2026-11-10T203600-01a1c72cbe9b0000.sse",
+   "sse/chat_completions/2026-11-10T203602-01a1c72cc4780001.sse",
+   "sse/messages/2026-11-10T203605-01a1c72ccfc50000.sse",
+   "sse/messages/2026-11-10T203609-01a1c72ce1710001.sse",
+   "sse/messages/2026-11-10T203611-01a1c72ce8940002.sse",
+   "sse/messages/2026-11-10T203612-01a1c72cecc80003.sse",
+   "sse/messages/2026-11-10T203613-01a1c72cf1ce0004.sse",
+   "sse/messages/2026-11-10T203615-01a1c72cf6950005.sse",
+   "sse/messages/2026-11-10T203616-01a1c72cfb0c0006.sse",
+   "sse/messages/2026-11-10T203617-01a1c72cff530007.sse",
+   "sse/messages/2026-11-10T203620-01a1c72d0bf10000.sse",
+   "sse/messages/2026-11-10T203621-01a1c72d10710001.sse",
+   "sse/messages/2026-11-10T203625-01a1c72d1df50000.sse",
+   "sse/messages/2026-11-10T203626-01a1c72d23830001.sse",
+   "sse/messages/2026-11-10T203630-01a1c72d345a0000.sse",
+   "sse/responses/2026-11-10T203636-01a1c72d491c0000.sse",
+   "sse/responses/2026-11-10T203637-01a1c72d4d230001.sse",
+   "sse/responses/2026-11-10T203638-01a1c72d52350002.sse",
+   "sse/responses/2026-11-10T203639-01a1c72d56c90003.sse",
+   "sse/responses/2026-11-10T203640-01a1c72d5b500004.sse",
+   "sse/responses/2026-11-10T203642-01a1c72d60730005.sse",
+   "sse/responses/2026-11-10T203642-01a1c72d63250006.sse",
+   "sse/responses/2026-11-10T203646-01a1c72d6f690000.sse",
+   "sse/responses/2026-11-10T203647-01a1c72d73ed0001.sse",
+   "sse/responses/2026-11-10T203650-01a1c72d7f700000.sse",
+   "sse/responses/2026-11-10T203651-01a1c72d83700001.sse",
+   "sse/responses/2026-11-10T203654-01a1c72d8f170000.sse"
+  ],
+  "copied_to": "/Users/quanduong/Documents/INIT Agent/build/status/pv19",
+  "deleted_holding_the_key": [],
+  "held_in_test_home": [],
+  "publish": "complete",
+  "source": "kernel trace store (INIT_HOME/vault/traces/v1, [traces] store_bodies)"
+ },
+ "tables": [
+  {
+   "INIT_TEST_API": "chat_completions",
+   "INIT_TEST_MAX_TOKENS": "2048"
+  },
+  {
+   "INIT_TEST_API": "chat_completions",
+   "INIT_TEST_FORCE_EPOCH": "2",
+   "INIT_TEST_MAX_TOKENS": "2048"
+  },
+  {
+   "INIT_TEST_API": "chat_completions",
+   "INIT_TEST_MAX_TOKENS": "64"
+  },
+  {
+   "INIT_TEST_API": "chat_completions",
+   "INIT_TEST_BAD_REQUEST": "2",
+   "INIT_TEST_MAX_TOKENS": "2048"
+  },
+  {
+   "INIT_TEST_API": "messages",
+   "INIT_TEST_MAX_TOKENS": "2048"
+  },
+  {
+   "INIT_TEST_API": "messages",
+   "INIT_TEST_FORCE_EPOCH": "2",
+   "INIT_TEST_MAX_TOKENS": "2048"
+  },
+  {
+   "INIT_TEST_API": "messages",
+   "INIT_TEST_MAX_TOKENS": "64"
+  },
+  {
+   "INIT_TEST_API": "messages",
+   "INIT_TEST_BAD_REQUEST": "1",
+   "INIT_TEST_MAX_TOKENS": "2048"
+  },
+  {
+   "INIT_TEST_API": "responses",
+   "INIT_TEST_MAX_TOKENS": "2048"
+  },
+  {
+   "INIT_TEST_API": "responses",
+   "INIT_TEST_FORCE_EPOCH": "2",
+   "INIT_TEST_MAX_TOKENS": "2048"
+  },
+  {
+   "INIT_TEST_API": "responses",
+   "INIT_TEST_MAX_TOKENS": "64"
+  },
+  {
+   "INIT_TEST_API": "responses",
+   "INIT_TEST_BAD_REQUEST": "1",
+   "INIT_TEST_MAX_TOKENS": "2048"
+  }
+ ],
+ "totals": {
+  "booked_musd": 25399,
+  "held_musd": 20385,
+  "list_total_musd": 4921,
+  "max_req_bytes": 40578,
+  "requests": 38,
+  "root_total_musd": 4921,
+  "unpriced": [
+   {
+    "cost_musd": 10881,
+    "flags": [
+     "client_gone",
+     "usage_estimated"
+    ],
+    "id": "58b4d478-2",
+    "reserved_musd": 10881,
+    "status": 200,
+    "why": "usage_estimated",
+    "window": "peak",
+    "window_reason": "no_usage"
+   },
+   {
+    "cost_musd": 0,
+    "flags": [],
+    "id": "3c7958b6-1",
+    "reserved_musd": 8851,
+    "status": 422,
+    "why": "refused",
+    "window": "peak",
+    "window_reason": "no_usage"
+   },
+   {
+    "cost_musd": 9504,
+    "flags": [
+     "client_gone",
+     "usage_estimated"
+    ],
+    "id": "1e31fa13-2",
+    "reserved_musd": 9504,
+    "status": 200,
+    "why": "usage_estimated",
+    "window": "peak",
+    "window_reason": "no_usage"
+   },
+   {
+    "cost_musd": 0,
+    "flags": [],
+    "id": "5b1380e5-1",
+    "reserved_musd": 4536,
+    "status": 422,
+    "why": "refused",
+    "window": "peak",
+    "window_reason": "no_usage"
+   }
+  ],
+  "windows": [
+   "offpeak",
+   "peak"
+  ],
+  "windows_priced": [
+   "offpeak"
+  ]
+ },
+ "v": 1,
+ "window_utc": [
+  "2026-11-10T20:35:35Z",
+  "2026-11-10T20:36:58Z"
+ ]
+}

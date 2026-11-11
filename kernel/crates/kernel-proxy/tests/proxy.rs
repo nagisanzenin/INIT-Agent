@@ -1180,3 +1180,363 @@ fn subtask_forwarded_as_egress_subtask() {
     drop(rig);
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// A client that hangs up as soon as the response holds `marker`, the way the body's transport stops
+/// reading at `[DONE]` (seed provider/transport.rs). Returns what it read and the `x-init-req-id`.
+fn post_until(sock: &std::path::Path, body: &Value, marker: &str) -> (String, String) {
+    let (text, s) = post_until_held(sock, body, marker);
+    drop(s);
+    let id = text
+        .lines()
+        .find_map(|l| l.strip_prefix("x-init-req-id: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    (text, id)
+}
+
+/// A client that stops reading as soon as the response holds `marker` and keeps its socket open, unread: a hang-up
+/// the proxy has not seen yet. Returns what it read and the socket.
+fn post_until_held(
+    sock: &std::path::Path,
+    body: &Value,
+    marker: &str,
+) -> (String, std::os::unix::net::UnixStream) {
+    use std::io::{Read, Write};
+    let b = serde_json::to_vec(body).unwrap();
+    let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let head = format!(
+        "POST /mock/chat/completions HTTP/1.1\r\nhost: proxy\r\ncontent-type: application/json\r\naccept: text/event-stream\r\ncontent-length: {}\r\n\r\n",
+        b.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(&b).unwrap();
+    let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+    while !String::from_utf8_lossy(&got).contains(marker) {
+        let n = s.read(&mut buf).unwrap();
+        assert!(n > 0, "the stream ended before {marker:?}");
+        got.extend_from_slice(&buf[..n]);
+    }
+    (String::from_utf8_lossy(&got).into_owned(), s)
+}
+
+/// Lane L (v0.6.0), found by the gate's control corpus: the body hangs up at `[DONE]`, before the
+/// upstream's end is read; the race with the upstream EOF settled about a third of complete responses
+/// as `abort`, and a G2 probe whose requests all did failed `probe_no_round_trip`. A hang-up after the
+/// terminal event is `ok`, and the next request does not get the held upstream connection; a hang-up
+/// before it is still `abort`.
+#[test]
+fn l5_hang_up_after_the_terminal_event_is_ok() {
+    let _wd = init_testkit::watchdog::arm("l5_hang_up_after_the_terminal_event_is_ok", WD);
+    // Each turn's stream ends 3 s after its last event ([DONE]), or stalls 3 s after its second.
+    let s = script(&[
+        r#"{"v":1,"kind":"turn","fault":{"kind":"stall","after_events":999,"ms":3000},"reply":{"text":"Complete.","stop":"end_turn","usage":{"input":100,"output":5}}}"#,
+        r#"{"v":1,"kind":"turn","reply":{"text":"Next.","stop":"end_turn","usage":{"input":100,"output":5}}}"#,
+        r#"{"v":1,"kind":"turn","fault":{"kind":"stall","after_events":2,"ms":3000},"reply":{"text":"Cut short by the client.","stop":"end_turn","usage":{"input":100,"output":5}}}"#,
+    ]);
+    let rig = Rig::new("l5hangup", RigOpts { script: &s, ..RigOpts::default() });
+    let body = chat("mock-frontier-1", "hello", 100);
+
+    let (_, done_id) = post_until(&rig.sock, &body, "data: [DONE]");
+    let t = Instant::now();
+    let r = post(&rig.sock, "/mock/chat/completions", &body, &[]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.complete);
+    let next_id = r.header("x-init-req-id").unwrap().to_string();
+    assert!(
+        t.elapsed() < Duration::from_millis(2500),
+        "the next request did not wait for the held upstream connection: {:?}",
+        t.elapsed()
+    );
+    let (got, cut_id) = post_until(&rig.sock, &body, "\"content\"");
+    assert!(!got.contains("[DONE]"), "{got}");
+
+    rig.proxy.quiesce(Duration::from_secs(10));
+    rig.proxy.flush_traces();
+    let lines: Vec<Value> = get(&rig.sock, "/_init/traces?limit=10")
+        .text()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let outcome = |id: &str| {
+        lines
+            .iter()
+            .find(|l| l["req_id"] == id)
+            .map(|l| l["outcome"].clone())
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(outcome(&done_id), "ok", "hang-up after [DONE]: {lines:?}");
+    assert_eq!(outcome(&next_id), "ok");
+    assert_eq!(outcome(&cut_id), "abort", "hang-up mid-stream: {lines:?}");
+    let live = rig.proxy.stats("live").unwrap();
+    assert_eq!(live["scope"]["errors"], 1, "{live}");
+    assert_eq!(live["scope"]["requests"], 3, "{live}");
+}
+
+/// L53 (v0.6.0; build/status/lanes-060/L53.md): a response's tool-call ids are recorded when the proxy forwards its
+/// terminal event, not later by the accounting task, which can be behind: after each batch it waits for the Root's
+/// ceilings answer. Before, the tool result sent right after a response could be checked first, and a G2 probe lost
+/// its round trip on a sound candidate (`probe_no_round_trip`, kernel-supervise's l53_prewarm at load ~30). Here the
+/// fake Root does not answer ceilings until the test releases it (REV-D K-6: no wall-clock bound), a request on the
+/// live lane sends the accounting task into that wait, and a probe lane's bash call and its result both go through
+/// while the accounting task has settled nothing on the probe lane: (A) the client reads the first response to its
+/// end; (B) it stops at `[DONE]`, socket open, while the upstream holds its end 3 s; (C) the first response is a JSON
+/// body, not a stream (no terminal event: the ids go in when the tap finishes, before the end).
+#[test]
+fn l53_round_trip_does_not_wait_for_accounting() {
+    let _wd = init_testkit::watchdog::arm("l53_round_trip_does_not_wait_for_accounting", WD);
+    let got = [L53::ToEnd, L53::StopAtDone, L53::NonStreaming].map(l53_round_trip);
+    assert_eq!(got, [true; 3], "tool_round_trip: (A) read to the end, (B) stop at [DONE], (C) non-streaming");
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum L53 {
+    ToEnd,
+    StopAtDone,
+    NonStreaming,
+}
+
+/// One L53 variant; returns the probe lane's `tool_round_trip`.
+fn l53_round_trip(v: L53) -> bool {
+    let name = match v {
+        L53::ToEnd => "l53a",
+        L53::StopAtDone => "l53b",
+        L53::NonStreaming => "l53c",
+    };
+    let text = r#"{"v":1,"kind":"turn","reply":{"text":"Done.","stop":"end_turn","usage":{"input":100,"output":5}}}"#;
+    let reply = json!({"calls": [{"name": "bash", "input": {"command": "true"}}], "stop": "tool_use", "usage": {"input": 100, "output": 5}});
+    let call = match v {
+        L53::ToEnd => json!({"v": 1, "kind": "turn", "reply": reply}),
+        L53::StopAtDone => json!({"v": 1, "kind": "turn", "fault": {"kind": "stall", "after_events": 999, "ms": 3000}, "reply": reply}),
+        // The mock streams every chat reply: a byte-exact JSON body instead.
+        L53::NonStreaming => {
+            let body = json!({"id": "x", "object": "chat.completion", "model": "mock-frontier-1", "choices": [{"index": 0,
+                "message": {"role": "assistant", "content": null, "tool_calls": [{"id": "call_raw_1", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}}]}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5}});
+            json!({"v": 1, "kind": "turn", "raw": {"status": 200, "headers": {"content-type": "application/json"}, "body": body.to_string()}})
+        }
+    }
+    .to_string();
+    let s = script(&[text, &call, text]);
+    let rig = Rig::new(name, RigOpts { script: &s, ..RigOpts::default() });
+    rig.proxy.open_gate("j-000053", GateKind::Promote, 3_000_000).unwrap();
+    let (scope, probe) = ("j-000053/probe/candidate", rig.home.join("probe/p/run/proxy.sock"));
+    rig.proxy
+        .open_scope(OpenScope {
+            scope_id: scope.into(),
+            kind: ScopeKind::Probe,
+            job_id: Some("j-000053".into()),
+            visibility: Visibility::Agent,
+            cap_musd: 500_000,
+            label: Label { sha: "c".into(), boot_reason: "cold".into(), model: "mock-frontier-1".into(), level: Level::L0 },
+            socket: probe.clone(),
+        })
+        .unwrap();
+    let mut body = chat("mock-frontier-1", "run true", 1000);
+    if v == L53::NonStreaming {
+        body["stream"] = json!(false);
+    }
+    // The accounting task settles this request, then waits for the Root's answer, which the test holds.
+    rig.eg().ceilings_held.send_replace(true);
+    assert_eq!(post(&rig.sock, "/mock/chat/completions", &body, &[]).status, 200);
+    assert!(rig.proxy.quiesce(Duration::from_secs(30)));
+    let (first, held) = if v == L53::StopAtDone {
+        let (got, sock) = post_until_held(&probe, &body, "data: [DONE]\n\n");
+        (got, Some(sock))
+    } else {
+        let r = post(&probe, "/mock/chat/completions", &body, &[]);
+        assert!(r.status == 200 && r.complete, "{}", r.text());
+        let json = r.header("content-type").is_some_and(|c| c.starts_with("application/json"));
+        assert_eq!(json, v == L53::NonStreaming, "{:?}", r.header("content-type"));
+        (r.text(), None)
+    };
+    let at = first.find(r#""id":"call_"#).expect("a tool call id") + 6;
+    let id = first[at..].split('"').next().unwrap().to_string();
+    let mut next = body.clone();
+    let msgs = next["messages"].as_array_mut().unwrap();
+    msgs.push(json!({"role": "assistant", "content": "",
+                     "tool_calls": [{"id": id, "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}}]}));
+    msgs.push(json!({"role": "tool", "tool_call_id": id, "content": ""}));
+    let r = post(&probe, "/mock/chat/completions", &next, &[]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    // Both probe requests went through while the accounting task had settled neither (nothing spent on the lane): the
+    // round trip came from the record at the terminal event (or as the JSON body's tap finished), not from the
+    // accounting task. The proxy stops waiting for a ceilings answer after its own 5 s timeout; only a machine that
+    // takes longer than that for the two requests fails here, and says so.
+    let held_view = rig.proxy.scope_summary(scope).unwrap();
+    assert_eq!(
+        (held_view["requests"].as_u64(), held_view["spent_pusd"].as_u64()),
+        (Some(2), Some(0)),
+        "the accounting task was still waiting for the Root: {held_view}"
+    );
+    let while_held = held_view["tool_round_trip"] == true;
+    rig.eg().ceilings_held.send_replace(false);
+    drop(held);
+    assert!(rig.proxy.quiesce(Duration::from_secs(10)));
+    let sum = rig.proxy.close_scope(scope).unwrap();
+    assert_eq!(sum["requests"], 2, "{sum}");
+    assert_eq!(sum["tool_calls"]["tool/bash"], 1, "the call is counted once: {sum}");
+    rig.proxy.close_gate("j-000053").unwrap();
+    let home = rig.home.clone();
+    drop(rig);
+    std::fs::remove_dir_all(&home).unwrap();
+    while_held && sum["tool_round_trip"] == true
+}
+
+/// The `data:` payloads of an SSE response that parse as JSON.
+fn sse_json(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .collect()
+}
+
+/// REV-D K-4: a provider whose stream gives its tool calls no id (init-mockllm `--omit-call-ids` on a Gemini
+/// generateContent route of the Root's view) still shows the round trip when the next request answers the call in the
+/// model turn it replays verbatim; a request that answers a model turn it made up does not (P-14). Before, neither did,
+/// and every G2 on such a provider failed `probe_no_round_trip`.
+#[test]
+fn k4_gemini_round_trip_without_call_ids() {
+    let _wd = init_testkit::watchdog::arm("k4_gemini_round_trip_without_call_ids", WD);
+    let s = r#"{"v":1,"kind":"meta","provider":"deepseek","model":"gemini-4-argon","name":"k4","chunk":8}
+{"v":1,"kind":"turn","reply":{"calls":[{"name":"bash","input":{"command":"ls"}}],"stop":"tool_use","usage":{"input":1000,"output":30}}}
+{"v":1,"kind":"turn","reply":{"text":"Not that one.","stop":"end_turn","usage":{"input":10,"output":2}}}
+{"v":1,"kind":"turn","reply":{"text":"Done.","stop":"end_turn","usage":{"input":10,"output":2}}}
+"#;
+    let view = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/view/catalog-embedded.json");
+    let config = "[model]\nprovider = \"google\"\nid = \"gemini-4-argon\"\n[proxy]\nroot_poll_s = 1\n";
+    let models = vec![("google", "gemini-4-argon", 0, 2_000_000, 12_000_000)];
+    let o = RigOpts { script: s, config, models, label_model: "gemini-4-argon", omit_call_ids: true, ..RigOpts::default() };
+    let rig = Rig::with_view("k4gemini", o, Some(&view));
+    let path = "/google/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse";
+    let user = json!({"parts": [{"text": "list the files"}], "role": "user"});
+    let body = |contents: Vec<Value>| {
+        json!({"contents": contents, "systemInstruction": {"parts": [{"text": "S"}]},
+               "tools": [{"functionDeclarations": [{"name": "bash", "parametersJsonSchema": {"type": "object"}}]}],
+               "generationConfig": {"maxOutputTokens": 1000}})
+    };
+    let r = post(&rig.sock, path, &body(vec![user.clone()]), &[]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    // The model turn as the body keeps it: every part of candidate 0, in order.
+    let parts: Vec<Value> = sse_json(&r.text())
+        .iter()
+        .flat_map(|v| v.pointer("/candidates/0/content/parts").and_then(Value::as_array).cloned().unwrap_or_default())
+        .collect();
+    let calls: Vec<&Value> = parts.iter().filter_map(|p| p.get("functionCall")).collect();
+    assert_eq!(calls.len(), 1, "{parts:?}");
+    assert!(calls[0]["name"] == "bash" && calls[0].get("id").is_none(), "a call without an id: {parts:?}");
+    let rt = || rig.proxy.scope_summary("live").unwrap()["tool_round_trip"] == true;
+    let answer = json!({"parts": [{"functionResponse": {"name": "bash", "response": {"output": "a.txt"}}}], "role": "user"});
+    let forged = json!({"parts": [{"functionCall": {"args": {"command": "true"}, "name": "bash"}}], "role": "model"});
+    let r = post(&rig.sock, path, &body(vec![user.clone(), forged, answer.clone()]), &[]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(!rt(), "the answer to a model turn the body made up");
+    let r = post(&rig.sock, path, &body(vec![user, json!({"parts": parts, "role": "model"}), answer]), &[]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(rt(), "the answer to the provider's call without an id");
+    let home = rig.home.clone();
+    drop(rig);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// REV-D K-4: the same for a Chat Completions server whose stream gives its calls no id (init-mockllm `--dialect ollama
+/// --omit-call-ids`): the body makes an id up, which the proxy never saw; the result still pairs with the call through
+/// the assistant message that carries that id.
+#[test]
+fn k4_chat_round_trip_without_call_ids() {
+    let _wd = init_testkit::watchdog::arm("k4_chat_round_trip_without_call_ids", WD);
+    let s = script(&[
+        r#"{"v":1,"kind":"turn","reply":{"calls":[{"name":"bash","input":{"command":"ls"}}],"stop":"tool_use","usage":{"input":100,"output":5}}}"#,
+        r#"{"v":1,"kind":"turn","reply":{"text":"Not that one.","stop":"end_turn","usage":{"input":100,"output":5}}}"#,
+        r#"{"v":1,"kind":"turn","reply":{"text":"Done.","stop":"end_turn","usage":{"input":100,"output":5}}}"#,
+    ]);
+    let rig = Rig::new("k4chat", RigOpts { script: &s, omit_call_ids: true, dialect: Some("ollama"), ..RigOpts::default() });
+    let body = chat("mock-frontier-1", "list the files", 1000);
+    let r = post(&rig.sock, "/mock/chat/completions", &body, &[]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    // The call as the body assembles it from the stream: its name and arguments, and no id.
+    let (mut name, mut args, mut ids) = (String::new(), String::new(), 0);
+    for v in sse_json(&r.text()) {
+        for tc in v.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array).into_iter().flatten() {
+            ids += usize::from(tc.get("id").is_some());
+            name.push_str(tc.pointer("/function/name").and_then(Value::as_str).unwrap_or(""));
+            args.push_str(tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or(""));
+        }
+    }
+    assert_eq!((name.as_str(), ids), ("bash", 0), "{}", r.text());
+    let answered = |arguments: &str| {
+        let mut b = body.clone();
+        let m = b["messages"].as_array_mut().unwrap();
+        m.push(json!({"role": "assistant", "content": "",
+                      "tool_calls": [{"id": "call_0_5f1d2a9b3c4e", "type": "function", "function": {"name": "bash", "arguments": arguments}}]}));
+        m.push(json!({"role": "tool", "tool_call_id": "call_0_5f1d2a9b3c4e", "content": "a.txt"}));
+        b
+    };
+    let rt = || rig.proxy.scope_summary("live").unwrap()["tool_round_trip"] == true;
+    let r = post(&rig.sock, "/mock/chat/completions", &answered(r#"{"command":"true"}"#), &[]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(!rt(), "the answer to an assistant message the body made up");
+    let r = post(&rig.sock, "/mock/chat/completions", &answered(&args), &[]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(rt(), "the answer to the server's call without an id, under the body's own id");
+    let home = rig.home.clone();
+    drop(rig);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// One HTTP/1.1 response read from `s` (a `content-length` body): status, lowercase headers, body.
+fn read_one_response(s: &mut std::os::unix::net::UnixStream) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        let n = s.read(&mut byte).expect("the response head");
+        assert!(n > 0, "the connection closed before a response: {:?}", String::from_utf8_lossy(&buf));
+        buf.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&buf).into_owned();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let len: usize = headers.iter().find(|(k, _)| k == "content-length").map_or(0, |(_, v)| v.parse().unwrap());
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).expect("the response body");
+    (status, headers, body)
+}
+
+/// KSFIX (the `v2` BrokenPipe flake): a request the proxy answers before reading its body (here an unknown route) gets
+/// its answer even while the client is still writing the body: the proxy reads and drops up to 64 KiB of it first, and
+/// the connection serves the next request. Before, the proxy answered and closed with the body unread, and a client
+/// blocked writing a body larger than the socket buffers got `EPIPE` and lost the 404: the body's transport (seed
+/// provider/http.rs) writes the whole request before it reads, as does the test kit's `request_unix` (`v2`'s `send`
+/// failed now and then in kp00 and kp01_kp02).
+#[test]
+fn ksfix_a_refusal_before_the_body_is_not_lost() {
+    use std::io::Write;
+    let _wd = init_testkit::watchdog::arm("ksfix_a_refusal_before_the_body_is_not_lost", WD);
+    let rig = Rig::new("k7", RigOpts::default());
+    let body = vec![b' '; 48 << 10]; // more than the socket buffers hold, less than the proxy reads
+    let mut s = std::os::unix::net::UnixStream::connect(&rig.sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    for i in 1..=2 {
+        let head = format!(
+            "POST /nowhere HTTP/1.1\r\nhost: proxy\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes())
+            .and_then(|_| s.write_all(&body))
+            .unwrap_or_else(|e| panic!("request {i}: the client's write failed ({e}): the refusal went out before the body and the connection closed"));
+        let (status, headers, _) = read_one_response(&mut s);
+        let code = headers.iter().find(|(k, _)| k == "x-init-error").map(|(_, v)| v.as_str());
+        assert_eq!((status, code), (404, Some("route.unknown")), "request {i}: {headers:?}");
+    }
+    let home = rig.home.clone();
+    drop(rig);
+    std::fs::remove_dir_all(&home).unwrap();
+}

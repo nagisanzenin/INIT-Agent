@@ -332,7 +332,8 @@ fn deps_cache_stub_then_warm_hit_then_corrupt_falls_back() {
     assert_eq!(out1, "one dep\n");
     assert!(log1.contains("Compiling init-body") && !log1.contains("Compiling tinydep"), "deps came from the stub:\n{log1}");
     let stub_log = std::fs::read_to_string(e.home.join("state/kernel/gate/j-1/deps-stub.log")).unwrap();
-    assert!(stub_log.contains("Compiling tinydep") && stub_log.contains("$ cargo check") && stub_log.contains("--no-run"), "{stub_log}");
+    // v0.6.0 (L5-5): G0 has no `check` step, so neither has the stub; `clippy` builds the check-mode units.
+    assert!(stub_log.contains("Compiling tinydep") && stub_log.contains("$ cargo clippy") && !stub_log.contains("$ cargo check") && stub_log.contains("--no-run"), "{stub_log}");
     assert!(cache.lookup(&key).is_none(), "nothing is published before G0 passes");
     // v0.5.2 (R-TUI): the owner hears that the dependency build started (the gate track's `deps` step)
     assert_eq!(sup.events.lock().unwrap().as_slice(), ["gate_deps j-1"]);

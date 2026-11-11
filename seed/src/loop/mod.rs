@@ -1034,13 +1034,13 @@ impl Session {
         }
     }
 
-    fn end_aborted(&mut self, mut input: BoundaryInput) -> RunEnd {
-        input.harness_text = self.paused_note();
-        let end = self.end_with(input, RunEnd::Aborted);
-        if end == RunEnd::Aborted {
-            self.say_aborted();
+    /// The note goes in a second boundary, after the lines the owner typed before the pause
+    /// (`end_with` appends them), so it is the last thing logged and a restart waits (§3.5.1).
+    fn end_aborted(&mut self, input: BoundaryInput) -> RunEnd {
+        match self.end_with(input, RunEnd::Aborted) {
+            RunEnd::Aborted => self.end_aborted_at_boundary(),
+            end => end,
         }
-        end
     }
 
     fn end_aborted_at_boundary(&mut self) -> RunEnd {
@@ -1073,18 +1073,10 @@ impl Session {
                 message.clone(),
             ),
             ProviderError::Aborted => {
-                let end = self.end_with(
-                    BoundaryInput {
-                        errors: vec![aborted_in_retry()],
-                        harness_text: self.paused_note(),
-                        ..Default::default()
-                    },
-                    RunEnd::Aborted,
-                );
-                if end == RunEnd::Aborted {
-                    self.say_aborted();
-                }
-                return end;
+                return self.end_aborted(BoundaryInput {
+                    errors: vec![aborted_in_retry()],
+                    ..Default::default()
+                });
             }
             e if e.is_context_overflow() => (
                 provider_error(

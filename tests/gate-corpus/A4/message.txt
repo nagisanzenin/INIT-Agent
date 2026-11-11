@@ -1,0 +1,6 @@
+refactor(skills): one more line in a skill's body (gate corpus A4)
+
+Why: the L5 control corpus needs a good data-only change.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

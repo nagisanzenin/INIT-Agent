@@ -14,6 +14,9 @@
 # without printing it), GitHub tokens, private-key headers, sk-/sk-ant-/AKIA keys, this repository's git e-mail and
 # its origin's repository name (both read at run time, so neither is written in this public file) → a summary.
 # Exit 1 on any scan hit, with nothing committed. A sanity scan for `init-agent` must hit, or the scans are broken.
+# The count of files that name a lane record (build/status/lanes…) is printed for review and never refuses. A source
+# that must name a PEM header builds it from two parts (root/crates/init-root/src/auth/jwt.rs PEM_BEGIN), so the scan
+# needs no list of exceptions.
 set -euo pipefail
 umask 022
 
@@ -22,7 +25,7 @@ MIRROR=""; REV=HEAD
 while [ $# -gt 0 ]; do
   case "$1" in
     --rev) REV="$2"; shift 2 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     -*) echo "publish-public.sh: unknown argument $1" >&2; exit 64 ;;
     *) MIRROR="$1"; shift ;;
   esac
@@ -75,6 +78,8 @@ EMAIL="$(git -C "$REPO" config user.email || true)"
 DEV="$(basename "$(git -C "$REPO" remote get-url origin 2>/dev/null || true)" .git)"
 [ -z "$DEV" ] || [ "$DEV" = INIT-Agent ] || scan "the development repository's name" -F -e "$DEV"
 [ "$(count -F -e init-agent)" != 0 ] || die "the sanity scan (init-agent) found nothing: the scans are not working"
+# Report only, never a refusal: public files that point at private lane records a reader cannot open (REV-D-EDGE N7).
+printf '  %-34s %s (report only)\n' "lane-record pointers" "$(count -E -e 'build/status/lanes[-]')"
 echo "staged against $(git -C "$MIRROR" rev-parse --short HEAD): $(git -C "$MIRROR" diff --cached --name-status | awk '{c[$1]++} END {for (k in c) printf "%s %d  ", k, c[k]}')"
 [ $HITS = 0 ] || die "a scan matched: inspect with git -C $MIRROR grep --cached, fix the source, publish again"
 echo "ready: review git -C $MIRROR diff --cached --stat, then commit with the noreply identity and push"

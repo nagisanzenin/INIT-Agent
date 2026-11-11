@@ -93,3 +93,23 @@ All on the live process table, with only the test's own processes signalled, and
 **Audit.** tests/rsafe.rs now expects the kill sites `signal`, `signal_member` and `signal_tracked`. It checks that `signal_tracked` keeps its identity, uid, sandbox, pid and signal checks, and that `kill_members` is its only caller.
 
 **Verified live** ($0, the owner's account, 2026-10-22, `cargo test -p init-root --features test-fixtures`). A 400 MiB `perl` hog under a 256 MiB cap is killed alone, about 0.8 s after it starts, in a body instance of a test Root (tests/memwatch.rs) and in a sealed run (`sealed::run` unit test). The leader and its sibling workloads keep running, the record is written before the kill, and the alert is raised. tests/rsafe.rs: 6 of 6 pass, including the live dry-run and the escapee test.
+
+## Amendment: tool calls and the escapee report (PANICHOLD, v0.6.0)
+
+**Why.** On 2026-11-10 a user session typed `/panic` while a self-change's G3 ran. The probe body's bash call (`init-kernel
+selfmap` → `cargo` → `rustc`) kept running, and the Root wrote three identical `escapee` records and alerts that told the owner
+to "end them yourself if needed". A body runs each tool call in a process group of its own (body/tools.md §3.5.7), which
+the Root does not hold, so every running call was an escapee on macOS from v0.1 on. Linux was not affected: the pid
+namespace ends with the instance.
+
+**Decision.** The Root's signals are unchanged: it still signals only what it holds. The body makes each call's group die
+with it (the lifeline: a watcher in the call's group that SIGKILLs that group when the body's end of a pipe closes). That
+is cooperative, not a Root guarantee. The lifeline does not cover a call whose watcher could not start
+or was killed or stopped, a macOS watcher whose write end another spawn inherited, a `setsid`, a background job left by a
+finished call, or a body built before v0.6.0. The escapee check runs once each time the zone empties (only the last reaper
+runs it) and keeps only processes that match on 7 more passes, 300 ms apart. Its alert gives the time of the check; each
+survivor's file name (quoted, `[A-Za-z0-9._+-]` only, at most 32 characters, at most 8 names) and pid; what the Root knows
+of their network and no more, from one persisted fact per home (`full_ever` in `state/access.json`: none of their own only
+when it reads false; "may" when true; "cannot tell" when it is missing or unreadable); and the owner's `ps -o
+pid,lstart,command` check and `kill -KILL` command (REV-J, round 2). A Root-side hold of a held leader's children (freeze, then signal the groups they
+lead) is left for a later release, with its own design and review: it would change this ADR's definition of hold.

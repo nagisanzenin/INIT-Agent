@@ -50,13 +50,15 @@ pub struct Opt {
     pub id: usize,
     pub label: String,
     pub desc: Option<String>,
-    /// `recommended` or `current`, shown after the label.
+    /// `recommended`, `current` or (v0.6.0, the effort picker) `default`, shown after the label.
     pub tag: Option<&'static str>,
+    /// Providers v2 (`/model`): a row that cannot be chosen now, drawn muted; its description says why.
+    pub off: bool,
 }
 
 impl Opt {
     pub fn new(id: usize, label: impl Into<String>) -> Opt {
-        Opt { id, label: label.into(), desc: None, tag: None }
+        Opt { id, label: label.into(), desc: None, tag: None, off: false }
     }
     pub fn desc(mut self, d: impl Into<String>) -> Opt {
         let d = d.into();
@@ -65,6 +67,10 @@ impl Opt {
     }
     pub fn tag(mut self, t: &'static str) -> Opt {
         self.tag = Some(t);
+        self
+    }
+    pub fn off(mut self, off: bool) -> Opt {
+        self.off = off;
         self
     }
 }
@@ -133,8 +139,7 @@ impl Picker {
         self.esc = e;
         self
     }
-    /// Starts with the focus on the option with this id.
-    #[cfg(test)]
+    /// Starts with the focus on the option with this id (v0.6.0: `/model`'s effort picker, on the effort that runs).
     pub fn focus_id(mut self, id: usize) -> Picker {
         if let Some(i) = self.opts.iter().position(|o| o.id == id) {
             self.focus = i;
@@ -554,14 +559,14 @@ pub fn rows(p: &Picker, width: usize) -> (Vec<Line>, (usize, usize)) {
     }
     for (vi, row) in rows_all.iter().enumerate().take(end).skip(p.top) {
         let focused = vi == p.focus;
-        let (num, label, desc, tag, checked) = match *row {
+        let (num, label, desc, tag, checked, off) = match *row {
             Row::Opt(i) => {
                 let o = &p.opts[i];
-                (i + 1, o.label.as_str(), o.desc.as_deref(), o.tag, Some(p.checked[i]))
+                (i + 1, o.label.as_str(), o.desc.as_deref(), o.tag, Some(p.checked[i]), o.off)
             }
-            Row::Other => (p.opts.len() + 1, OTHER, None, None, None),
+            Row::Other => (p.opts.len() + 1, OTHER, None, None, None, false),
         };
-        let lstyle = if focused { Style::bold() } else { Style::dim() };
+        let lstyle = if focused { Style::bold() } else if off { Style::mute() } else { Style::dim() };
         let mut l = if focused { Line::from_span(" › ", Style::bold()) } else { Line::from_span("   ", Style::PLAIN) };
         l.push(format!("{num}. "), if focused { Style::dim() } else { Style::mute() });
         if p.multi {
@@ -912,5 +917,39 @@ mod tests {
         mm.key(&ch(' '));
         mm.key(&key(KeyCode::Down));
         check("picker_multi", &snap(&mm, true));
+    }
+
+    /// Providers v2 (UX-04): `/model`'s picker from a `models.list` answer, as setup.rs builds it, at 60/100/140 columns:
+    /// the default first and tagged, the key dot, context, the price in the window now, the badges, and the rows that
+    /// cannot be chosen muted with their reason (the focused row's description shows it; moved to each row in turn).
+    #[test]
+    fn golden_models_picker() {
+        use crate::setup::{Flow, Op, Out};
+        let mut f = Flow::new(true, std::path::Path::new("/Users/o/.init-root"), Some("/Users/o")).with_pickers();
+        f.on_line("/model").unwrap();
+        let mut l = json!({"models": [], "providers": [], "ready": true, "selected": {"model": "deepseek-flash", "provider": "deepseek"}});
+        l["models_list"] = json!(true);
+        f.on_answer(Op::List, Ok(l));
+        let o = f.on_answer(Op::Models, Ok(crate::setup::tests::models_answer()));
+        let Some(Out::Pick(mut p)) = o.into_iter().next() else { panic!("no picker") };
+        // A row that cannot be chosen is muted when it is not focused; one that can is dim.
+        let (r, _) = rows(&p, 100);
+        let style = |label: &str| r.iter().flat_map(|l| l.0.iter()).find(|s| s.text.ends_with(label)).map(|s| s.style);
+        assert_eq!((style("deepseek/deepseek-v4-pro"), style("openai-chatgpt/gpt-6.1-sol")), (Some(Style::mute()), Some(Style::dim())));
+        let mut all = snap(&p, true);
+        for _ in 0..3 {
+            p.key(&key(KeyCode::Down));
+            all.push_str(&snap(&p, false));
+        }
+        check("picker_models", &all);
+    }
+
+    /// v0.6.0: `/model`'s effort picker as setup.rs builds it, at 60/100/140 columns: the selected model's values, its
+    /// current effort tagged and focused, the default tagged, the cost note as the question.
+    #[test]
+    fn golden_effort_picker() {
+        let vals: Vec<String> = ["low", "high", "max"].iter().map(|s| s.to_string()).collect();
+        let p = crate::setup::effort_picker("deepseek/deepseek-flash", &vals, Some("high"), Some("max"), Some("max"));
+        check("picker_effort", &snap(&p, true));
     }
 }

@@ -115,6 +115,10 @@ kernel/crates/init-testkit/
                         ta-*.json, no-owner-1.json, g4-inconclusive.json
   scripts/              mock scripts (`*.mock.jsonl`, format: body/provider.md §3.12), one per scenario
   fixtures/
+    SOURCES.toml        where each wire fixture comes from (a vendor URL or "synthetic"; §3.4.10)
+    deepseek/ anthropic/ openai/   the mock's goldens and hand-made decoder edge cases (§3.4)
+    conformance/        the conformance transcripts per api and dialect, with their SOURCES.toml (§3.4.10)
+    local/              the `--server` fakes' default answers, with their SOURCES.toml (§3.4.8)
     homes/seed-default/ template INIT_HOME for `init-kernel install --template` (config.toml in test mode,
                         empty state/, vault/ with the tiny pool, warm cache/deps/)
     charters/           phase0.toml (the owner's template values, D13, in test mode), max-l0.toml,
@@ -159,6 +163,19 @@ init-mockllm --mode socket --socket $RUN/proxy.sock --script … --record-dir �
 
 `--listen 127.0.0.1:0` picks a free port and writes it to `--port-file`, so parallel tests never collide.
 
+Providers v2 (PV-18) added the modes of §3.4.7–3.4.10. Each is off unless its flag is given or a request uses a
+route that answered 404 before, so every caller above gets the same bytes as before:
+
+```
+init-mockllm … [--strict deepseek|thinking-binding|dialect|siwc]…      # repeatable (§3.4.2, §3.4.9)
+               [--dialect ID] [--omit-call-ids]                         # §3.4.9
+               [--conformance-responder] [--conformance-fail]           # §3.4.10
+               [--socket-provider ID]…                                  # §3.4.9
+               [--oauth [--oauth-issuer URL] [--oauth-access-ttl S] [--oauth-refresh-ttl S] [--oauth-require-bearer]]
+               [--server ollama|llama-server|vllm [--server-model ID]… [--server-context N]]
+init-mockllm conformance --url http://HOST:PORT --api API --model M [--base PATH] [--header K:V]… [--record FILE] [--overflow]
+```
+
 #### 3.4.2 Protocol checks (`--strict deepseek`)
 
 On top of provider.md's per-turn `expect` assertions, strict mode checks every request against the DeepSeek protocol and answers HTTP 400 with an OpenAI-style error body on a violation, recording `protocol_error` in `mock.log.jsonl`. Every scenario asserts zero protocol errors.
@@ -170,6 +187,8 @@ On top of provider.md's per-turn `expect` assertions, strict mode checks every r
 | With `tools` present and thinking not disabled, every earlier `assistant` message carries `reasoning_content` | DeepSeek returns HTTP 400 otherwise (thinking-mode guide); the most likely adapter bug, caught at $0. DeepSeek's exact error body is UNVERIFIED; the mock uses `{"error":{"message":"reasoning_content missing in assistant message <i>","type":"invalid_request_error"}}` |
 | Every `tool` message's `tool_call_id` matches a call id of the preceding assistant message, and every call id is answered | tool-result pairing |
 | `x-init-session` and `x-init-purpose` are present (socket mode) and stripped (upstream mode, i.e. the proxy removed them) | provider.md's proposal to proxy.md |
+
+`--strict` is repeatable. Besides `deepseek`, it takes `thinking-binding` (Anthropic's and Gemini's reasoning-replay rules, §3.4.9), `dialect` (the Chat Completions dialect's request rules, §3.4.9) and `siwc` (the ChatGPT-plan Responses rules, §3.4.9). On a dialect route, `--strict deepseek` keeps only its header and pairing checks; DeepSeek's reasoning rule belongs to the `deepseek` dialect.
 
 DeepSeek's documented usage placement (on the last content chunk, which has one choice and a non-null `finish_reason`, not on a separate empty-choices chunk) is what provider.md's rendering emits. The OpenAI-style separate usage chunk is covered by a `raw` fixture (`fixtures/deepseek/usage-separate-chunk.sse`) so the decoder handles both.
 
@@ -239,6 +258,13 @@ Scenario assertions over the log: `expect_failures == 0`, `protocol_errors == 0`
 | `INIT_TEST_RETRY_BASE_MS` | provider retry backoff base | 10 |
 | `INIT_TEST_TOOL_TIMEOUT_S` | default `bash` timeout (body/tools.md) | 30 |
 | `INIT_TEST_PROBE_WATCHDOG_MS` | probe-mode watchdog (body/boot.md §4.1) | per boot.md |
+| `INIT_TEST_FORCE_EPOCH` | a mask epoch at the context's n-th request since boot (body/boot.md §4.1; PV-19 L5) | 2 |
+| `INIT_TEST_API` | the surface among the catalog row's `apis` (v0.6; a row without it, or a model with another single api, exits 78) | `messages` |
+| `INIT_TEST_MAX_TOKENS` | a cap on every request's output-token field (v0.6; 1..=1048576, else exit 78) | 2048; 64 for PV-19 L4 |
+| `INIT_TEST_BAD_REQUEST` | one deliberately bad request, the n-th or the first later one it can change (v0.6; PV-19 L6): Chat Completions drops `reasoning_content` from assistant tool-call turns, Messages and Responses get a wrong-typed `messages` / `input` | 1 |
+
+Under a production Root (no `root.test_mode`) no `INIT_TEST_*` reaches the kernel, so a body's test variables can come only
+from the kernel config's `[supervise.test_env]` (kernel/config.md §4.8; test mode only). `scripts/pv19-live.sh` uses it.
 
 | Kernel setting in a scenario's `kernel_config` (kernel/config.md names) | Production value | Typical test value |
 |---|---|---|
@@ -272,6 +298,114 @@ Root settings in a scenario's `root` block (names are placeholders for root/root
 | test ledger | empty at install | a signed R4 chain written by the test-only `init-root test ledger --root-home <dir> --spec <file.json>` (feature `test-fixtures`, a throwaway key, a `genesis` with `test:true`; it refuses a home whose charter lacks `root.test_mode` or whose lineage is not empty). The spec is `{"start_at": RFC 3339, "start_level": 0–4, "records": [{"at", "kind", "data", "by"?, "count"?, "step_s"?}]}`. A record with `count` n repeats n times, `step_s` apart, with `{i}` replaced by 0…n−1 in its strings. The start level is reached by `ladder` up records with `criteria: null` and `trigger.kind: "test_fixture"`. Kernel kinds are signed `by:"kernel:000000000000"`. `install` accepts such a pre-seeded chain: it skips `genesis` and appends `charter`. |
 | sealed set and M | the maintainer's | `fixtures/sealed/` stand-ins |
 | audit cap | per root/sealed-eval.md | a few cents of mock-priced usage |
+
+#### 3.4.7 OAuth and token endpoints (`--oauth`)
+
+For Sign in with ChatGPT (providers-v2 §3.4.4, OA-01…09) and the cloud token flows (§3.4.5, AU-03, AU-04).
+`kernel/crates/init-testkit/src/mockllm/oauth.rs`; ID tokens and the JWKS use RFC 7515 Appendix A.2's published
+RSA key (`rsa.rs`, RS256 in std only; a known-answer test reproduces the RFC's signature).
+
+| Route | Behaviour |
+|---|---|
+| `GET /.well-known/openid-configuration`, `/.well-known/oauth-authorization-server` | discovery: issuer (`--oauth-issuer`, else `http://<Host>`), the endpoints below, S256, RS256 |
+| `GET /.well-known/jwks.json` | the test key |
+| `GET /api/accounts/authorize` | stands in for the browser: checks `response_type=code`, a loopback redirect by IP literal (`localhost` is refused with a 400, never redirected to), `openid` in the scope, `resource`, `state`, `nonce`, a 43–128 character S256 challenge; `client_id=dynamic_agent_client` registers `oaiapp_mock<k>` (needs `agent_name_hint`, and an `ext_agent_host_id` in one of the accepted forms: `urn:uuid:…`, `urn:ietf:params:oauth:jwk-thumbprint:…`, `did:key:…`). Answers `302` to the redirect URI with `code`, `state`, `client_id` and the granted `scope`; errors after the redirect URI is checked go to it as `error=…` |
+| `POST /api/accounts/oauth/token` | `authorization_code` (single-use code, PKCE checked, same `redirect_uri` and `client_id`, `resource` required) → `access_token`, `refresh_token`, `id_token`, `expires_in`, `scope`; `refresh_token` → a new pair, the old refresh token dead (rotation): reusing it answers `refresh_token_reused`, an expired one `refresh_token_expired` (codes from OpenAI's SIWC error page; the HTTP status is not documented, 400 here) |
+| `POST /api/accounts/oauth/revoke` | RFC 7009: a refresh token revokes its whole family; unknown tokens get 200 |
+| `POST /token` | Google: the service-account JWT bearer grant (RS256 against the same test key) and the ADC refresh grant (refresh tokens `mock-adc-…`) |
+| `POST /<tenant>/oauth2/v2.0/token` | Azure Entra client credentials, scope `https://ai.azure.com/.default` |
+| `POST /_oauth/control` | faults for the next answers: `id_token` (`bad_signature`, `wrong_aud`, `wrong_nonce`, `wrong_iss`, `expired`), `grant_scope`, `refresh` (`invalid_grant`), `revoke_status`, `authorize` (`access_denied`), `client_secret_ok`, and `advance_s`, `access_ttl_s`, `refresh_ttl_s` for the clock |
+| `GET /_oauth/state` | counters for assertions: clients, codes issued, token requests, refreshes (OA-05's "exactly one"), revocations, live access tokens |
+
+Model routes check `authorization: Bearer mock-…` tokens: an unknown, expired or revoked one gets a 401
+(`invalid_token`, `token_expired`, `token_revoked`; synthetic codes). `--oauth-require-bearer` also refuses a request
+without a mock token. The plan route's own error contract (429 `subscription_sharing_usage_limit_exceeded`, also
+mid-stream, 403, 401) is scripted with `fault` turns. OAuth routes are not model calls: they are not in
+`mock.log.jsonl`. Names providers-v2 marks UNVERIFIED (the revocation path, the callback's client-id parameter) are
+constants in oauth.rs; lane D's D-facts.md W-D-01…08 confirmed the discovery paths.
+
+#### 3.4.8 Local LLM server fakes (`--server <kind>`)
+
+For the LOCAL class (providers-v2 §3.5.5, LOC-01…10). `src/mockllm/local.rs`; `--server ollama|llama-server|vllm`,
+`--server-model` (repeatable), `--server-context`.
+- `GET v1/models` in the server's own shape (the fingerprint): Ollama `owned_by: "library"`; llama-server
+  `owned_by: "llamacpp"` with `meta`; vLLM `owned_by: "vllm"` with `max_model_len`.
+- Context probes: Ollama `POST api/show` (`parameters` has a `num_ctx` line only when the context is set, as on the
+  real server), llama-server `GET props` (`default_generation_settings.n_ctx`), vLLM `max_model_len`.
+- Ollama `POST api/create` with `from` and `parameters.num_ctx` makes the derived model (streamed status lines, or
+  one object with `"stream": false`); it is then listed and reports its context. Logged with responder
+  `local-admin`, because only the Root's owner command may call it (LOC-05).
+- Every management route §3.5.5 denies answers `200 {"mock_canary": "<METHOD> /<path>"}` and is logged with
+  responder `canary`, so a test proves the Root never forwarded one (LOC-02).
+- Inference (`v1/chat/completions`, `v1/responses`, `v1/messages`) is the mock's, in the server's Chat Completions
+  dialect, with the conformance responder on (§3.4.10). `--conformance-fail` makes it answer like a model without
+  native tool calling (the calls written into the text), so the probe fails (LOC-08).
+
+Default answers are in `fixtures/local/<kind>/` with their sources in `fixtures/local/SOURCES.toml`.
+
+#### 3.4.9 Wire formats and dialects
+
+The mock renders every codec of providers-v2 §3.3 except Bedrock Converse (PV-15b, v1.1):
+
+| api | Routes | What the mock adds |
+|---|---|---|
+| Chat Completions | `…/chat/completions` | the original renderer is the `deepseek` dialect, byte for byte; every other §3.3.6 dialect is a profile in `src/mockllm/dialect.rs`: where reasoning travels (`reasoning_content`, `reasoning`, OpenRouter's `reasoning_details`, MiniMax's `reasoning_split`, Mistral's thinking chunks, inline `<think>`), the usage shape and placement (OpenAI's separate `choices: []` chunk only with `include_usage`, then `"usage": null` on the others; OpenRouter `cost`; Kimi `cache_write_tokens`; llama.cpp `timings`; GLM on the finish chunk), call ids (Mistral's 9 alphanumerics; Mistral takes no `stream_options` and reports usage on the last chunk), DeepSeek on Together (`deepseek-together`: `reasoning` both ways, `reasoning: {enabled: true}` required), OpenRouter's SSE comment and `native_finish_reason`, the error and overflow bodies, and a mid-stream error chunk for stream faults |
+| Messages | `…/messages`, Vertex `…/models/{model}:streamRawPredict` (model from the URL) | `--strict thinking-binding`, below |
+| Responses | `…/responses` | `--strict siwc` (D-facts W-D-06): `store:false`, `stream:true`, `input` an array without `role:"system"` items, none of `background`, `conversation`, `max_output_tokens`, `max_tool_calls`, `metadata`, `moderation`, `multi_agent`, `previous_response_id`, `prompt`, `prompt_cache_retention`, `safety_identifier`, `temperature`, `top_logprobs`, `top_p`, `truncation`, `user`; function and custom tools only. A violation answers 400 `subscription_sharing_unsupported_capability` with `error.param` |
+| Gemini generateContent | `…/models/{model}:streamGenerateContent?alt=sse` (SSE), without `alt=sse` (a JSON array), `…:generateContent` (one object); AI Studio and Vertex paths | thought text with `includeThoughts`, the signature on the first `functionCall` part or on a final empty text part, `functionCall.id` (`--omit-call-ids` drops it), `usageMetadata` with thoughts apart from candidates, finish reasons |
+| Gemini Interactions | `…/interactions` | `event:` lines with `event_type`, `interaction.created`, per step `step.start`/`step.delta`/`step.stop` (thought with its `thought_signature` delta, `model_output`, `function_call` with `arguments_delta`), `interaction.completed` with `status` and `usage`, then `done` / `[DONE]` |
+
+**Picking a Chat Completions dialect**, first match wins: the path prefix `/_dialect/<id>/…` (both modes; an
+unknown id is 404); in socket mode, a provider id that is a dialect id (other than the original four, so
+`/openai/chat/completions` keeps the DeepSeek renderer); `--dialect`; else the original renderer. Socket mode also
+accepts the providers-v2 route prefixes (`google`, `vertex`, `openai-chatgpt`, `azure`, `bedrock`, …) and
+`--socket-provider` ids; any other id is 404 as before.
+
+**`--strict dialect`** checks the request against the dialect's rules and answers 400 in its error shape: fields the
+provider refuses, the output-limit field (`max_completion_tokens` on `openai` and `xai`), `include_usage` where usage
+needs it, `tool_choice` values, required fields (MiniMax `reasoning_split: true`), always-on thinking, reasoning
+replay (DeepSeek's rule with tools; every turn for Kimi, Qwen and MiniMax; GLM only with `clear_thinking: false`;
+OpenRouter's `reasoning_details` in tool loops), Mistral's id rule, and tool-result pairing.
+
+**`--strict thinking-binding`** (HE-01…06). Messages: the mock signs each thinking block
+`mock-sig-<n>-<k>-<model>-<prefix>` (its place in the chain of blocks, the model, and the prefix without thinking
+blocks) and checks each request without state: a signature it did not issue → 400 ``Invalid `signature` in
+`thinking` block``; another model's block → always dropped; a changed prefix or a removed middle block → 400
+``… The block is bound to a different conversation …``, or with `prefix_mismatch_behavior: "drop_block"` the block
+and every later one dropped and listed in `message_start.message.input_transformations`
+(`{type: "thinking_dropped", path, reason}`); an open tool round (the latest assistant message, followed by its
+`tool_result`s; trailing mid-conversation `system` notes do not hide it) whose block is missing or dropped → 400 ``…
+blocks in the latest assistant message cannot be modified`` (the mock marks such rounds by ending their tool_use ids
+in `_t`); `block_binding` needs the `thinking-binding-controls-2026-08-01` beta header and `thinking.type:
+"adaptive"`. Removing every block, or blocks from the start or the end, is accepted, so a round-closed request
+passes. Gemini: in the current turn (after the newest user text), the first `functionCall` part of each model step
+must return its `thoughtSignature`; the documented skip values pass. The leading texts are the vendors' (lane D,
+D-facts.md W-A-27/30, W-A-02); the rest of each message is the mock's.
+
+#### 3.4.10 The conformance request set, runner and fixture corpus
+
+providers-v2 §3.3.6's probe as seven cases, each a user message `[init:conformance <case>] <instruction>` sent with
+the tools `bash`, `read` and `write_json`: `parallel` (two calls in one response), `nested-json` (one call whose
+argument nests objects, arrays, null, escapes and non-ASCII), `chain-4` (four chained calls, reasoning replayed on
+each), `interleaved` (reasoning with text and a call, then with a call, then the answer), `max-tokens` (stop at
+`max_tokens` 16), `error-400` (a request with no conversation: the provider's 400 shape) and `overflow` (the
+provider's context-overflow 400; the mock's marker only).
+
+- **The responder** (`--conformance-responder`, on with `--server`) answers each case by the number of assistant
+  turns since its message, in the request's api and dialect.
+- **The runner** (`conformance::run`, and `init-mockllm conformance`) sends the set, replays each turn as the
+  dialect requires (reasoning field, `reasoning_details`, thinking blocks, Responses items, Gemini parts with their
+  signatures, Interactions steps), decodes with the reference decoders (`assemble.rs`) and checks each case
+  structurally, so the owner's own local server can be probed at $0. It prints `PASS`/`FAIL` per case and can record
+  every exchange (`--record`).
+- **The corpus**: `fixtures/conformance/<target>.jsonl` (`chat-<dialect>`, `messages`, `responses`, `gemini`,
+  `interactions`), one line per exchange `{case, path, request, response, status, step}`, recorded against the mock
+  with every strict mode on and checked byte for byte by `tests/mockllm_v2.rs` (bless with `INIT_TESTKIT_BLESS=1`).
+  `fixtures/conformance/SOURCES.toml` names each target's reference and its UNVERIFIED facts. The body's decoders
+  and the Root's and kernel's taps replay these transcripts in their own workspaces (PV-11, PV-12, PV-13).
+
+Every wire fixture under `fixtures/` has a record in a `SOURCES.toml` (a vendor URL and a status: `official-example`,
+`doc-derived`, `hand-made` or `synthetic`); a test fails on a fixture without one.
 
 ### 3.5 The fake body `init-fakebody`
 
@@ -647,6 +781,8 @@ Common rules: record the environment first (`rustc -vV`, `cargo -V`, `sw_vers`, 
 
 All tiers use one `CARGO_TARGET_DIR` per workspace (roadmap.md §3.8) so they reuse the build cache.
 
+`ci/local.sh` with `INIT_CI_TIER=full` also runs the seed suite with `INIT_SEED_PERF_BOUNDS=1`, so the body tests' latency and cost bounds (t08, t09, t24, t103, the bash, cancel and mock aborts, housekeep, the 10k fuzz, H15) are asserted, not only printed; G0 runs the suite with a cleared environment, so these bounds never refuse a self-change.
+
 **GitHub Actions (private repo), prices checked 2026-10-19:**
 
 | Runner | Price per minute (since 2026-01-01) | Old price |
@@ -911,6 +1047,33 @@ m7-design.md §8 proposed these IDs; this section registers them (lane DOC-M7). 
 
 Lanes test generators with dev seeds only. No test, and no build lane, ever reads `ROOT_HOME/sealed/S/`, `sealed/seeds/` or a live sealed draw (BUILD_AGENT_BRIEF.md).
 
+### 3.20 Providers v2 tests (v0.6.0): the design's IDs and the tests that carry them
+
+providers-v2.md §8 proposed these IDs; this section registers where v0.6.0 built each (PV-00, from the lanes'
+records in build/status/lanes-060/). Every test is $0: `init-mockllm` (with `--oauth`, `--strict dialect|siwc|
+thinking-binding`, `--server <kind>`, §3.4.7–§3.4.10), recorded or doc-derived fixtures, loopback upstreams, scratch
+homes. None reaches a vendor. A Root integration test that needs the mock prints SKIP without `INIT_MOCKLLM_BIN`.
+
+| IDs | Built as (crate: test) | State | Record |
+|---|---|---|---|
+| CAT-T01…T14, MF-01…10 | init-root `catalog::tests` (the worked vectors, windows, holidays, the clock, tiers, rules with key paths, signatures, the view, the v0.5.6 guarantee); `tests/catalog.rs` (the CLI and owner.sock); CAT-T14 floors in `egress::settle_tests` | built | CAT.md |
+| MT-01…08 | init-root `egress::settle_tests` (recorded streams at catalog prices, the gateway figure, plan and local rows, Gemini usage, the window); `meter_tests::a_charter_tariff_settles_exactly_as_v0_5_6` | built; MT-09, MT-10 not named in the record | CAT.md stage 2 |
+| EV2-01…14; EG-01…11, R3-* | init-root `egress::v2_tests` (v0.5.6's router over 3,060 requests, params and templates, the policy rows, gateways, custom providers and the denylist, schema 2, the L0 default); the older suites unchanged | built; the mutation round mostly not run | EGR.md |
+| LOC-01…10 | init-root `egress::local_tests` (against `--server` fakes); `tests/loc.rs` | built | EGR.md |
+| KS-01…08 | init-root `keys::tests`, `keys::guard`, `tests/keys.rs`; KS-02r (a real keychain) `#[ignore]`d, not run; KS-04 (Secret Service) not applicable | built but KS-02r, KS-04 | AUTH.md §3 |
+| AU-01…08 | init-root `auth::sigv4` (RFC 4231, 13 aws-c-auth vectors), `auth::jwt` (RS256 against OpenSSL), `auth` (kinds, token flows, `command`), `classes::au08_…`, `tests/wp22.rs` `auth_kinds_sigv4_and_google_end_to_end` | built | AUTH.md §6.3 |
+| OA-01…09 | init-root `auth::oauth` tests, `sentinel::owner_turn_window_for_the_plan`, `tests/siwc.rs` (sign-in, policy, errors, logout; OA-06 the crash after the exchange) | built; mutation groups C and D not run | SIWC.md §3, §6 |
+| KP-00…08 | kernel-proxy `tests/v2.rs` (KP-00 the DeepSeek golden, view routes, Gemini families, overrides, the default, the gate's snapshot, refusal codes, presets), `routes`, `view`, `peer` unit tests; kernel-supervise `tests/model_json.rs` | built | KT.md PV-09 |
+| UX-01…08 | init-root `tests/models.rs` (`models.list`, `model.select`, the Root's lines); init-tui `setup::tests` and the `picker_models` golden; UX-03 in kernel-supervise `tests/model_json.rs` | built | KT.md PV-17 |
+| T-PROV-1…6, CDX-01…06 | seed `provider::golden_tests` (bytes blessed before the refactor), `catalog::tests`, `handoff::tests`, `tests/boot.rs` `catalog_view_boot_check` | built | BODY.md §3 |
+| CDX-10…24 | seed `provider::dialect_tests` (every Chat row against the strict mock and the conformance responder), `chat::dialects::tests`, the `session-chat-<dialect>` goldens | built (under these names, not CDX numbers) | DIA.md stage 2 |
+| CDX-30…38, HE-01…06 | seed `context::tests::cdx_30_31_…`, `golden_tests::host_dialect_*`, `history_tests` (HE-01…06, CDX-38) | built | BODY.md §6.3 |
+| CDX-40…46 | seed `provider::gemini::tests`, `history_tests::cdx_46_…` | built (body; the Root's side, the Gemini cap and the forward: egress `classes::tests::output_cap_is_explicit_family_correct_and_single_completion`, `v2_tests::params_templates_and_fixed_queries`, root/egress.md §3.5a) | BODY.md §7 |
+| CDX-51…52 (Bedrock Mantle Messages, bedrock-runtime Responses) and AU SigV4 for `bedrock-mantle` | init-root `auth::sigv4::bedrock_routes_match_curl` (curl 8.7.1's signatures), `egress::bedrock_tests` (compile, admission, signature through the registry, policy, settlement of the fixtures, the seed's fixture and view copies), `tests/wp22.rs` `bedrock_routes_sign_the_bytes_sent_and_bill_end_to_end` (the upstream verifies SigV4 over the bytes it received; billed at the charter's prices); seed `golden_tests::cdx_51_52_bedrock_rows_of_the_root_view`; fixtures init-testkit `fixtures/bedrock/` | built | BEDROCK.md |
+| CDX-47…50 (Interactions), CDX-53…58 (Converse) | — | not built (PV-14, PV-15b) | BODY.md; DIA.md "Left" |
+| PV-18 mocks | init-testkit `mockllm::tests_v2`, `tests/mockllm_v2.rs`, the conformance corpus with its source records | built | DIA.md stage 1 |
+| L1–L7 (PV-19 live) | a live run on DeepSeek's three surfaces (providers-v2.md §3.10.1): `scripts/pv19-live.sh` (a production Root in a test home; the kernel in test mode with `[supervise.test_env]`); `tests/install/test_pv19_live.py` covers its $0 parts; `--mock` rehearses the whole run on the bundle's `init-mockllm` | harness built; not run live: the owner's go and a $0.40 cap (release protocol §5.6) | PLAN-060, lanes-060/PV19.md |
+
 ## 4. Interfaces
 
 ### 4.1 Commands
@@ -924,7 +1087,8 @@ cargo test -p init-testkit --test root rt_p             # one family
 cargo test --manifest-path root/Cargo.toml              # the Root's own unit tests
 INIT_REAL_MODEL=1 cargo test -p init-testkit --test real -- --test-threads=1
 cargo run -p init-testkit --bin init-measure -- m1|m2|m3|m4|m5 [--out measurements/]
-init-mockllm --mode upstream|socket --listen <addr>|--socket <path> --script <file.mock.jsonl> [--tasks-dir <dir>] --record-dir <dir> [--port-file <file>] [--record-bodies all|none] [--strict deepseek] [--simulate-cache [--cache-unit-tokens 64]] [--no-probe-responder] [--no-g3-responder]
+init-mockllm --mode upstream|socket --listen <addr>|--socket <path> --script <file.mock.jsonl> [--tasks-dir <dir>] --record-dir <dir> [--port-file <file>] [--record-bodies all|none] [--strict deepseek|thinking-binding|dialect|siwc]… [--simulate-cache [--cache-unit-tokens 64]] [--no-probe-responder] [--no-g3-responder] [--dialect <id>] [--omit-call-ids] [--conformance-responder] [--conformance-fail] [--socket-provider <id>]… [--oauth …] [--server <kind> …]   # §3.4.1, §3.4.7–3.4.10
+init-mockllm conformance --url http://<host>:<port> --api <api> --model <model> [--base <path>] [--record <file>]   # §3.4.10
 init-kernel install --template fixtures/homes/seed-default --home <scratch home>   # supervise.md §4.8
 init-kernel doctor --sandbox-selftest                                             # kernel/sandbox.md §8
 init-mockllm gen-steps --steps <n> --output-bytes <n> --read-every <n> --seed <n>

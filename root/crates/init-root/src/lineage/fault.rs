@@ -19,7 +19,7 @@ pub fn fires(spec: &str, point: &str, hits: &mut HashMap<String, u32>) -> Option
     })?;
     let c = hits.entry(point.to_string()).or_insert(0);
     *c += 1;
-    (*c == n).then_some(action)
+    (*c == n || n == 0).then_some(action) // `@0`: every arrival (ROOTFIX5: a delay on every status)
 }
 
 pub fn act(a: &str) -> io::Result<()> {

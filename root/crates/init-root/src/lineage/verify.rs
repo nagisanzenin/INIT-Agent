@@ -93,7 +93,7 @@ pub fn check_head(hj: Option<&Value>, last: Option<&Head>) -> Result<bool, &'sta
         None if seq.is_none() => Ok(false),
         None => Err("7: head.json names records the chain does not have (truncated?)"),
         Some(l) if seq == Some(l.seq) && hash == Some(l.hash.as_str()) => Ok(false),
-        Some(l) if (seq.is_some_and(|s| s + 1 == l.seq) && hash == Some(l.prev.as_str())) || (seq.is_none() && l.seq == 0) => Ok(true),
+        Some(l) if (seq.is_some_and(|s| s.checked_add(1) == Some(l.seq)) && hash == Some(l.prev.as_str())) || (seq.is_none() && l.seq == 0) => Ok(true),
         Some(_) => Err("7: head.json does not match the last record"),
     }
 }
@@ -108,13 +108,21 @@ pub fn audit_verify(p: &Paths, full: bool, view: bool) -> u8 {
         eprintln!("init-root: {} is missing or not a public key", key.display());
         return 1;
     };
-    let text = match fs::read_to_string(&file) {
+    let mut bytes = match fs::read(&file) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
             eprintln!("init-root: {}: {e}", file.display());
             return 1;
         }
+    };
+    // ROOTFIX2: bytes after the last newline are an append the Root did not finish (it stopped hard mid-write, or is writing
+    // now): never acknowledged, so not a record. The complete records are checked; the next Root start sets the rest aside.
+    let torn = bytes.len() - bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    bytes.truncate(bytes.len() - torn);
+    let Ok(text) = String::from_utf8(bytes) else {
+        println!("lineage INVALID: {} is not UTF-8", file.display());
+        return 1;
     };
     let ch = charter::load(&p.r("state/charter.active.toml"), &p.ctx()).ok();
     let tail = ch.as_ref().map_or(TAIL, |l| l.ch.root.lineage_verify_tail.max(1) as u64);
@@ -146,7 +154,33 @@ pub fn audit_verify(p: &Paths, full: bool, view: bool) -> u8 {
     let head = c.head.as_ref().map_or_else(|| "none".to_string(), |h| format!("seq {} {}", h.seq, h.hash));
     let scope = if from == 0 { "full".to_string() } else { format!("signatures over the last {tail}") };
     println!("lineage ok: {n} records, head {head} ({scope}, {} ms)", t0.elapsed().as_millis());
+    if torn > 0 {
+        println!("{}", torn_note(view, torn, &p.cmd("audit verify")));
+    }
+    if !view {
+        let mut set: Vec<_> = fs::read_dir(p.r("lineage")).into_iter().flatten().flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("torn-") && n.ends_with(".bin"))).collect();
+        set.sort_by_key(|e| e.file_name());
+        for e in set {
+            let len = e.metadata().map_or(0, |m| m.len());
+            println!("lineage: set aside at a Root start: lineage/{} ({len} bytes of an incomplete append; no record was removed)", e.file_name().to_string_lossy());
+        }
+    }
     0
+}
+
+/// The audit's line for `torn` bytes after the last newline. REV-E-ROOT RE-N5: of the published view (`--view`), which has
+/// no `head.json` and which the Root rewrites from its own lineage (`rebuild_view`), what is true of that copy. `verify`:
+/// this install's `audit verify` as the owner types it (`Paths::cmd`; ROOTFIX4: `init-root` is not on the owner's PATH).
+fn torn_note(view: bool, torn: usize, verify: &str) -> String {
+    if view {
+        return format!("lineage: the published view ends in {torn} bytes with no newline, not part of the chain: a record the Root was \
+            copying, or a copy cut short (this view has no head.json to tell which). The records above are intact; the Root rewrites \
+            this view from its own lineage at its next record or start, and `{verify}` (without --view) checks that one");
+    }
+    format!("lineage: the last append is incomplete: {torn} bytes after the head with no newline, a record the Root was writing when \
+        it stopped (or is writing now) and never acknowledged. It is not part of the chain; the records above are intact, and the \
+        next Root start sets those bytes aside in lineage/torn-<time>.bin")
 }
 
 /// What a valid offline check shows, and what it does not (printed after `lineage ok`).
@@ -338,5 +372,18 @@ mod file_tests {
         assert_eq!(check(&d, "", &key, None).unwrap_err(), (1, "lineage INVALID: the file has no records".into()));
         assert_eq!(file_verify(&d.join("missing.jsonl"), &key, None).unwrap_err().0, 1);
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// REV-E-ROOT RE-N5: `audit verify --view` over a view that ends in an incomplete line says what is true of the
+    /// published view (no head.json; the Root rewrites it), not that a start sets bytes aside in ROOT_HOME/lineage.
+    #[test]
+    fn an_incomplete_view_is_described_as_the_view() {
+        // ROOTFIX4: the command it names is this install's, runnable as printed (never a bare `init-root`)
+        let verify = util::root_cmd_for(Path::new("/private/tmp/i5/r"), None, "audit verify");
+        let v = torn_note(true, 7, &verify);
+        assert!(v.contains("published view ends in 7 bytes") && v.contains("rewrites this view") && !v.contains("torn-"), "{v}");
+        assert!(v.contains("`INIT_ROOT_HOME=/private/tmp/i5/r /private/tmp/i5/r/bin/init-root audit verify` (without --view)"), "{v}");
+        let own = torn_note(false, 7, &verify);
+        assert!(own.contains("7 bytes after the head") && own.contains("lineage/torn-<time>.bin"), "{own}");
     }
 }

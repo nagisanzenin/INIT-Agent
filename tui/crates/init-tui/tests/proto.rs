@@ -657,3 +657,18 @@ fn slash_lines_in_line_mode() {
     assert_eq!(out.matches("[tui] /stats: not a TUI command").count(), 2, "another line in between: asked again: {out}");
     cleanup(&fx.dir);
 }
+
+/// v0.6.0 (U2; user session v0.5.6-new: `/quit` was not a command): `/quit` and `/exit` end line mode as stdin's end does:
+/// the lines before them go out, nothing after them is read, and neither word reaches the model.
+#[test]
+fn quit_and_exit_in_line_mode() {
+    for word in ["/quit", "/exit"] {
+        let fx = Fixture::start(&format!("q{}", &word[1..2]));
+        let o = run(&fx.rh, &["--plain", "--timeout", "10"], &format!("hello\n{word}\nafter\n"), 15);
+        assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+        let lines: Vec<String> = fx.received().iter().filter(|r| r.frame["t"] == "line").map(|r| r.frame["text"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(lines, ["hello"], "{word}: {}", text(&o));
+        assert!(fx.received().iter().any(|r| r.frame["t"] == "detach"), "{word}");
+        cleanup(&fx.dir);
+    }
+}

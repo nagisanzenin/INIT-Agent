@@ -458,6 +458,18 @@ Seed values. body/provider.md §3.2 owns them and has adopted these (with `mock`
 | `breakpoints` | `None` (automatic) | `Anthropic{max:4}` | `OpenAiExplicit{max:4}` on GPT-5.6+, else `None` |
 | `replay_raw_arguments` | true | false (input is an object) | true |
 
+**Rendering (v0.6, providers-v2 PV-12).** Every api is rendered by the same engine: a fixed part per head, target and
+session (`render::Layout`: the fields other than the message list and the output limit, plus the list's leading
+element) and one cached byte piece per projected message. Chat Completions renders its pieces itself (§3.10.1,
+adjusted by the target's dialect). Messages and Responses render each run of user-side messages between two assistant
+messages as one piece through their adapters' per-message functions (Messages merges what follows tool results into
+the results' user message), and take their fixed part from the adapter's own request with no messages. So the running
+body and the adapters' `build` send the same bytes (tested over 40 random steps per api), and a closed message is
+serialized once per epoch, as for DeepSeek (§6 rank 7). The Responses fixed part holds `prompt_cache_key`, so `/new`
+rebuilds it. Gemini generateContent (PV-13) renders the same way: `contents` is the list, the output limit is
+`generationConfig.maxOutputTokens`, and a run's user-side messages become one `user` Content (a
+`functionResponse` part per result, then the text of steers and notes, which are user text on Gemini).
+
 #### 3.10.1 DeepSeek (Chat Completions, first adapter)
 
 Request skeleton. ICJ, so the keys are sorted; `…` marks elided content. Wire details (for example, no `stream_options`, since usage arrives on the last chunk anyway) are body/provider.md's:
@@ -546,7 +558,7 @@ Breakpoint placement (at most 4):
 - All TTLs are 5 minutes. Tool steps arrive well under 5 minutes apart. A gap of 5–60 minutes waiting for the owner costs one re-write. A `max_tokens:0` keep-alive is listed as a growth pattern, not seed.
 - The summarizer fork (§3.12.3) omits A and puts B3 on the last block before the summary prompt, so it reads the whole conversation from cache and writes nothing reusable.
 
-Epoch handling: at a mask or compaction epoch, the projection omits **all** thinking blocks that precede the epoch event (`strip_thinking_before_epoch`). This is valid under preserved thinking ("all of them"), and blocks produced after the epoch are bound to the new prefix. An assistant message left with no blocks gets one text block `"[no visible output]"`. **Never start an epoch inside an open tool round**: epochs start only at turn boundaries, after results are appended. The adapter sends `thinking-binding-controls-2026-08-01` with `prefix_mismatch_behavior:"error"` in tests and `"drop_block"` in production, and logs any non-empty `input_transformations` as `error{code:"thinking_dropped"}`. This is how any accidental history edit gets caught.
+Epoch handling: at a mask or compaction epoch, the projection omits **all** thinking blocks that precede the epoch event (`strip_thinking_before_epoch`). This is valid under preserved thinking ("all of them"), and blocks produced after the epoch are bound to the new prefix. An assistant message left with no blocks gets one text block `"[no visible output]"`. Epochs start at turn boundaries, after results are appended, which is usually **inside an open tool round**: the newest assistant message made tool calls and the next request returns their results, so its thinking block must come back unmodified, yet it is bound to the prefix the epoch edits. **Round-close (v0.6, providers-v2 §3.3.12)** resolves it on every `closed_round` codec (Messages, Responses; `Target.edit_rule`): the epoch event (`mask`, `compaction`, or a `reload` that changed the head, which is an epoch on these codecs too) records `round_closed`, the id of that assistant message, and for the whole epoch the projection renders it as text only (its own text, then `[called <name> <arguments>]` per call) and its results as one user message (`[result of <name> (<call id>)]` then each result's content, masked as any other, in call order) before any steer. No `tool_use` is left for a `tool_result` to answer, and no thinking block has to be returned. The flattened bytes are computed from the log at every request of the epoch, so they repeat byte for byte (HE-05). `free` codecs (Chat Completions with a plain reasoning field) close nothing. A model switch into an open round on a `closed_round` codec is an edit too: the boot appends a `mask` event with no entries, `cause: "handoff"` and `round_closed` (HE-06). The compaction fork edits nothing (it only appends its prompt), so it needs no round-close (HE-04). The adapter sends `thinking-binding-controls-2026-08-01` with `prefix_mismatch_behavior:"error"` in tests and `"drop_block"` in production, and logs any non-empty `input_transformations` as `error{code:"thinking_dropped"}`. This is how any accidental history edit gets caught.
 
 #### 3.10.3 OpenAI (Responses)
 
@@ -601,6 +613,7 @@ Extraction is defined on the **request body as sent**, so the kernel proxy can r
 | `chat_completions` · `openai-chat` | array of `content` of the leading run of `messages` with `role:"system"` | `tools` | `reasoning_effort`, `thinking`, `tool_choice`, `user_id` |
 | `messages` · `anthropic` | `system` (string or array) | `tools` | `output_config`, `speed`, `thinking`, `tool_choice` |
 | `responses` · `openai-responses` | `{"instructions": <instructions or null>, "items": <leading run of input items with role developer or system>}` | `tools` | `prompt_cache_options`, `reasoning`, `text`, `tool_choice` |
+| `gemini_generate` · Gemini (v0.6, PV-13) | `systemInstruction` | `tools` | `thinkingConfig` (from `generationConfig`; its `maxOutputTokens` is excluded like `max_tokens`), `toolConfig`. `model` is in the URL, so it hashes as `null` |
 
 - "Cache markers removed" means deleting every `cache_control` key (Anthropic) and every `prompt_cache_breakpoint` key (OpenAI) at any depth. Markers do not change cached content, and moving them is valid under preserved thinking.
 - `prompt_cache_key`, `stream`, `max_tokens`, `store`, `include` and `parallel_tool_calls` are excluded: they route or shape output but are not prefix content.
@@ -1165,7 +1178,8 @@ Writers emit only the fields listed here. Readers accept and ignore unknown fiel
                               "head_hash_before": {"$ref": "#/$defs/hash"},
                               "head_hash_after": {"$ref": "#/$defs/hash"},
                               "error": {"type": ["string", "null"]},
-                              "text": {"$ref": "#/$defs/text"}}},
+                              "text": {"$ref": "#/$defs/text"},
+                              "round_closed": {"$ref": "#/$defs/id", "description": "as on mask, when the reload changed the head on a closed_round codec"}}},
     "signal": {"required": ["ctx_tokens", "ctx_permille", "text"],
                "properties": {"ctx_tokens": {"$ref": "#/$defs/uint"},
                               "ctx_permille": {"$ref": "#/$defs/permille"},
@@ -1188,7 +1202,9 @@ Writers emit only the fields listed here. Readers accept and ignore unknown fiel
                                                        "input": {"type": "object", "description": "part input only: the masked input object, replayed as ICJ in place of the raw arguments"}}}},
                             "tokens_before": {"$ref": "#/$defs/uint"},
                             "tokens_after_est": {"$ref": "#/$defs/uint"},
-                            "n": {"$ref": "#/$defs/uint"}}},
+                            "n": {"$ref": "#/$defs/uint"},
+                            "round_closed": {"$ref": "#/$defs/id", "description": "the assistant message whose open tool round this epoch closed (providers-v2 §3.3.12)"},
+                            "cause": {"enum": ["handoff", "forced"], "description": "why an epoch started below the thresholds"}}},
     "compaction": {"required": ["summary", "text", "first_kept_id", "through_id", "tokens_before", "tokens_after_est", "n", "trigger", "artifacts"],
                    "properties": {"summary": {"type": "string", "description": "the <summary> block"},
                                   "text": {"$ref": "#/$defs/text"},
@@ -1203,7 +1219,8 @@ Writers emit only the fields listed here. Readers accept and ignore unknown fiel
                                   "owner_msgs": {"type": "array", "items": {"$ref": "#/$defs/id"}},
                                   "summarizer": {"type": "object", "properties": {"model": {"type": "string"}, "usage": {"$ref": "#/$defs/usage"}}},
                                   "retries": {"$ref": "#/$defs/uint"},
-                                  "repaired_ids": {"type": "array", "items": {"type": "string"}}}},
+                                  "repaired_ids": {"type": "array", "items": {"type": "string"}},
+                                  "round_closed": {"$ref": "#/$defs/id", "description": "as on mask"}}},
     "branch": {"required": ["from_leaf", "reason"],
                "properties": {"from_leaf": {"$ref": "#/$defs/id"},
                               "reason": {"enum": ["owner", "handoff_failed", "agent"]},
@@ -1292,7 +1309,8 @@ pub trait ContextHooks {
     /// update_failed with parent_id = leaf (branch-back, §3.4.1), deduplicated by its seq.
     /// The leaf returns to `leaf` either way (with no failure, B1's events stay off the path).
     fn resume(&mut self, log_len: u64, leaf: &str, failure: Option<serde_json::Value>) -> io::Result<()>;
-    /// The leaf is an owner message, a steer, a harness message, or a complete result set.
+    /// The leaf is an owner message, a steer, a harness message, or a complete result set; not the
+    /// owner's pause note (`[init:paused]`) or a turn-ending `error` after the leaf (from v0.6.0).
     fn has_pending_work(&self) -> bool;
     /// Provider reported ContextOverflow: next_request runs one emergency compaction (§3.12.6).
     fn request_emergency_compaction(&mut self);

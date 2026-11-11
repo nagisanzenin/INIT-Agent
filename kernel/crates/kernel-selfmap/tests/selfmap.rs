@@ -161,6 +161,7 @@ fn component<'a>(v: &'a Value, id: &str) -> &'a Value {
 /// The whole committed file: components, markers, tools, extensions, budget, schema validity, no `live`.
 #[test]
 fn generates_the_committed_file() {
+    ext_builds(); // the shared wasm builds, outside this test's bound (KSFIX2)
     let _wd = init_testkit::watchdog::arm("generates_the_committed_file", Duration::from_secs(840));
     let b = body_fixture("full", &["count-lines", "uses-process"]);
     let g = gen_body(&b, FileSetMode::Walk);
@@ -303,6 +304,7 @@ fn generates_the_committed_file() {
 /// S-01: byte-identical output twice, and with a different HOME, TZ and locale.
 #[test]
 fn s01_determinism() {
+    ext_builds(); // the shared wasm builds, outside this test's bound (KSFIX2)
     let _wd = init_testkit::watchdog::arm("s01_determinism", Duration::from_secs(90));
     let b = body_fixture("s01", &["count-lines"]);
     let outs: Vec<Vec<u8>> = [
@@ -482,6 +484,7 @@ fn s06_marker_conflict_and_grammar() {
 /// S-07: `feat` adds `ext/uses-process` whose marker is `none`, but the trailer says `loops-on-repl`.
 #[test]
 fn s07_trailer_marker_cross_check() {
+    ext_builds(); // the shared wasm builds, outside this test's bound (KSFIX2)
     let _wd = init_testkit::watchdog::arm("s07_trailer_marker_cross_check", Duration::from_secs(600));
     let p = body_fixture("s07p", &[]);
     let r = body_fixture("s07r", &["uses-process"]);
@@ -515,6 +518,7 @@ fn s07_trailer_marker_cross_check() {
 /// S-08: WIT extraction from the binary.
 #[test]
 fn s08_wit_extraction() {
+    ext_builds(); // the shared wasm builds, outside this test's bound (KSFIX2)
     let _wd = init_testkit::watchdog::arm("s08_wit_extraction", WD);
     let cl = wit_inventory(&std::fs::read(count_lines_wasm()).unwrap()).unwrap();
     let names: Vec<&str> = cl.exports.iter().map(WitItem::name).collect();
@@ -564,6 +568,7 @@ fn s08_wit_extraction() {
 /// S-09: a describe that loops, one that reads a file, one that is not deterministic.
 #[test]
 fn s09_describe_contract_failures() {
+    ext_builds(); // the shared wasm builds, outside this test's bound (KSFIX2)
     let _wd = init_testkit::watchdog::arm("s09_describe_contract_failures", Duration::from_secs(40));
     let runner = DescribeRunner::new(vec![bin().into_os_string()]);
     let cwd = home("s09");
@@ -702,6 +707,7 @@ fn s11_token_count_fixture() {
 /// debug bound here is 20 s and the release number is recorded in build/status/WP9.md.
 #[test]
 fn s12_performance() {
+    ext_builds(); // the shared wasm builds, outside this test's bound (KSFIX2)
     let _wd = init_testkit::watchdog::arm("s12_performance", WD);
     let b = body_fixture("s12", &["count-lines", "echo", "uses-process"]);
     let out = b.home.join("out/self.json");
@@ -731,6 +737,7 @@ fn s12_performance() {
 /// against the v2 schemas.
 #[test]
 fn real_seed_and_kernel_trees() {
+    ext_builds(); // the shared wasm builds, outside this test's bound (KSFIX2)
     let _wd = init_testkit::watchdog::arm("real_seed_and_kernel_trees", Duration::from_secs(900));
     let h = home("real");
     let comps = h.join("components");

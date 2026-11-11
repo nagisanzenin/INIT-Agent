@@ -16,6 +16,54 @@ pub enum Family {
     Responses,
 }
 
+/// The Gemini APIs (PV-18). They are kept apart from [`Family`], whose three variants callers match on
+/// exhaustively; a Gemini request's view and render context carry `Family::Chat` as a placeholder that no
+/// Gemini code path reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gemini {
+    /// generateContent: `…/models/{model}:streamGenerateContent` (SSE with `?alt=sse`, else a JSON array)
+    /// and `…:generateContent` (one JSON object) (providers-v2 §3.3.5).
+    Generate,
+    /// Interactions: `…/interactions` (providers-v2 §3.3.5).
+    Interactions,
+}
+
+impl Gemini {
+    /// The Gemini API an API path names, if any.
+    pub fn from_api_path(path: &str) -> Option<Gemini> {
+        let p = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+        if gemini_method(p).is_some() {
+            Some(Gemini::Generate)
+        } else if p.ends_with("/interactions") || p == "interactions" {
+            Some(Gemini::Interactions)
+        } else {
+            None
+        }
+    }
+}
+
+/// Every API the mock speaks, for code that handles all five (PV-18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Chat,
+    Messages,
+    Responses,
+    GeminiGenerate,
+    GeminiInteractions,
+}
+
+impl Kind {
+    pub fn of(family: Family, gemini: Option<Gemini>) -> Kind {
+        match (gemini, family) {
+            (Some(Gemini::Generate), _) => Kind::GeminiGenerate,
+            (Some(Gemini::Interactions), _) => Kind::GeminiInteractions,
+            (None, Family::Chat) => Kind::Chat,
+            (None, Family::Messages) => Kind::Messages,
+            (None, Family::Responses) => Kind::Responses,
+        }
+    }
+}
+
 impl Family {
     /// The family for an API path (without the proxy's `/<provider_id>` part).
     pub fn from_api_path(path: &str) -> Option<Family> {
@@ -26,10 +74,57 @@ impl Family {
             Some(Family::Messages)
         } else if p.ends_with("/responses") || p == "responses" {
             Some(Family::Responses)
+        } else if p.ends_with(":streamRawPredict") || p.ends_with(":rawPredict") {
+            // Anthropic on Vertex: the model is in the URL (providers-v2 §3.3.4; PV-18).
+            Some(Family::Messages)
         } else {
             None
         }
     }
+}
+
+/// `streamGenerateContent` or `generateContent` when `path` (no query) is a Gemini model method,
+/// `…models/<model>:<method>`.
+pub fn gemini_method(path: &str) -> Option<&'static str> {
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let (_, method) = last.split_once(':')?;
+    let models = path.contains("models/");
+    match method {
+        "streamGenerateContent" if models => Some("streamGenerateContent"),
+        "generateContent" if models => Some("generateContent"),
+        _ => None,
+    }
+}
+
+/// The model id a URL names (`…/models/<model>:<method>`), percent-decoded, for the families whose body has no
+/// `model` (Gemini, Anthropic on Vertex).
+pub fn model_from_path(path: &str) -> Option<String> {
+    let p = path.split('?').next().unwrap_or(path);
+    let rest = &p[p.rfind("models/")? + "models/".len()..];
+    let model = rest.split(':').next().unwrap_or(rest);
+    (!model.is_empty()).then(|| percent_decode(model))
+}
+
+/// Decode `%XX` escapes (invalid escapes are kept as they are).
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Normalized message role.
@@ -81,7 +176,10 @@ impl NMsg {
 /// A parsed request.
 #[derive(Clone, Debug)]
 pub struct ReqView {
+    /// `Family::Chat` as a placeholder when `gemini` is set.
     pub family: Family,
+    /// A Gemini API request (PV-18).
+    pub gemini: Option<Gemini>,
     pub value: Value,
     pub model: Option<String>,
     pub msgs: Vec<NMsg>,
@@ -139,8 +237,40 @@ struct RawResponses<'a> {
     input: Option<Vec<&'a RawValue>>,
 }
 
+#[derive(Deserialize)]
+struct RawGemini<'a> {
+    #[serde(borrow, default, rename = "systemInstruction")]
+    system: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    tools: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    contents: Option<Vec<&'a RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct RawInteractions<'a> {
+    #[serde(borrow, default)]
+    system_instruction: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    tools: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    input: Option<&'a RawValue>,
+}
+
 /// Parse a request body of `family`. Errors are invalid JSON or a body that is not an object.
 pub fn parse(family: Family, body: &[u8]) -> Result<ReqView, String> {
+    parse_kind(Kind::of(family, None), body)
+}
+
+/// Parse a request body of any [`Kind`] (PV-18).
+pub fn parse_kind(kind: Kind, body: &[u8]) -> Result<ReqView, String> {
+    let (family, gemini) = match kind {
+        Kind::Chat => (Family::Chat, None),
+        Kind::Messages => (Family::Messages, None),
+        Kind::Responses => (Family::Responses, None),
+        Kind::GeminiGenerate => (Family::Chat, Some(Gemini::Generate)),
+        Kind::GeminiInteractions => (Family::Chat, Some(Gemini::Interactions)),
+    };
     let value: Value =
         serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?;
     if !value.is_object() {
@@ -155,8 +285,8 @@ pub fn parse(family: Family, body: &[u8]) -> Result<ReqView, String> {
     let mut prefix = Vec::new();
     let mut prompt = Vec::new();
     let (msgs, tool_names);
-    match family {
-        Family::Chat => {
+    match kind {
+        Kind::Chat => {
             let raw: RawChat =
                 serde_json::from_slice(body).map_err(|e| format!("invalid request: {e}"))?;
             let rm = raw.messages.unwrap_or_default();
@@ -173,7 +303,7 @@ pub fn parse(family: Family, body: &[u8]) -> Result<ReqView, String> {
             msgs = chat_msgs(&value);
             tool_names = names(&value, |t| t.get("function").and_then(|f| f.get("name")));
         }
-        Family::Messages => {
+        Kind::Messages => {
             let raw: RawMessages =
                 serde_json::from_slice(body).map_err(|e| format!("invalid request: {e}"))?;
             if let Some(s) = raw.system {
@@ -189,7 +319,7 @@ pub fn parse(family: Family, body: &[u8]) -> Result<ReqView, String> {
             msgs = messages_msgs(&value);
             tool_names = names(&value, |t| t.get("name"));
         }
-        Family::Responses => {
+        Kind::Responses => {
             let raw: RawResponses =
                 serde_json::from_slice(body).map_err(|e| format!("invalid request: {e}"))?;
             let items = raw.input.unwrap_or_default();
@@ -213,9 +343,51 @@ pub fn parse(family: Family, body: &[u8]) -> Result<ReqView, String> {
             msgs = responses_msgs(&value);
             tool_names = names(&value, |t| t.get("name"));
         }
+        Kind::GeminiGenerate => {
+            // Prefix: `systemInstruction` + `tools` (log-context's Gemini head object, providers-v2 §3.3.2).
+            let raw: RawGemini =
+                serde_json::from_slice(body).map_err(|e| format!("invalid request: {e}"))?;
+            if let Some(s) = raw.system {
+                prefix.extend_from_slice(s.get().as_bytes());
+            }
+            if let Some(t) = raw.tools {
+                prefix.extend_from_slice(t.get().as_bytes());
+            }
+            prompt.extend_from_slice(&prefix);
+            for m in raw.contents.unwrap_or_default() {
+                prompt.extend_from_slice(m.get().as_bytes());
+            }
+            msgs = gemini_msgs(&value);
+            tool_names = gemini_tool_names(&value);
+        }
+        Kind::GeminiInteractions => {
+            let raw: RawInteractions =
+                serde_json::from_slice(body).map_err(|e| format!("invalid request: {e}"))?;
+            if let Some(s) = raw.system_instruction {
+                prefix.extend_from_slice(s.get().as_bytes());
+            }
+            if let Some(t) = raw.tools {
+                prefix.extend_from_slice(t.get().as_bytes());
+            }
+            prompt.extend_from_slice(&prefix);
+            match raw.input {
+                Some(i) if i.get().trim_start().starts_with('[') => {
+                    let items: Vec<&RawValue> = serde_json::from_str(i.get())
+                        .map_err(|e| format!("invalid request: {e}"))?;
+                    for it in items {
+                        prompt.extend_from_slice(it.get().as_bytes());
+                    }
+                }
+                Some(i) => prompt.extend_from_slice(i.get().as_bytes()),
+                None => {}
+            }
+            msgs = interactions_msgs(&value);
+            tool_names = names(&value, |t| t.get("name"));
+        }
     }
     Ok(ReqView {
         family,
+        gemini,
         model,
         msgs,
         tool_names,
@@ -413,6 +585,183 @@ fn responses_msgs(v: &Value) -> Vec<NMsg> {
                     out.push(NMsg::new(role, text));
                 }
             }
+        }
+    }
+    out
+}
+
+/// Function names declared in a Gemini request (`tools[].functionDeclarations[].name`).
+fn gemini_tool_names(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in v
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for f in t
+            .get("functionDeclarations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(n) = f.get("name").and_then(Value::as_str) {
+                out.push(n.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Text of Gemini parts that are not thoughts.
+fn gemini_text(parts: &[Value]) -> String {
+    parts
+        .iter()
+        .filter(|p| p.get("thought") != Some(&Value::Bool(true)))
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// The id a Gemini function call or response is matched by: its `id`, else its `name` (ids are optional,
+/// providers-v2 §3.3.5).
+fn gemini_call_key(o: &Value) -> Option<String> {
+    o.get("id")
+        .or_else(|| o.get("name"))
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+fn gemini_msgs(v: &Value) -> Vec<NMsg> {
+    let mut out = Vec::new();
+    if let Some(parts) = v
+        .get("systemInstruction")
+        .and_then(|s| s.get("parts"))
+        .and_then(Value::as_array)
+    {
+        out.push(NMsg::new(Role::System, gemini_text(parts)));
+    }
+    for c in v
+        .get("contents")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let parts: &[Value] = c
+            .get("parts")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if c.get("role").and_then(Value::as_str) == Some("model") {
+            let mut n = NMsg::new(Role::Assistant, gemini_text(parts));
+            for p in parts {
+                if p.get("thought") == Some(&Value::Bool(true))
+                    || p.get("thoughtSignature").is_some()
+                {
+                    n.has_reasoning = true;
+                }
+                if let Some(id) = p.get("functionCall").and_then(gemini_call_key) {
+                    n.call_ids.push(id);
+                }
+            }
+            out.push(n);
+            continue;
+        }
+        for p in parts {
+            if let Some(fr) = p.get("functionResponse") {
+                let text = fr
+                    .get("response")
+                    .map(super::canon::to_string)
+                    .unwrap_or_default();
+                let mut n = NMsg::new(Role::Tool, text);
+                n.tool_call_id = gemini_call_key(fr);
+                out.push(n);
+            }
+        }
+        let text = gemini_text(parts);
+        if !text.is_empty() || !parts.iter().any(|p| p.get("functionResponse").is_some()) {
+            out.push(NMsg::new(Role::User, text));
+        }
+    }
+    out
+}
+
+/// Text of an Interactions `content` list (`[{"type":"text","text"}]`) or of a plain string.
+fn interactions_text(c: Option<&Value>) -> String {
+    match c {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|i| i.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => content_text(other),
+    }
+}
+
+fn interactions_msgs(v: &Value) -> Vec<NMsg> {
+    let mut out: Vec<NMsg> = Vec::new();
+    if let Some(s) = v.get("system_instruction") {
+        let text = match s {
+            Value::String(t) => t.clone(),
+            o => o
+                .get("parts")
+                .and_then(Value::as_array)
+                .map(|p| gemini_text(p))
+                .unwrap_or_default(),
+        };
+        out.push(NMsg::new(Role::System, text));
+    }
+    let items: Vec<Value> = match v.get("input") {
+        Some(Value::String(s)) => {
+            vec![serde_json::json!({"type":"user_input","content":[{"type":"text","text":s}]})]
+        }
+        Some(Value::Array(a)) => a.clone(),
+        Some(o @ Value::Object(_)) => vec![o.clone()],
+        _ => vec![],
+    };
+    // Consecutive model-side steps (thought, model_output, function_call) form one assistant turn.
+    let mut open = false;
+    for it in &items {
+        let ty = it.get("type").and_then(Value::as_str);
+        let role = it.get("role").and_then(Value::as_str);
+        let model_side = matches!(ty, Some("thought" | "model_output" | "function_call"))
+            || (ty.is_none() && role == Some("model"));
+        if model_side {
+            if !open {
+                out.push(NMsg::new(Role::Assistant, String::new()));
+                open = true;
+            }
+            let Some(last) = out.last_mut() else { continue };
+            match ty {
+                Some("thought") => last.has_reasoning = true,
+                Some("function_call") => {
+                    if let Some(id) = it.get("id").and_then(Value::as_str) {
+                        last.call_ids.push(id.into());
+                    }
+                }
+                Some(_) => last.text.push_str(&interactions_text(it.get("content"))),
+                None => {
+                    let parts: &[Value] = it
+                        .get("parts")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    last.text.push_str(&gemini_text(parts));
+                }
+            }
+            continue;
+        }
+        open = false;
+        if ty == Some("function_result") {
+            let mut n = NMsg::new(Role::Tool, interactions_text(it.get("result")));
+            n.tool_call_id = it.get("call_id").and_then(Value::as_str).map(String::from);
+            out.push(n);
+        } else {
+            let text = match it.get("parts").and_then(Value::as_array) {
+                Some(p) => gemini_text(p),
+                None => interactions_text(it.get("content")),
+            };
+            out.push(NMsg::new(Role::User, text));
         }
     }
     out

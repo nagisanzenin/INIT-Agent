@@ -234,6 +234,18 @@ pub fn own_test_vars() -> BTreeMap<String, String> {
     std::env::vars().filter(|(k, _)| k.starts_with("INIT_TEST_")).collect()
 }
 
+/// A body's test variables: the kernel's own environment, then the config's `[supervise.test_env]`
+/// (kernel/config.md §4.8), which wins on a clash. `body_env` copies them in test mode only, and
+/// the config loader refuses the table outside test mode, so with no table this is `own_test_vars`.
+pub fn test_vars(cfg: &crate::config::KernelCfg) -> BTreeMap<String, String> {
+    merge_test_env(own_test_vars(), &cfg.supervise.test_env)
+}
+
+fn merge_test_env(mut own: BTreeMap<String, String>, table: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    own.extend(table.iter().map(|(k, v)| (k.clone(), v.clone())));
+    own
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +302,49 @@ mod tests {
         let m = body_env(&BodyEnv { test_mode: true, ..e });
         assert_eq!((m["INIT_TEST"].as_str(), m["INIT_TEST_X"].as_str()), ("1", "1"));
         assert!(!m.contains_key("ANTHROPIC_API_KEY"));
+    }
+
+    /// `[supervise.test_env]` (providers-v2 PV-19). With no table the body's environment is exactly
+    /// what the kernel's own environment gives, in test mode and outside it; with one, its variables
+    /// are added in test mode only and win over the kernel's own on a clash.
+    #[test]
+    fn config_test_env_merges_and_absent_changes_nothing() {
+        let own = BTreeMap::from([("INIT_TEST_X".to_string(), "env".to_string()), ("INIT_TEST_API".to_string(), "responses".to_string())]);
+        let sp = sp();
+        let env_of = |test_mode: bool, tv: &BTreeMap<String, String>| {
+            body_env(&BodyEnv {
+                root: Path::new("/h"),
+                run_dir: Path::new("/h/run"),
+                session: "s",
+                sha: "a",
+                boot_id: "b",
+                boot_reason: "cold",
+                body_id: "b0",
+                mode: "normal",
+                kernel_version: "0.1.0",
+                sandbox: &sp,
+                test_mode,
+                test_vars: tv,
+                access: None,
+            })
+        };
+        // no table: the merged map is the kernel's own, so the environment is identical, entry for entry
+        let none = merge_test_env(own.clone(), &BTreeMap::new());
+        assert_eq!(none, own);
+        for tm in [false, true] {
+            assert_eq!(env_of(tm, &none), env_of(tm, &own), "test_mode {tm}");
+        }
+        assert_eq!(test_vars(&crate::config::KernelCfg::default()), own_test_vars());
+        // a table: added, and the config wins over the kernel's own environment
+        let table = BTreeMap::from([("INIT_TEST_API".to_string(), "messages".to_string()), ("INIT_TEST_FORCE_EPOCH".to_string(), "3".to_string())]);
+        let merged = merge_test_env(own.clone(), &table);
+        let m = env_of(true, &merged);
+        assert_eq!((m["INIT_TEST"].as_str(), m["INIT_TEST_API"].as_str(), m["INIT_TEST_FORCE_EPOCH"].as_str(), m["INIT_TEST_X"].as_str()), ("1", "messages", "3", "env"));
+        assert_eq!(m.len(), env_of(true, &own).len() + 1, "one new variable, one replaced");
+        // outside test mode nothing of either source reaches the body
+        let m = env_of(false, &merged);
+        assert!(m.keys().all(|k| !k.starts_with("INIT_TEST")), "{m:?}");
+        assert_eq!(m, env_of(false, &BTreeMap::new()));
     }
 
     /// ADR-009: the workspace and access reach the body as `INIT_WORKSPACE` / `INIT_ACCESS`; no

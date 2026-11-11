@@ -376,8 +376,9 @@ impl Level {
             "harm" if root && d["signal"] == "quarantine_debt" && d["action"] == "demote" => Some("quarantine_debt"),
             // direct harm rollbacks in the last 30 closed groups above twice the current level's threshold
             "change_close" if root && d["attribution"] == "direct" && self.level >= 1 => {
+                // v0.6.0 (lane E2): a level above L4 (no Root writes one; `verify` reports it) keeps L4's threshold, no panic
                 let direct = self.closes.iter().filter(|x| **x).count() as u64;
-                (direct > 2 * NEED[(self.level - 1) as usize].direct_max).then_some("harm_rate")
+                (direct > 2 * NEED[(self.level - 1).min(3) as usize].direct_max).then_some("harm_rate")
             }
             _ => None,
         };
@@ -412,7 +413,7 @@ impl Level {
     }
 
     /// ADR-011 §7.2: the criteria for `level + 1` as `[{id, have, need, met}]`.
-    fn criteria(&self, now: i64) -> Vec<Value> {
+    pub(crate) fn criteria(&self, now: i64) -> Vec<Value> {
         let c = |id: &str, have: i64, need: i64, met: bool| json!({"have": have, "id": id, "met": met, "need": need});
         let min = |id: &str, have: i64, need: i64| c(id, have, need, have >= need);
         let max = |id: &str, have: i64, need: i64| c(id, have, need, have <= need);
@@ -494,10 +495,37 @@ pub fn promotion_closed(records: &[Value], tuple: &str) -> bool {
 pub fn verify(records: &[Value]) -> Vec<String> {
     let mut l = Level::default();
     let mut bad = Vec::new();
+    // v0.6.0 (lane E2, INV-8 (iii)): the charter's `max_level` as its newest record states it, with the owner's
+    // `autonomy.max_level` grants on top while they last (grant.rs)
+    let mut max: Option<i64> = None;
+    let mut grants: BTreeMap<String, (i64, Option<i64>)> = BTreeMap::new();
     for r in records {
+        let at = r["at"].as_str().and_then(parse_rfc3339).unwrap_or(0);
+        let d = &r["data"];
+        match (r["kind"].as_str(), r["by"] == "root") {
+            (Some("charter"), true) => max = d["max_level"].as_i64().or(max),
+            (Some("grant"), true) if d["kind"] == "autonomy.max_level" => match (d["decision"].as_str(), d["id"].as_str()) {
+                (Some("approve"), Some(id)) => drop(grants.insert(id.into(), (d["value"].as_i64().unwrap_or(0), d["until"].as_str().and_then(parse_rfc3339)))),
+                (_, Some(id)) => drop(grants.remove(id)),
+                _ => {}
+            },
+            _ => {}
+        }
         if r["kind"] == "ladder" && r["by"] == "root" {
-            let (d, at, seq) = (&r["data"], r["at"].as_str().and_then(parse_rfc3339).unwrap_or(0), r["seq"].as_u64().unwrap_or(0));
-            let fixture = d["trigger"]["kind"] == "test_fixture";
+            let seq = r["seq"].as_u64().unwrap_or(0);
+            // test ledgers' climbs need no criteria, in test builds only
+            let fixture = cfg!(feature = "test-fixtures") && d["trigger"]["kind"] == "test_fixture";
+            // L4 is the highest level any build supports (`NEED`); this build's own maximum is not the writer's
+            let top = NEED.len() as i64;
+            let granted = grants.values().filter(|(_, until)| until.is_none_or(|u| at < u)).map(|(v, _)| *v).max();
+            let cap = max.into_iter().chain(granted).max().map_or(top, |m| m.min(top));
+            let to = d["to"].as_i64().unwrap_or(0);
+            if to > top || (!fixture && d["direction"] == "up" && to > cap) {
+                bad.push(format!("seq {seq}: L{to} is above the cap L{cap}"));
+            }
+            if d["direction"] == "cap" && to > l.level {
+                bad.push(format!("seq {seq}: a cap record that raises the level to L{to}"));
+            }
             match d["direction"].as_str() {
                 Some("up") if !fixture => {
                     let unmet: Vec<String> = l.criteria(at).into_iter().filter(|c| c["met"] != true).map(|c| c["id"].as_str().unwrap_or("").to_string()).collect();

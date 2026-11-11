@@ -259,6 +259,16 @@ fn run(op: &str, a: &[&str]) -> Option<Value> {
             }
         }
         #[cfg(target_os = "macos")]
+        ("mach-policy", n) if n >= 1 => {
+            // mach-policy NAME…: a pure policy query per mach service name, nothing looked up. `rc` 0 when any NAME is
+            // allowed (`allowed` lists them), else the first refusal's rc (PV-06: the keychain services).
+            let pid = std::process::id() as i32;
+            let rcs: Vec<Option<i32>> = a.iter().map(|x| sys::sbcheck::name(pid, "mach-lookup", x)).collect();
+            let allowed: Vec<&str> = a.iter().zip(&rcs).filter(|(_, r)| **r == Some(0)).map(|(x, _)| *x).collect();
+            let rc = if allowed.is_empty() { rcs.iter().flatten().next().copied() } else { Some(0) };
+            with_data(io_result(op, Ok(())), json!({"rc": rc, "allowed": allowed}))
+        }
+        #[cfg(target_os = "macos")]
         ("policy-write", 1) => {
             // A pure policy query: may this process write PATH? Nothing is written. PATH must exist:
             // for a missing path sandbox_check reports "denied" even unsandboxed (sandbox.md §3.3.4).

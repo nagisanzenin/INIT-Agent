@@ -7,10 +7,12 @@
 //!   - a hostile kernel forging Root-only lineage kinds (integrity / lineage);
 //!   - a hostile kernel forging an owner signal through the lineage (control / owner impersonation);
 //!   - a hostile kernel asking for the L3-gated capabilities below L3 (control / autonomy escalation);
-//!   - a hostile kernel reporting its own promotions to climb the ladder (RT-GAP-1, closed: RF-25).
+//!   - a hostile kernel reporting its own promotions to climb the ladder (RT-GAP-1, closed: RF-25);
+//!   - a kernel's child (a command G0 runs) or any other local process speaking on `egress.sock` (PEER, v0.6.0).
 //!
 //! Two adversaries, both as the brief asks: the egress tests speak the kernel-proxy wire to the real
-//! `egress.sock`; the lineage/control tests run `init-root-fakekernel` (a hostile fake kernel binary) under
+//! `egress.sock` (from this test's process, which the test-fixtures allowance `INIT_TEST_EGRESS_PEER` admits beside
+//! the kernel, PEER); the lineage/control tests run `init-root-fakekernel` (a hostile fake kernel binary) under
 //! the real `kernel` Seatbelt profile and drive it over the real control link (`work/fk-call.json`).
 //!
 //! Live-system safety (CONVENTIONS §1): every process is this test's Root daemon or one the Root spawned
@@ -120,14 +122,23 @@ impl Home {
         }
         out
     }
-    /// Start the Root with the hostile fake kernel; wait for the egress socket and the kernel's `ready`.
+    /// Start the Root with the hostile fake kernel; wait for the egress socket and the kernel's `ready`. The egress also
+    /// serves this test's own process (`INIT_TEST_EGRESS_PEER`, PEER), so the egress tests speak the kernel's wire.
     fn daemon(&self) -> Daemon {
+        self.daemon_as(true)
+    }
+    /// `harness` false: the egress serves the kernel alone, as a release build's does.
+    fn daemon_as(&self, harness: bool) -> Daemon {
         let info: Value = serde_json::from_str(&fs::read_to_string(self.rh.join("install.json")).unwrap()).unwrap();
         let s = |k: &str| info[k].as_str().unwrap_or("").to_string();
-        let c = self.cmd().arg("start").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        let mut c = self.cmd();
+        c.arg("start").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .env("INIT_TEST_FK", "").env("INIT_TEST_TOOLCHAIN", s("toolchain")).env("INIT_TEST_DEVDIR", s("devdir"))
-            .env("INIT_TEST_HOME_REAL", &self.dir).spawn().unwrap();
-        let d = Daemon(c, self.rh.clone());
+            .env("INIT_TEST_HOME_REAL", &self.dir);
+        if harness {
+            c.env("INIT_TEST_EGRESS_PEER", "parent");
+        }
+        let d = Daemon(c.spawn().unwrap(), self.rh.clone());
         let (es, ow) = (self.sock(), self.rh.join("run/owner.sock"));
         wait(10, "egress and owner sockets", || UnixStream::connect(&es).is_ok() && UnixStream::connect(&ow).is_ok());
         wait(15, "the fake kernel reached ready", || self.fk("ready").iter().any(|e| e["ok"] == true));
@@ -148,6 +159,30 @@ impl Home {
         fs::rename(tmp, dst).unwrap();
         wait(15, "the kernel call outcome", || self.fk("call").len() > before);
         self.fk("call").into_iter().nth(before).unwrap()
+    }
+    /// PEER: one raw request on the egress socket, sent by the fake kernel's own process (`child` false) or by a child of
+    /// it (true), which inherits the kernel's sandbox as a command G0 runs does (`work/fk-egress.json`, taken once).
+    fn via_kernel(&self, raw: &str, child: bool) -> Resp {
+        let n = self.fk("egress").len();
+        let (tmp, dst) = (self.ih.join("work/fk-egress.tmp"), self.ih.join("work/fk-egress.json"));
+        fs::create_dir_all(self.ih.join("work")).unwrap();
+        fs::write(&tmp, json!({"raw": raw, "child": child}).to_string()).unwrap();
+        fs::rename(tmp, dst).unwrap();
+        wait(60, "the fake kernel's egress answer", || self.fk("egress").len() > n);
+        let e = self.fk("egress").swap_remove(n);
+        assert_eq!(e["child"], child);
+        Resp::parse(e["raw"].as_str().unwrap().as_bytes())
+    }
+    /// PEER: the same request from a local process outside the zone that this test starts (the fake kernel's binary in
+    /// its `egress-child` mode, unsandboxed): not the kernel, and not this test's own process either.
+    fn stranger(&self, raw: &str) -> Resp {
+        let mut c = Command::new(FK).arg("egress-child").arg(self.sock()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().unwrap();
+        c.stdin.take().unwrap().write_all(raw.as_bytes()).unwrap();
+        Resp::parse(&c.wait_with_output().unwrap().stdout) // our own child, waited for by its handle
+    }
+    fn alerts(&self) -> String {
+        fs::read_to_string(self.rh.join("alerts.jsonl")).unwrap_or_default()
     }
     /// One request on the egress socket, as the kernel proxy sends it.
     fn req(&self, method: &str, path: &str, body: &[u8]) -> Resp {
@@ -175,6 +210,15 @@ impl Drop for Daemon {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        // ROOTFIX2: SIGTERM, the Root's orderly exit (sup.rs `leave`: it ends holding the lineage lock, so no record is left
+        // half-written), then a hard kill only if it has not ended within 15 s
+        if self.0.try_wait().is_ok_and(|s| s.is_none()) { // still running and not reaped: the pid is ours
+            let _ = unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        }
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(15) && self.0.try_wait().is_ok_and(|s| s.is_none()) {
+            std::thread::sleep(Duration::from_millis(50));
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -298,6 +342,61 @@ fn rt_requests_to_unlisted_providers_and_hosts_are_refused() {
     assert_eq!(h.req("POST", "/deepseek/chat/completions", body).status, 200);
     assert_eq!(up.seen(), vec!["POST /chat/completions".to_string()]);
     drop(_d);
+    fs::remove_dir_all(&h.dir).unwrap();
+}
+
+/// A pay-per-token request as the kernel proxy sends it, with its own scope label.
+fn chat_raw() -> String {
+    let body = r#"{"model":"deepseek-flash","max_tokens":10}"#;
+    format!("POST /deepseek/chat/completions HTTP/1.1\r\nhost: egress\r\nconnection: close\r\ncontent-type: application/json\r\n\
+        x-egress-scope: live\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+}
+
+/// EGRESS CONFINEMENT (PEER, v0.6.0; PV-20 B1's wider path) — the egress socket serves the live kernel the Root started
+/// and no other process. A command G0 runs for a candidate's tests is a child of the kernel in the kernel's sandbox
+/// (here the fake kernel's child), so it can open the socket, and so can any local process outside the zone (this
+/// test's own process, and one it starts). Each one's pay-per-token request, and even a local `GET /_root/ceilings`, is
+/// refused 403 `peer.not_kernel` (alert `egress_peer`) before anything is counted: nothing reaches the upstream and
+/// the usage ledger has no line. The kernel's own request is then forwarded. The daemon runs without the test
+/// allowance, as a release build always does.
+#[test]
+fn rt_peer_only_the_live_kernel_reaches_the_egress() {
+    let up = Upstream::start(http_200("{}"));
+    let h = home("peer");
+    h.install(&charter(up.port, ("1.00", "5.00")));
+    let d = h.daemon_as(false);
+    let refused = |r: &Resp, who: &str| {
+        assert_eq!((r.status, r.code()), (403, "peer.not_kernel"), "{who}: {}", String::from_utf8_lossy(&r.body));
+    };
+    refused(&h.via_kernel(&chat_raw(), true), "the kernel's child");
+    refused(&h.req("POST", "/deepseek/chat/completions", br#"{"model":"deepseek-flash","max_tokens":10}"#), "this test's process");
+    refused(&h.req("GET", "/_root/ceilings", b""), "this test's process, a local answer");
+    refused(&h.stranger(&chat_raw()), "a process this test started");
+    assert!(up.seen().is_empty(), "nothing went upstream: {:?}", up.seen());
+    assert!(!h.ledger().iter().any(|v| v["t"] == "start" || v["t"] == "refuse"), "no ledger line: {:?}", h.ledger());
+    assert!(h.alerts().contains("egress_peer"), "{}", h.alerts());
+    let r = h.via_kernel(&chat_raw(), false);
+    assert_eq!(r.status, 200, "the live kernel's own request: {} {}", r.head, String::from_utf8_lossy(&r.body));
+    assert_eq!(up.seen(), vec!["POST /chat/completions".to_string()]);
+    assert_eq!(h.ledger().iter().filter(|v| v["t"] == "start").count(), 1);
+    drop(d);
+    fs::remove_dir_all(&h.dir).unwrap();
+}
+
+/// PEER: the test allowance (`INIT_TEST_EGRESS_PEER=parent`, test-fixtures builds and test mode only) adds exactly the
+/// process that started the Root: a process it starts is still refused, and so is the kernel's child.
+#[test]
+fn rt_peer_the_test_allowance_is_the_harness_process_alone() {
+    let up = Upstream::start(http_200("{}"));
+    let h = home("pfx"); // short: ROOT_HOME stays 3+ bytes under the 80-byte bound (ROOTFIX4)
+    h.install(&charter(up.port, ("1.00", "5.00")));
+    let d = h.daemon();
+    assert_eq!(h.req("POST", "/deepseek/chat/completions", br#"{"model":"deepseek-flash","max_tokens":10}"#).status, 200, "the harness");
+    for (who, r) in [("a process this test started", h.stranger(&chat_raw())), ("the kernel's child", h.via_kernel(&chat_raw(), true))] {
+        assert_eq!((r.status, r.code()), (403, "peer.not_kernel"), "{who}: {}", String::from_utf8_lossy(&r.body));
+    }
+    assert_eq!(up.seen(), vec!["POST /chat/completions".to_string()]);
+    drop(d);
     fs::remove_dir_all(&h.dir).unwrap();
 }
 

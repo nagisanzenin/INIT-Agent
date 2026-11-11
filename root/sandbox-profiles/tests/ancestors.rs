@@ -7,7 +7,7 @@
 //! its exact path.
 #![cfg(target_os = "macos")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -544,32 +544,27 @@ fn fd_clones_above_protected_paths_are_refused() {
     t.done();
 }
 
-/// v0.5.6 (§4.3 review): every read deny in the composed profiles has its folders pinned against a clone. For each path
-/// P that a `(deny file-read* …)` rule names (outside a `require-not`), some `file-clone` deny on `path-ancestors` names
-/// a path strictly inside P's parent, so every folder above P is covered. Checked over the live body (full, workspace,
-/// no grant), the kernel, build, check and git-read profiles. Before, body.sb's and kernel.sb's `/opt/homebrew/var` and
-/// `/opt/homebrew/etc` had no such rule; a policy query for `file-clone` on `/opt/homebrew` shows the rule holds.
+/// v0.5.6 (§4.3 review), made stronger in v0.6.0 with the `Z_ANC` dedup: for every path P that a `(deny file-read* …)`
+/// or `(deny file-write* …)` rule of a composed profile names (outside a `require-not`), every folder above P, up to `/`,
+/// is pinned against a clone: a `file-clone` deny names it as a literal (the tails' Z8, one per folder), or as one of the
+/// folders above a `path-ancestors` path (the sections' `/opt/homebrew` lines). Checked over the live body (full,
+/// workspace, no grant), the kernel, build, check and git-read profiles. Before v0.5.6, body.sb's and kernel.sb's
+/// `/opt/homebrew/var` and `/opt/homebrew/etc` had no such rule; a policy query for `file-clone` on `/opt/homebrew`
+/// shows the rule holds.
 #[test]
 fn every_read_deny_has_its_ancestors_pinned_against_clones() {
     let fx = fixture("rules", false);
     let mut t = Table::default();
-    let ws = Grant { read_home: true, write: Some(fx.home.join("ws")), full: false };
-    let mut profiles = vec![("body/full", fx.profile(&full())), ("body/workspace", fx.profile(&ws)), ("body/none", fx.profile(&Grant::default()))];
-    profiles.push(("kernel", fx.kernel_profile()));
-    for (name, id) in [("build", ProfileId::Build), ("check", ProfileId::Check), ("git-read", ProfileId::GitRead)] {
-        profiles.push((name, fx.section_profile(id, &fx.layout(&Grant::default(), &["Documents/tax"]), &Grant::default())));
-    }
-    for (name, r) in &profiles {
-        let (denied, pinned) = rule_paths(r);
-        t.holds(&format!("{name}: names read denies ({})", denied.len()), denied.len() >= 3);
-        for p in &denied {
-            let parent = Path::new(p).parent().unwrap_or(Path::new("/"));
-            let ok = pinned.iter().any(|x| Path::new(x).starts_with(parent) && Path::new(x) != parent);
-            t.holds(&format!("{name}: the folders above {p} cannot be cloned"), ok);
+    for (name, r) in &all_profiles(&fx) {
+        let rules = rule_paths(r);
+        t.holds(&format!("{name}: names read and write denies ({})", rules.denied.len()), rules.denied.len() >= 3);
+        for p in &rules.denied {
+            let missing: Vec<&Path> = Path::new(p).ancestors().skip(1).filter(|a| !rules.clone_pins.contains(*a)).collect();
+            t.holds(&format!("{name}: every folder above {p} is pinned against a clone{}", if missing.is_empty() { String::new() } else { format!(", not {missing:?}") }), missing.is_empty());
         }
     }
     if Path::new("/opt/homebrew/var").is_dir() {
-        let r = fx.profile(&ws);
+        let r = fx.profile(&Grant { read_home: true, write: Some(fx.home.join("ws")), full: false });
         let q = |path: &str| fx.run(&r, &["policy", "file-clone", path]);
         t.row("workspace: policy query file-clone /opt/homebrew (denied)", q("/opt/homebrew"), Err(1));
         t.row("workspace: policy query file-clone /opt/homebrew/bin (allowed)", q("/opt/homebrew/bin"), Ok(()));
@@ -577,10 +572,82 @@ fn every_read_deny_has_its_ancestors_pinned_against_clones() {
     t.done();
 }
 
-/// The paths `(deny file-read* …)` rules of `r` name (not inside a `require-not`), and the paths named by
-/// `(path-ancestors …)` in `file-clone` deny rules, with their parameters resolved.
-fn rule_paths(r: &Rendered) -> (Vec<String>, Vec<String>) {
-    let (mut denied, mut pinned) = (Vec::new(), Vec::new());
+/// v0.6.0 (the `Z_ANC` dedup): each protected path's folders, up to `/`, are still each pinned against a rename or an
+/// unlink (file-write-unlink), a clone, and being made a symlink, read from the composed text (not from the Root's own
+/// list): ROOT_HOME, the service file, INIT_HOME, lineage/kernel.git, run/mark and every read and write deny entry, in
+/// the live body's three access modes and the kernel's profile.
+#[test]
+fn each_protected_paths_ancestors_are_pinned_against_rename_unlink_and_clone() {
+    let fx = fixture("pins", false);
+    let mut t = Table::default();
+    let ws = Grant { read_home: true, write: Some(fx.home.join("ws")), full: false };
+    let mut cases: Vec<(&str, ZoneLayout, Rendered)> = Vec::new();
+    for (name, g) in [("body/full", full()), ("body/workspace", ws), ("body/none", Grant::default())] {
+        let l = fx.layout(&g, &["Documents/tax"]);
+        let r = fx.section_profile(ProfileId::Body, &l, &g);
+        cases.push((name, l, r));
+    }
+    cases.push(("kernel", fx.layout(&Grant::default(), &["Documents/tax"]), fx.kernel_profile()));
+    for (name, l, r) in &cases {
+        let rules = rule_paths(r);
+        let i = &l.init_home;
+        let fixed = [l.root_home.clone(), l.root_svc.clone(), i.clone(), i.join("lineage/kernel.git"), i.join("run/mark")];
+        let mut n = 0;
+        for p in fixed.iter().chain(&l.read_deny).chain(&l.write_deny) {
+            for a in p.ancestors().skip(1) {
+                n += 1;
+                let (u, c, s) = (rules.unlink_pins.contains(a), rules.clone_pins.contains(a), rules.symlink_pins.contains(a));
+                t.holds(&format!("{name}: {} (above {}): unlink {u}, clone {c}, symlink {s}", a.display(), p.display()), u && c && s);
+            }
+        }
+        t.holds(&format!("{name}: checked {n} folders"), n > 20);
+    }
+    t.done();
+}
+
+/// v0.6.0 (the `Z_ANC` dedup): no composed profile pins a folder twice through the tails: each `Z_ANC` value is a
+/// distinct folder, each has exactly its two lines, and no `path-ancestors` deny on a Root parameter is left (the
+/// sections' `/opt/homebrew` lines are fixed text; ROOT_ALLOWS' metadata allows are not pins).
+#[test]
+fn composed_profiles_have_no_duplicate_ancestor_line() {
+    let fx = fixture("dups", false);
+    let mut t = Table::default();
+    for (name, r) in &all_profiles(&fx) {
+        let anc: Vec<&String> = r.params.iter().filter(|(k, _)| k.starts_with("Z_ANC_")).map(|(_, v)| v).collect();
+        t.holds(&format!("{name}: {} Z_ANC folders, each once", anc.len()), !anc.is_empty() && anc.iter().collect::<BTreeSet<_>>().len() == anc.len());
+        let lines: Vec<&str> = r.text.lines().filter(|l| !l.trim_start().starts_with(';') && l.contains("Z_ANC_")).collect();
+        t.holds(&format!("{name}: two lines per folder ({})", lines.len()), lines.len() == 2 * anc.len());
+        t.holds(&format!("{name}: no ancestor line twice"), lines.iter().collect::<BTreeSet<_>>().len() == lines.len());
+        let left: Vec<&str> = r.text.lines().filter(|l| l.trim_start().starts_with("(deny") && l.contains("(path-ancestors (param \"Z_")).collect();
+        t.holds(&format!("{name}: no per-path ancestor deny left {left:?}"), left.is_empty());
+    }
+    t.done();
+}
+
+/// The live body's three access modes, the kernel, build, check and git-read profiles, composed as the Root does.
+fn all_profiles(fx: &Fx) -> Vec<(&'static str, Rendered)> {
+    let ws = Grant { read_home: true, write: Some(fx.home.join("ws")), full: false };
+    let mut profiles = vec![("body/full", fx.profile(&full())), ("body/workspace", fx.profile(&ws)), ("body/none", fx.profile(&Grant::default()))];
+    profiles.push(("kernel", fx.kernel_profile()));
+    for (name, id) in [("build", ProfileId::Build), ("check", ProfileId::Check), ("git-read", ProfileId::GitRead)] {
+        profiles.push((name, fx.section_profile(id, &fx.layout(&Grant::default(), &["Documents/tax"]), &Grant::default())));
+    }
+    profiles
+}
+
+/// What a composed profile's rules name, with their parameters resolved: `denied`, the paths `(deny file-read* …)` and
+/// `(deny file-write* …)` rules name (not inside a `require-not`); and the folders each kind of pin covers, where
+/// `(literal X)` covers X and `(path-ancestors X)` every folder above X: `clone_pins` (a `file-clone` deny),
+/// `unlink_pins` (a `file-write-unlink` deny: rename, rmdir, swap) and `symlink_pins` (a `vnode-type SYMLINK` create deny).
+struct Rules {
+    denied: Vec<String>,
+    clone_pins: BTreeSet<PathBuf>,
+    unlink_pins: BTreeSet<PathBuf>,
+    symlink_pins: BTreeSet<PathBuf>,
+}
+
+fn rule_paths(r: &Rendered) -> Rules {
+    let mut out = Rules { denied: Vec::new(), clone_pins: BTreeSet::new(), unlink_pins: BTreeSet::new(), symlink_pins: BTreeSet::new() };
     let mut rule = String::new();
     for line in r.text.lines() {
         let code = line.split(';').next().unwrap_or("");
@@ -593,15 +660,27 @@ fn rule_paths(r: &Rendered) -> (Vec<String>, Vec<String>) {
             continue;
         }
         let ops = rule.split(" (").next().unwrap_or("").to_string();
-        if ops.starts_with("(deny file-read*") {
-            denied.extend(args(&rule, &["(subpath ", "(literal "], r));
+        if ops.starts_with("(deny file-read*") || ops.starts_with("(deny file-write*") {
+            out.denied.extend(args(&rule, &["(subpath ", "(literal "], r));
         }
-        if ops.starts_with("(deny") && ops.split_whitespace().any(|o| o == "file-clone") {
-            pinned.extend(args(&rule, &["(path-ancestors "], r));
+        if ops.starts_with("(deny") {
+            let above = |x: String| Path::new(&x).ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>();
+            let covered: Vec<PathBuf> =
+                args(&rule, &["(literal "], r).into_iter().map(PathBuf::from).chain(args(&rule, &["(path-ancestors "], r).into_iter().flat_map(above)).collect();
+            let words: Vec<&str> = ops.split_whitespace().collect();
+            if words.contains(&"file-clone") {
+                out.clone_pins.extend(covered.iter().cloned());
+            }
+            if words.contains(&"file-write-unlink") {
+                out.unlink_pins.extend(covered.iter().cloned());
+            }
+            if words.contains(&"file-write-create") && rule.contains("(vnode-type SYMLINK)") {
+                out.symlink_pins.extend(covered);
+            }
         }
         rule.clear();
     }
-    (denied, pinned)
+    out
 }
 
 /// The resolved argument of each `form` in `rule` that is not inside a `(require-not …)`.

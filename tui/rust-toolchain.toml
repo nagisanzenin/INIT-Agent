@@ -1,0 +1,5 @@
+# The product's pinned toolchain, as root/rust-toolchain.toml (docs/release.md §1).
+[toolchain]
+channel = "1.97.1"
+components = ["clippy"]
+profile = "minimal"

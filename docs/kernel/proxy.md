@@ -144,6 +144,13 @@ async fn handle(req: Request<Incoming>, scope: Arc<Scope>, st: Arc<ProxyState>)
 - One request per connection at a time (HTTP/1.1 without pipelining). The body may hold several connections for parallel requests.
 - Responses are chunked (`transfer-encoding: chunked`) when the upstream body has no length; hyper does this automatically.
 - `GET /_init/*` is answered locally (§4.3). Everything else goes to the router.
+- A request answered before its body is read (a route refusal, an unknown provider, `plan.tool`, a local endpoint) first
+  reads and drops what the client sends of the body, at most 64 KiB within 1 s (`DRAIN_MAX`, `DRAIN_WAIT`), then
+  answers; a body read to its end leaves the connection reusable. Before v0.6.0 (KSFIX) the answer went out and the
+  connection closed with the body unread, and a client still writing it got `EPIPE` and lost the refusal: the body's
+  transport writes the whole request before reading. A larger body can still lose it (the bound is deliberate), and
+  `request.too_large` (over `max_request_bytes`, 32 MiB) is answered with the rest unread. The Root's egress does the
+  same for a refused peer (ROOTFIX2 RD-N2). Test: tests/proxy.rs `ksfix_a_refusal_before_the_body_is_not_lost`.
 
 ### 3.3 Keys: none in the kernel (v0.3)
 
@@ -228,6 +235,33 @@ fn route(method, path, query) -> Result<Route, ProxyError>:
     return Upstream { egress_path: "/" + pid + "/" + rest + query?, family: r.family }
     // there is no direct upstream, not even in tests: init-fakeroot provides a loopback egress (§4.1)
 ```
+
+**Providers v2 (v0.6.0, PV-09): routes from the Root's view.** The Root publishes its catalog read-only at
+`INIT_HOME/root/catalog.json` (docs/root/catalog.md §5). The proxy reads it at start and again whenever the file
+changes (checked at each Root refresh), and recompiles its tables:
+
+- A provider the view lists takes the view's routes, unless its `config.toml` block names a `preset` (a custom or
+  gateway entry keeps its own table). A provider only the view lists routes without any config block. A billed route
+  gets its family from its `api`: `chat_completions` → `openai-chat`, `messages` → `anthropic`, `responses` →
+  `openai-responses`, `gemini_generate` → `gemini`, `gemini_interactions` → `gemini-interactions`. A free route is
+  unmetered and of family `none`. An api the kernel does not meter (`converse`, PV-15b) is left out of the kernel's
+  table, which stays a stricter subset of the Root's; the alert `catalog_view_notes` names what was left out.
+- `routes` in a config block may only narrow the view's table: the view routes it lists stay, and a listed route the
+  view lacks is dropped and named in `catalog_view_notes`. Without a view, the presets above and the config's added
+  routes apply exactly as before.
+- **Templates.** A route path may hold a `{model}` segment or a `{model}:<action>` segment
+  (`v1beta/models/{model}:streamGenerateContent`). It matches one segment of `[A-Za-z0-9._@-]`, with `%3A` decoded to
+  `:` (no other escape); the traversal check runs first. The model is the path's: a body that names another is
+  refused `400 request.model_mismatch`.
+- **Fixed query.** A route may fix one query string (`alt=sse`): a request on it must carry exactly that query, or it
+  is refused `400 route.query_not_allowed`. Other routes keep the rule above.
+- **Plan routes (lane AUTH §5.3).** A provider of `kind = "plan"` (Sign in with ChatGPT) and every `billing = "plan"`
+  model is forwarded only on a connection whose peer is the lane's own body process. Supervise registers each body's
+  pid (`ProxyHandle::set_body_pid`); at `connect()` the proxy records the peer: on macOS its audit token
+  (`LOCAL_PEERTOKEN`: pid and pid version, the version bound on the body's first connection accepted after it was
+  registered while its start time is unchanged), on Linux `SO_PEERCRED`'s pid and that process's start time. Anything
+  else, such as a tool or a server the body starts, gets `403 plan.tool` and nothing is forwarded. Pay-per-token
+  routes are unchanged.
 
 ### 3.5a Model routing by the agent (L1+)
 
@@ -325,7 +359,7 @@ reserve_pusd(req) =
 
 ### 3.7 Upstream: the Root egress socket
 
-In v0.3 the kernel proxy has exactly one upstream: the Root's egress socket (root/egress.md). The socket is a Unix socket, `ROOT_HOME/run/egress.sock`, whose path the Root gives in its boot block (§3.1; root/root.md §4.1.3). The Root authenticates, applies its ceilings and external-action classes, and forwards to the provider over its own persistent TLS and h2 connections. It also owns the connect-phase retries to the provider (root/egress.md §4.1). The kernel speaks plain HTTP/1.1 to it, keeps connections alive, and needs no TLS stack.
+In v0.3 the kernel proxy has exactly one upstream: the Root's egress socket (root/egress.md). The socket is a Unix socket, `ROOT_HOME/run/egress.sock`, whose path the Root gives in its boot block (§3.1; root/root.md §4.1.3). From v0.6.0 the Root serves that socket only for the kernel process it started (root/egress.md §3.1; any other process, a child of the kernel included, gets 403 `peer.not_kernel`), so the proxy's egress client must stay inside the kernel process itself. The Root authenticates, applies its ceilings and external-action classes, and forwards to the provider over its own persistent TLS and h2 connections. It also owns the connect-phase retries to the provider (root/egress.md §4.1). The kernel speaks plain HTTP/1.1 to it, keeps connections alive, and needs no TLS stack.
 
 ```rust
 // hyper 1.12.0 (features "client", "http1"), hyper-util 0.1.21 (TokioIo), http-body-util 0.1.5, tokio 1.53.3.
@@ -517,6 +551,18 @@ impl Drop for MeteredBody {
 }
 ```
 
+**Client hang-up** (v0.6.0, lane L; build/status/lanes-060/L.md §10.9). A client that has the protocol's terminal
+event may hang up without reading the upstream's end: the body's transport stops reading at `[DONE]`. Which
+comes first, the client's close or the upstream EOF, is then a race, and before v0.6.0 a complete response whose
+client won it settled `abort`. That counted as an error in the scope, so a G2 probe whose requests all lost the
+race failed `gate.g2.probe_no_round_trip` on a sound candidate (about a third of complete responses on a loaded
+M2). Now the tap records `terminal` when it forwards the family's terminal event (openai-chat `data: [DONE]`,
+anthropic `message_stop`, openai-responses `response.completed`, `response.incomplete` or `response.failed`, by
+the SSE event name or the line's own top-level `type`); a hang-up after it settles `ok` (a stream error seen
+before it still settles `stream_error`), and that request's upstream connection, whose end was not read, is not
+returned to the pool. A hang-up before the terminal event is `abort`, as before. Tests: kernel-proxy
+`tap::tests::terminal_event_per_family`, tests/proxy.rs `l5_hang_up_after_the_terminal_event_is_ok`.
+
 `Tap` holds:
 - a line splitter with a bounded carry-over buffer (`proxy.max_sse_line_bytes`, 1 MiB; past that it stops parsing and flags `usage_missing`);
 - the family parser (§3.10.2);
@@ -594,6 +640,22 @@ window    = price window in force at t_admit (request admission time, UTC)
 - **Long-context tiers.** If the model config has `tiers` with `above_input_tokens`, the tier is chosen from `input_total()` of the request, per request.
 - **Multipliers.** `service_tier:<v>`, `speed:<v>` and `inference_geo:<v>` keys in `providers.<id>.multipliers`. A request that sets a tier without a configured multiplier is refused up front (§3.6), except the neutral values `default`, `auto` and `standard`, which price at ×1. In responses, `global` and `not_available` are neutral too. A response that reports one without a multiplier is charged at the largest configured multiplier, with flag `unpriced_modifier`.
 - **Reference cost.** Every request also gets `cost_ref_pusd`: the same tokens priced at the model's `reference_window` (default `peak`) with no time dependence. The gate compares arms on reference cost, so a candidate that happens to run off-peak does not look cheaper (kernel/gate.md).
+- **Prices from the Root's view (providers v2, PV-09).** A model without a `config.toml` price row is measured with
+  the view's: its windows (µUSD per million tokens is pico-USD per token, so the integers carry over), its schedule
+  (the vendor's official windows; the doubt calendar's holiday dates take the schedule's `holiday_window`), its tiers
+  (`measure = "uncached"` counts uncached prompt tokens only), its dated changes (a change applies from its date's first
+  instant on Earth, UTC+14, to its last, UTC−12, at the dearer of both prices in between), its own
+  multipliers and its provider's fee. Review §4.3 N4: two differences from the Root's bill (root/catalog.md §3), both
+  measurement only and both on the dearer side. The kernel measures the dearer of both prices until the date has
+  ended everywhere (the date + 36 h UTC), while the Root takes a decrease once the date has begun everywhere (+12 h).
+  And during a change whose tier list differs from the one before it (another count or other thresholds), the kernel
+  measures the new tiers alone, where the Root takes the dearer of both tier blocks. A reported modifier the row does not
+  list is measured at the row's largest multiplier (Multipliers, above); the Root bills at least ×2 (providers v2 §3.2.4 step 6). The view's write classes map onto the tap's two: the short one is the larger of
+  the 5- and 30-minute prices, the long one the larger of the 1- and 12-hour prices. A config row overrides for
+  measurement; one that differs from a catalog-priced row is named once in `catalog_view_notes` (Q-EG5). `cost_ref`
+  uses the schedule's `dearest` window. A `billing = "plan"` or `"local"` row costs 0 and its `cost_ref` uses the
+  row its `shadow_price` names. A gate is measured under the table it opened with (`open_gate` snapshots it, and
+  every start record names its `catalog_version`), so a catalog update during a gate never moves one arm alone.
 - **No usage.** On abort, timeout or a stream error without a usage object, the cost is an estimate: `input = ceil(request_bytes / 3)` at `price.input`, plus `output = ceil(content_bytes_seen / 3)` at `price.output`, capped at the reservation, with flag `usage_estimated`. `content_bytes_seen` is the number of response body bytes forwarded so far. Whether providers bill tokens generated before a client cancels is UNVERIFIED; the estimate assumes they do.
 - **Measurement price, not enforcement price (v0.3).** This cost is the kernel's *measurement*: it feeds self-signals, soft budgets, `cost_ref` for the gate, and the capability self-model. The money that counts against the ceilings is metered by the Root at its coarse peak prices (root/egress.md §3.4), so the Root's figure is normally **higher** than the kernel's off-peak cost; that is why the §3.8 guard reads the Root's spend rather than recomputing it. If the Root reports a per-request cost (proposed, §9), the `end` record stores it as `root_cost_musd`. A Root cost *below* the kernel's measured cost by more than 1% means a price table is wrong; it is flagged `cost_mismatch` and alerted once per hour. Because the gate compares both arms under one price table, a stale kernel price shifts both arms alike. It cannot by itself turn a worse candidate into a better one.
 
@@ -635,7 +697,8 @@ pub struct Observations {
     pub by_model: std::collections::BTreeMap<String, ModelUse>,  // "<provider>/<model>" → use (§3.5a)
     pub last_req_by_session: std::collections::BTreeMap<String, String>, // x-init-session → last req_id
     pub emitted_call_ids: std::collections::VecDeque<String>, // last 1024 tool-call ids seen in responses
-    pub tool_round_trip: bool,              // a later request carried a result for an emitted call id
+    pub emitted_call_keys: std::collections::VecDeque<String>, // last 1024 distinct position keys of calls without an id
+    pub tool_round_trip: bool,              // a later request carried a result for an emitted call (id or position key)
     pub tool_calls: std::collections::BTreeMap<String, u64>,  // "tool/<name>", "ext/<name>" → count
     pub last_finish: Option<(String, std::time::SystemTime)>, // normalized finish reason, time
     pub inflight: u32,
@@ -652,6 +715,22 @@ pub struct ModelUse { pub requests: u64, pub routed: u64, pub spent_pusd: u64, p
 
 **`tool_round_trip`.** Set when a request in the scope contains a tool-result item whose call id is in `emitted_call_ids`. The item is a `tool` message's `tool_call_id` (openai-chat), a `tool_result` block's `tool_use_id` (anthropic), or a `function_call_output` / `custom_tool_call_output` item's `call_id` (openai-responses). The id must have been emitted by the provider, so a body cannot fake the round trip by inventing an assistant message. G2 relies on this (kernel/gate.md).
 
+**Calls without an id** (v0.6.0, REV-D K-4; build/status/lanes-060/KSFIX.md). Gemini's `functionCall.id` is optional, and local or gateway Chat Completions servers may stream calls with no `id` (the body then makes one up, which the proxy never saw). Such a call is recorded in `emitted_call_keys` by its position key: SHA-256 of the wire class (`gemini` or `chat`), the function name, its position among the response's calls and its arguments (re-serialized JSON, cut at 4 KiB as the tap keeps them). A request yields keys only for its trailing results, those after its last model turn: each Gemini `functionResponse` there pairs with that turn's `functionCall` of the same name (the k-th response named N with the k-th call named N), each `tool` message with the turn's `tool_calls` entry whose `id` it names; the key is that call's (name, position, arguments). A key counts only if the provider's stream emitted a call without an id under the same key on this scope, so P-14 holds as for ids: no round trip without a call the provider emitted, and a made-up model turn counts only if it repeats that call's name, position and arguments, which is answering it. Results before the last model turn answered earlier turns and are never paired with a later call. Calls with an id go by id only, as before; anthropic, openai-responses and gemini-interactions calls always carry one. A call whose arguments the tap cut (over 4 KiB) and that the server sent as non-canonical JSON text (Chat Completions) is missed, never invented. A position key is computable from the prompt (a forced `tool_choice` can fix a call's name and arguments), so on an id-less provider the round trip shows that the provider emitted the call and the body sent that call back with a result, not, as an id does, that the body decoded the stream (REV-E E-N3). The pairing is linear in the request (v0.6.0, KSFIX2, REV-E E-K1): a model turn with more than 1,024 calls (the most the tap records of a response) yields no key, so it cannot show a round trip through this path; results pair through a map, one lookup each (before, each result scanned the turn's calls: quadratic in a body of up to 32 MiB, on a proxy worker thread, before admission); only that turn's calls and the trailing items are parsed into JSON values (E-N1). Tests: `scope::tests::k4_*`, `request::tests::ksfix2_e_k1_result_pairing_is_linear_and_capped`, tests/proxy.rs `k4_gemini_round_trip_without_call_ids`, `k4_chat_round_trip_without_call_ids` (init-mockllm `--omit-call-ids`).
+
+**When the call ids are recorded** (v0.6.0, lane L53FIX; build/status/lanes-060/L53.md). A response's tool calls go
+into `emitted_call_ids` and `tool_calls` when the proxy forwards its terminal event (§3.10.1 "Client hang-up"),
+before the body can receive that event and send the results; a response without one (non-streaming, cut short,
+timed out) has them recorded when the tap finishes, before the body sees its end. Each call is recorded once. Before
+v0.6.0 the accounting task recorded them after the response ended. That task can be seconds behind: after each batch
+it waits for the Root's `GET /_root/ceilings` answer (up to 5 s). So a tool result sent at once could be checked
+first, and a sound G2 probe failed `gate.g2.probe_no_round_trip` (seen at load ~30; v0.5.6 has it, since WP5). It
+failed safe: a round trip could be missed, never invented. The ids still come only from the provider's stream
+(P-14). Both record sites take the scope lock poison-tolerantly (REV-D K-5). Tests: tests/proxy.rs
+`l53_round_trip_does_not_wait_for_accounting` (the Root's answer held until the test releases it, REV-D K-6; the round
+trip is there while nothing is settled on the probe lane; a client that reads to the end, one that stops at `[DONE]`,
+and non-streaming), `tap::tests::calls_are_final_at_the_terminal_event` (every family, Gemini and Interactions included),
+`server::tests::k5_a_poisoned_scope_lock_still_records_the_ids`.
+
 **Normalized finish reason** (used by the gate to detect the end of a task turn): `tool_use` if the response ended with tool calls (openai-chat `tool_calls`; anthropic `stop_reason = "tool_use"`; responses with a `function_call` or `custom_tool_call` output item), `stop` for a natural end (`stop`, `end_turn`, `completed` without tool calls), `length`, `error` or `other`.
 
 #### 3.12.1 `prefix_hash` and `head_bytes_hash`
@@ -662,6 +741,12 @@ The cacheable head of a request is its tool definitions, its leading system cont
 - The extraction row is chosen by the route's **family**: log-context.md §3.10.4 keys its table by wire format, `chat_completions` / `messages` / `responses`, which are the proxy's `openai-chat` / `anthropic` / `openai-responses`. The head object's `provider` is the provider id from the path (`deepseek`, `anthropic`, `openai`, or `mock` in test mode).
 - The proxy builds the head object as a `serde_json::Value` from the parsed `RawValue`s, deletes `cache_control` and `prompt_cache_breakpoint` keys at any depth, and serializes with `serde_json::to_vec`. The kernel crate must not enable serde_json's `preserve_order` feature, so `Map` is a `BTreeMap` and keys come out byte-sorted. Test P-13 checks this with log-context's golden vectors.
 - The value is returned to the body in the response header `x-init-head-hash`, recorded per request, and exposed as `last_head_hash` in `/_init/stats` (log-context.md X3).
+
+Providers v2 (v0.6.0): the `gemini` family's head object is the body's (log-context.md §3.10.4): `model` null (the
+model is in the path), `params` holding only `generationConfig.thinkingConfig` and `toolConfig` when present (never
+`maxOutputTokens`), `system` the `systemInstruction`, `tools` as sent, cache markers stripped. A templated route's path
+model never enters a head object (Gemini, Claude on Vertex). `gemini-interactions` is provisional until the body's
+Interactions codec defines its row.
 
 **`head_bytes_hash` (proxy-owned diagnostic, algorithm `init-headbytes-v1`).** ICJ sorts keys, so `prefix_hash` cannot see a change in key order or escape spelling that a provider would still render differently: providers re-render schemas in the order received. The proxy therefore also computes:
 
@@ -847,7 +932,9 @@ x-init-cap: day
 Rules:
 - `retry-after` (seconds until `resets_at`) is present only for `budget.day`, `budget.root_day`, `budget.task`, `budget.member` and `budget.evolution`. `budget.total`, `budget.root_total`, `budget.gate`, `budget.scope` and `budget.request` never reset by waiting: `retryable: false`. The seed body never retries any cap refusal (body/provider.md §3.9).
 - `ceiling_musd` is present for `budget.root_day` and `budget.root_total` and gives the Root's ceiling; `limit_musd` is the guarded value the kernel enforces, and `spent_musd` is the Root's own figure (§3.8). For the soft budgets `ceiling_musd` is absent.
-- **Root refusals** (root/egress.md §3.8) are mapped, not passed through raw, so that the body keeps one error path. The mapping follows root/egress.md's proposal: `ceiling.day` → 429 `budget.root_day`; `ceiling.total` → 429 `budget.root_total`; `quota.<q>` → 429 `budget.root_<q>` (`x-init-cap: root_<name>` in each case); `class.<x>` → 403 `egress.<x>`. The Root's original `init` object is kept as `init.root`. A mapped Root refusal is never retried, and its outcome is recorded as `root_refused`.
+- **Root refusals** (root/egress.md §3.8) are mapped, not passed through raw, so that the body keeps one error path. The mapping follows root/egress.md's proposal: `ceiling.day` → 429 `budget.root_day`; `ceiling.total` → 429 `budget.root_total`; `quota.<q>` → 429 `budget.root_<q>` (`x-init-cap: root_<name>` in each case); `class.<x>` → 403 `egress.<x>` (providers v2 adds `egress.unpriced`, `egress.remote_fetch`, `egress.header`,
+  `egress.gateway`, `egress.policy`); `plan.exhausted` → 429 `plan.exhausted`; another `plan.<x>` (lane AUTH's
+  `plan.consent`) → 403 `plan.<x>`. The Root's original `init` object is kept as `init.root`. A mapped Root refusal is never retried, and its outcome is recorded as `root_refused`.
 - **Root refusals are not proxy-generated.** A refusal from the Root egress (§3.9) reaches the body unchanged, in the format root/egress.md defines. The body tells it apart from a kernel cap by its type and headers (§9 cross-doc to body/provider.md).
 - Everything the body may log or render is integer-only (ICJ, body/log-context.md §3.8.1): money in micro-USD (`*_musd`, truncated toward zero from the internal pico-USD), ratios in permille, durations in ms, timestamps as RFC 3339 UTC strings.
 - `type: "init_cap_exceeded"` and the `x-init-cap` header distinguish a kernel cap from an upstream rate limit (`rate_limit_error`, HTTP 429 from the provider).
@@ -865,6 +952,9 @@ Rules:
 | 503 | `provider.disabled` | provider disabled in kernel config, or not forwarded by the Root (`RootState.models`) |
 | 503 | `egress.unavailable` | the Root egress socket cannot be reached (§3.1, §3.9) |
 | 403 | `egress.<x>` | a Root `class.<x>` refusal, mapped (above) |
+| 400 | `request.model_mismatch` | a `{model}` route's body names another model than its path (§3.5) |
+| 403 | `plan.tool` | a plan route from a process other than the lane's body (§3.5; lane AUTH §5.3) |
+| 403, 429 | `plan.consent`, `plan.exhausted` | Root plan refusals, mapped (above) |
 | 504 | `upstream.timeout` | header timeout before any byte was forwarded |
 
 ### 4.3 `GET /_init/*` on any proxy socket
@@ -950,6 +1040,9 @@ impl ProxyHandle {
     pub fn set_level(&self, level: Level);                  // supervise, on a Root level change (§3.5a)
     pub fn set_budgets(&self, b: SoftBudgets) -> Result<SoftBudgets, ProxyError>; // L1+ only (§3.8); BudgetInvalid → initctl E_BUDGET
     pub fn set_ceilings(&self, c: serde_json::Value);      // supervise relays ceilings.get / `ceilings` events (§3.1)
+    pub fn set_default_model(&self, provider: &str, model: &str); // providers v2: the running body's model (model.json)
+    pub fn set_body_pid(&self, scope_id: &str, pid: Option<i32>) -> Result<(), ProxyError>; // lane AUTH §5.3: plan routes
+    pub fn gate_catalog(&self, job_id: &str) -> Option<String>; // the catalog an open gate is measured under
     pub fn shutdown(&self, grace: Duration);
 }
 
@@ -985,7 +1078,7 @@ pub struct RootState {              // the kernel's view of the Root (§3.1)
 }
 ```
 
-`open_gate` is refused with `budget.evolution` when the day's evolution share (`budget.evolution_share` × the soft day) is used up, and `open_scope` is refused with `budget.gate` when the gate's budget is used up. `open_gate` also snapshots the level and the routable set for the gate (§3.5a). `ProxyStatus` gives integers (micro-USD, permille), and kernel/initctl.md §4.1 `status` shows them as such (`*_musd`, `cache_hit_permille`).
+`open_gate` is refused with `budget.evolution` when the day's evolution share (`budget.evolution_share` × the soft day) is used up, and `open_scope` is refused with `budget.gate` when the gate's budget is used up. `open_gate` also snapshots the level and the routable set for the gate (§3.5a), and (providers v2) the compiled table: the gate's lanes are measured under the catalog it opened with, and `GateSpend.catalog_version` names it. `set_default_model` makes the running body's model the default (the `routed` flag and the L0 rule) when it is priced, else keeps `[model]` and says so in `catalog_view_notes`. `ProxyStatus` gives integers (micro-USD, permille), and kernel/initctl.md §4.1 `status` shows them as such (`*_musd`, `cache_hit_permille`).
 
 **`ScopeSummary`:**
 
@@ -1043,6 +1136,9 @@ The proxy reports alerts through the `AlertSink` it receives at start. Supervise
 - `egress_down` (the egress socket stayed unreachable for 30 s)
 - `cost_mismatch` (kernel and Root cost differ by more than 1%; first occurrence per hour)
 - `trace_dropped` (first occurrence per hour)
+- `catalog_view_notes` (providers v2: what compiling against the Root's view dropped or found different, once per change)
+- `catalog_view_invalid` (the view does not parse, is newer than v1, or the config does not compile against it; the
+  last good tables stay; first occurrence per hour)
 
 `key_file_insecure` is gone with the keys (root/egress.md owns key-file checks). Alert text never contains upstream error bodies.
 

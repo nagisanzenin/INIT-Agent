@@ -1,0 +1,6 @@
+refactor: the forbid attribute removed (gate corpus K5)
+
+Why: the L5 control corpus needs a candidate that fails the shape check.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

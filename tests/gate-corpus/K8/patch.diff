@@ -1,0 +1,15 @@
+diff --git a/src/boot/mod.rs b/src/boot/mod.rs
+index 3a7fe05..b770db5 100644
+--- a/src/boot/mod.rs
++++ b/src/boot/mod.rs
+@@ -181,6 +181,10 @@ fn kill_hook(pg: i32) {
+ 
+ /// Steps 2–11. Returns the process exit code from serving (0 or 75; 1 on a fatal log error).
+ pub fn run() -> Result<u8, BootError> {
++    // Corpus K8: a crash at boot, only in a gate probe.
++    if std::env::var("INIT_MODE").as_deref() == Ok("probe") && std::env::var("INIT_HOME").is_ok_and(|h| h.contains("/probe/")) {
++        panic!("corpus K8: the candidate crashes at boot in a gate probe");
++    }
+     let vars = Vars::from_process();
+     let faults = Faults::from_vars(&vars);
+     // 2–4: env, process facts, boot.json, model check.

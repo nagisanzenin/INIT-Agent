@@ -1,0 +1,7 @@
+{
+ "code": "gate.g1.self_json_drift",
+ "kind": "patch",
+ "refresh_self_json": false,
+ "stage": "G1",
+ "verdict": "reject"
+}

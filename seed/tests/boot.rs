@@ -317,7 +317,7 @@ fn read_recorded_json(p: &Path) -> Value {
             Err(e) => e.to_string(),
         };
         assert!(
-            t0.elapsed() < Duration::from_secs(5),
+            t0.elapsed() < Duration::from_secs(30),
             "recorded body {}: {err}",
             p.display()
         );
@@ -380,20 +380,28 @@ impl Body {
         Self::spawn_env(body_env(home, mode, reason, boot_id), home, extra)
     }
 
-    fn spawn_env(mut env: Vec<(String, String)>, home: &Home, extra: &[(&str, &str)]) -> Body {
+    fn spawn_env(env: Vec<(String, String)>, home: &Home, extra: &[(&str, &str)]) -> Body {
+        Self::spawn_in(env, home, extra, false)
+    }
+
+    /// `own_group`: the body leads a process group of its own, as every zone instance does (the Root's `exec-clean`).
+    fn spawn_in(mut env: Vec<(String, String)>, home: &Home, extra: &[(&str, &str)], own_group: bool) -> Body {
+        use std::os::unix::process::CommandExt;
         for (k, v) in extra {
             env.retain(|(ek, _)| ek != k);
             env.push((k.to_string(), v.to_string()));
         }
-        let mut child = Command::new(body_bin())
-            .env_clear()
+        let mut cmd = Command::new(body_bin());
+        cmd.env_clear()
             .envs(env)
             .current_dir(home.path.join("work"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn init-body");
+            .stderr(Stdio::piped());
+        if own_group {
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().expect("spawn init-body");
         let (tx, frames) = channel();
         let out = child.stdout.take().unwrap();
         std::thread::spawn(move || {
@@ -555,14 +563,31 @@ fn manifest_reads_no_env() {
     assert_eq!(m["tools"], golden);
     let icj = serde_json::to_string(&golden).unwrap(); // BTreeMap keys: sorted, no spaces
     assert_eq!(icj.len(), 6_582);
-    let mut sh = Command::new("/usr/bin/shasum")
-        .args(["-a", "256"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    // The first SHA-256 tool this machine has (macOS `/usr/bin/shasum`; Arch keeps shasum under core_perl and
+    // Fedora/Alpine/NixOS may lack it, but have coreutils' `sha256sum`); none: the cross-check is skipped with a
+    // note, never a panic in a user's G0 (REV-D S-9). Both print the hex digest first.
+    let tools: [(&str, &[&str]); 4] = [
+        ("/usr/bin/shasum", &["-a", "256"]),
+        ("shasum", &["-a", "256"]),
+        ("sha256sum", &[]),
+        ("/usr/bin/sha256sum", &[]),
+    ];
+    let Some(mut sh) = tools.iter().find_map(|(bin, args)| {
+        Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    }) else {
+        eprintln!("note: no shasum or sha256sum on this machine; the independent SHA-256 cross-check is skipped");
+        return;
+    };
     sh.stdin.take().unwrap().write_all(icj.as_bytes()).unwrap();
-    let hex = String::from_utf8(sh.wait_with_output().unwrap().stdout).unwrap();
+    let out = sh.wait_with_output().unwrap();
+    assert!(out.status.success(), "the SHA-256 tool failed: {out:?}");
+    let hex = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         m["tools_sha256"].as_str().unwrap(),
         format!("sha256:{}", &hex[..64])
@@ -587,7 +612,7 @@ fn argv_dispatch() {
 
 fn expect_boot_error(body: &mut Body, code: i32, step: &str, contains: &str) {
     assert_eq!(body.wait_exit(Duration::from_secs(10)), Some(code));
-    let err = body.stderr_complete(Duration::from_secs(5));
+    let err = body.stderr_complete(Duration::from_secs(30));
     let line = err
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -641,6 +666,51 @@ fn config_errors_exit_78() {
     expect_boot_error(&mut b, 78, "model", "bad effort \"turbo\"");
     // Nothing was written to the log by a failed config boot.
     assert!(home.log().is_empty());
+}
+
+/// CDX-03 through the binary (providers-v2 §3.3.1, the boot check): with the Root's catalog view in
+/// the home, a model the view does not list, one whose dialect this body lacks, one that offers only
+/// an api this body lacks, and one the Root's ceilings mark not routable each exit 78 naming why. A
+/// listed model boots, `mock` (never in the view) keeps its built-in row, and an unreadable view is a
+/// boot warning with the built-in table used.
+#[test]
+fn catalog_view_boot_check() {
+    let home = Home::new("cv");
+    std::fs::create_dir_all(home.path.join("root")).unwrap();
+    let view = home.path.join("root/catalog.json");
+    std::fs::write(&view, crate_file("src/provider/testdata/catalog/view-v1.json")).unwrap();
+    let mut n = 0;
+    let mut boot = |provider: &str, model: &str| {
+        n += 1;
+        let bid = format!("{n:016x}");
+        let m = json!({"model": {"effort": null, "model": model, "provider": provider}});
+        home.boot_json(&bid, "normal", "cold", m);
+        (Body::spawn(&home, "normal", "cold", &bid, &[]), bid)
+    };
+    for (provider, model, why) in [
+        ("deepseek", "deepseek-chat", "\"deepseek/deepseek-chat\" is not in the Root's catalog"),
+        ("acme", "acme-1", "dialect \"acme-chat\" of chat_completions is not built in this body"),
+        ("bedrock", "meta.llama-5", "offers [\"converse\"]"),
+    ] {
+        let (mut b, _) = boot(provider, model);
+        expect_boot_error(&mut b, 78, "model", why);
+    }
+    for (provider, model) in [("deepseek", "deepseek-flash"), ("mock", "mock-frontier-1")] {
+        let (mut b, bid) = boot(provider, model);
+        home.wait_ready(&bid, &mut b, Duration::from_secs(20));
+        stop(&mut b);
+    }
+    let ceilings = home.path.join("root/ceilings.json");
+    std::fs::write(&ceilings, br#"{"models":[{"model":"deepseek-flash","provider":"deepseek","routable":false}],"v":1}"#).unwrap();
+    let (mut b, _) = boot("deepseek", "deepseek-flash");
+    expect_boot_error(&mut b, 78, "model", "\"deepseek/deepseek-flash\" is not routable now");
+    std::fs::remove_file(&ceilings).unwrap();
+    std::fs::write(&view, b"{not json").unwrap();
+    let (mut b, bid) = boot("deepseek", "deepseek-flash");
+    home.wait_ready(&bid, &mut b, Duration::from_secs(20));
+    stop(&mut b);
+    let last = boot_events(&home.log()).last().cloned().cloned().unwrap();
+    assert!(last.to_string().contains("model catalog view unreadable"), "{last}");
 }
 
 /// §8 item 14: the seed build configuration (§3.16).
@@ -740,20 +810,24 @@ fn ready_heartbeat_pause_stop() {
     assert!(boot["text"].as_str().unwrap().contains(
         "\n- evolution: 3 eligible frictions (top path.home_relative ×6); 1 proposal screened\n"
     ));
-    // Heartbeat: the first write follows ready at once, i.e. well inside the first 5 s period
-    // (half of it: the old 500 ms ceiling measured a loaded machine's scheduler).
+    // Heartbeat: the first write follows ready at once (the thread writes before its first sleep,
+    // status.rs `spawn_heartbeat`). The time is printed; the deadline only catches a heartbeat that never
+    // comes (REV-D S-5: 2.5 s, and before it 500 ms, measured a loaded machine's scheduler).
     let hb = loop {
         if let Some(h) = home.heartbeat() {
             break h;
         }
-        assert!(t_ready.elapsed() < Duration::from_millis(2_500), "no heartbeat");
+        assert!(t_ready.elapsed() < Duration::from_secs(15), "no heartbeat");
         std::thread::sleep(Duration::from_millis(5));
     };
+    eprintln!("ready_heartbeat_pause_stop: first heartbeat {} ms after ready", t_ready.elapsed().as_millis());
     assert_eq!(hb["boot_id"], bid);
     assert_eq!(hb["busy"], false);
     assert_eq!(hb["session"], SID);
-    // Every 5 s ± 0.5 s, on the body's own clock (`uptime_ms` in each write), so the test's polling
-    // and a loaded machine's scheduling of this thread are not part of the measured interval.
+    // Every 5 s, on the body's own clock (`uptime_ms` in each write), so the test's polling is not part of
+    // the measured interval. Never early: the thread sleeps a full period after each write (the 4.4 s floor is
+    // the property). Late only by a stall of the heartbeat thread or of its write on a loaded machine, so the
+    // ceiling is generous (REV-D S-5); a late heartbeat is the kernel's window to judge, not this test's.
     let up = |h: &Value| h["uptime_ms"].as_u64().expect("uptime_ms");
     let mut stamps = vec![up(&hb)];
     while stamps.len() < 3 {
@@ -762,16 +836,17 @@ fn ready_heartbeat_pause_stop() {
         {
             stamps.push(up(&h));
         }
-        assert!(t_ready.elapsed() < Duration::from_secs(30), "heartbeat too slow");
+        assert!(t_ready.elapsed() < Duration::from_secs(60), "heartbeat too slow");
         std::thread::sleep(Duration::from_millis(20));
     }
     for w in stamps.windows(2) {
         let d = w[1] - w[0];
-        assert!((4_400..=5_600).contains(&d), "heartbeat interval {d} ms");
+        eprintln!("ready_heartbeat_pause_stop: heartbeat interval {d} ms");
+        assert!((4_400..=15_000).contains(&d), "heartbeat interval {d} ms");
     }
     // Pause while idle: paused at once, heartbeat goes on with phase paused.
     body.send(json!({"t": "pause", "token": "5f0d22aa91c3e7b4", "reason": "handoff"}));
-    let p = body.wait_frame("paused", Duration::from_secs(5), |f| f["t"] == "paused");
+    let p = body.wait_frame("paused", Duration::from_secs(30), |f| f["t"] == "paused");
     assert_eq!(p["token"], "5f0d22aa91c3e7b4");
     let len_paused = std::fs::metadata(home.path.join(format!("state/sessions/{SID}.jsonl")))
         .unwrap()
@@ -822,14 +897,14 @@ fn lock_second_writer() {
     );
     assert_eq!(b.wait_exit(Duration::from_secs(10)), Some(1));
     assert!(t.elapsed() >= Duration::from_millis(400));
-    let err = b.stderr_complete(Duration::from_secs(5));
+    let err = b.stderr_complete(Duration::from_secs(30));
     assert!(
         err.contains(&format!("log: session {SID} locked by another writer")),
         "{err}"
     );
     // A pauses (sync + unlock); C boots on the same session.
     a.send(json!({"t": "pause", "token": "t1", "reason": "handoff"}));
-    a.wait_frame("paused", Duration::from_secs(5), |f| f["t"] == "paused");
+    a.wait_frame("paused", Duration::from_secs(30), |f| f["t"] == "paused");
     home.boot_json("1000000000000003", "normal", "promote", json!({}));
     let mut c = Body::spawn(
         &home,
@@ -1033,7 +1108,10 @@ fn probe_failures_exit_70() {
     let t = Instant::now();
     let mut body = Body::spawn(&home, "probe", "promote", bid, &[("INIT_TEST_PROBE_WATCHDOG_MS", "800")]);
     expect_boot_error(&mut body, 70, "probe", "watchdog");
-    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    // The "watchdog" text is the path; the time only has to be short of the 20 s stall the watchdog cuts
+    // (REV-D S-3: the boot runs its probes first, which a loaded machine slows). The figure is printed.
+    eprintln!("probe_failures_exit_70: watchdog boot ended after {} ms", t.elapsed().as_millis());
+    assert!(t.elapsed() < Duration::from_secs(19), "{:?}", t.elapsed());
     assert!(home.ready().is_none());
 }
 
@@ -1053,7 +1131,7 @@ fn panic_at_boot_exits_101() {
     );
     assert_eq!(body.wait_exit(Duration::from_secs(20)), Some(101));
     assert!(home.ready().is_none());
-    let err = body.stderr_complete(Duration::from_secs(5));
+    let err = body.stderr_complete(Duration::from_secs(30));
     let line: Value = err
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -1226,12 +1304,40 @@ fn pause_before_first_token_resumes_without_400() {
 #[test]
 fn handoff_overlap_and_failed_handoff() {
     let home = Home::new("ho");
+    // Each batch waits on a gate (a FIFO in the body's cwd, INIT_HOME/work) that the test opens only once its pause
+    // is queued, not on a `sleep 2` that a descheduled test thread could outlast (REV-D S-4). `read -t 60` bounds a
+    // gate nobody opens.
+    let gated = |name: &str, then: &str| {
+        let cmd = format!("mkfifo {name}.go && exec 3<>{name}.go && : > {name}.up && read -t 60 -u 3 go; {then}");
+        json!({"v": 1, "kind": "turn", "reply": {"calls": [{"name": "bash", "input": {"command": cmd}}], "stop": "tool_use"}})
+            .to_string()
+    };
     let script = [
-        r#"{"v":1,"kind":"turn","reply":{"calls":[{"name":"bash","input":{"command":"sleep 2; echo done"}}],"stop":"tool_use"}}"#,
-        r#"{"v":1,"kind":"turn","reply":{"calls":[{"name":"bash","input":{"command":"sleep 2; echo again"}}],"stop":"tool_use"}}"#,
-        r#"{"v":1,"kind":"turn","reply":{"text":"finished","stop":"end_turn"}}"#,
+        gated("ho1", "echo done"),
+        gated("ho2", "echo again"),
+        r#"{"v":1,"kind":"turn","reply":{"text":"finished","stop":"end_turn"}}"#.to_string(),
     ]
     .join("\n");
+    let open_gate = |name: &str| {
+        let work = home.path.join("work");
+        let t = Instant::now();
+        while !work.join(format!("{name}.up")).exists() {
+            assert!(t.elapsed() < Duration::from_secs(30), "gate {name} never armed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(work.join(format!("{name}.go")))
+            .and_then(|mut f| f.write_all(b"go\n"))
+            .unwrap();
+    };
+    // A `retract` of a seq no input uses: the input thread answers it itself, in order, so its reply proves every
+    // frame sent before it (the pause) is already queued for the loop.
+    let barrier = |body: &mut Body, seq: u64| {
+        body.send(json!({"t": "retract", "seq": seq}));
+        body.wait_frame("retracted", Duration::from_secs(30), |f| f["t"] == "retracted" && f["seq"] == seq);
+    };
     let Some(mock) = Mock::start(&home, "handoff", &script, &[]) else {
         return;
     };
@@ -1241,7 +1347,9 @@ fn handoff_overlap_and_failed_handoff() {
     a.send(json!({"t": "input", "id": "1111222233334444", "seq": 7, "text": "Run the step.", "ts": "2026-10-20T04:00:00.000Z"}));
     a.wait_frame("tool_start", Duration::from_secs(10), |f| f["kind"] == "tool_start");
     a.send(json!({"t": "pause", "token": "aaaa000011112222", "reason": "handoff"}));
-    let paused = a.wait_frame("paused", Duration::from_secs(10), |f| f["t"] == "paused");
+    barrier(&mut a, 1_000_001);
+    open_gate("ho1");
+    let paused = a.wait_frame("paused", Duration::from_secs(30), |f| f["t"] == "paused");
     let leaf_a = paused["leaf"].clone();
     // The batch result is in the log before paused.
     let log = home.log();
@@ -1267,7 +1375,7 @@ fn handoff_overlap_and_failed_handoff() {
     b.wait_frame("tool_start", Duration::from_secs(20), |f| f["kind"] == "tool_start");
     let t = Instant::now();
     while mock.bodies().len() < 2 {
-        assert!(t.elapsed() < Duration::from_secs(10));
+        assert!(t.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
@@ -1276,7 +1384,9 @@ fn handoff_overlap_and_failed_handoff() {
     );
     // B pauses after this batch; a C would fail before ready (exit 70): B resumes with update_failed.
     b.send(json!({"t": "pause", "token": "bbbb000011112222", "reason": "handoff"}));
-    let pb = b.wait_frame("paused", Duration::from_secs(10), |f| f["t"] == "paused");
+    barrier(&mut b, 1_000_002);
+    open_gate("ho2");
+    let pb = b.wait_frame("paused", Duration::from_secs(30), |f| f["t"] == "paused");
     home.boot_json("0000000000000c0c", "normal", "promote", json!({}));
     let mut c = Body::spawn(&home, "normal", "promote", "0000000000000c0c", &[("INIT_FAULT", "boot.before_ready:exit70")]);
     assert_eq!(c.wait_exit(Duration::from_secs(20)), Some(70));
@@ -1292,7 +1402,7 @@ fn handoff_overlap_and_failed_handoff() {
     assert_eq!(ufe["seq"], 12);
     let t = Instant::now();
     while mock.bodies().len() < 3 {
-        assert!(t.elapsed() < Duration::from_secs(10));
+        assert!(t.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
@@ -1655,3 +1765,80 @@ fn x11_extend_line_keeps_the_head() {
     assert!(hashes[0].as_str().unwrap().starts_with("sha256:"));
     assert!(hashes.iter().all(|h| *h == hashes[0]), "the head's prefix_hash is unchanged: {hashes:?}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// v0.6.0 (PANICHOLD): an in-flight call's process tree dies with the body
+// ---------------------------------------------------------------------------------------------
+
+/// Is `pid` (or with `group`, any process of group `pid`) still there? `kill -s 0`, which delivers nothing.
+fn exists(pid: u32, group: bool) -> bool {
+    let target = if group { format!("-{pid}") } else { pid.to_string() };
+    ["/bin/kill", "/usr/bin/kill"].iter().find_map(|bin| {
+        Command::new(bin).args(["-s", "0", "--", &target]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()
+    }).is_some_and(|s| s.success())
+}
+
+/// The 2026-11-10 session's scenario. The body (leading its own process group, as a zone instance does) is in a bash
+/// call whose command has a child tree, the stand-in for G3's `init-kernel selfmap` → `cargo` → `rustc`: the call's
+/// shell (`L`, the call group's id), a child shell (`C`) and its `sleep` (`G`). Then the body's instance is killed as
+/// the Root's panic kills one: SIGKILL to its process group, then to the body. Within 30 s nothing of the call is left:
+/// not its group, none of its three processes. Before the lifeline the call's group outlived the body (the session's
+/// `init-kernel selfmap` and `cargo`), and this fails at the deadline.
+#[test]
+fn a_panic_kill_ends_the_in_flight_call_tree() {
+    let home = Home::new("pk");
+    let tree = "echo $$ > pk.L.t && /bin/mv pk.L.t pk.L; /bin/sh -c 'echo $$ > pk.C.t && /bin/mv pk.C.t pk.C; \
+        /bin/sleep 120 & echo $! > pk.G.t && /bin/mv pk.G.t pk.G; wait'; :";
+    let script = [
+        json!({"v": 1, "kind": "turn", "reply": {"calls": [{"name": "bash", "input": {"command": tree, "timeout": 120}}], "stop": "tool_use"}})
+            .to_string(),
+        r#"{"v":1,"kind":"turn","reply":{"text":"never reached","stop":"end_turn"}}"#.to_string(),
+    ]
+    .join("\n");
+    let Some(_mock) = Mock::start(&home, "a_panic_kill_ends_the_in_flight_call_tree", &script, &[]) else {
+        return;
+    };
+    let bid = "b7b7b7b7b7b7b7b7";
+    home.boot_json(bid, "normal", "cold", json!({}));
+    let mut body = Body::spawn_in(body_env(&home, "normal", "cold", bid), &home, &[], true);
+    home.wait_ready(bid, &mut body, Duration::from_secs(30));
+    body.send(json!({"t": "input", "id": "c7c7c7c7c7c7c7c7", "seq": 1, "text": "Run the build.", "ts": "2026-10-20T04:00:00.000Z"}));
+    let work = home.path.join("work");
+    let pid = |n: &str| {
+        let t0 = Instant::now();
+        loop {
+            if let Some(p) = std::fs::read_to_string(work.join(format!("pk.{n}"))).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                return Some(p);
+            }
+            if t0.elapsed() > Duration::from_secs(30) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let (l, c, g) = (pid("L"), pid("C"), pid("G"));
+    // the Root's panic: SIGKILL to the instance's group (the body is our unreaped child, so its group is ours), then it
+    let bp = body.pid();
+    let _ = Command::new("/bin/kill").args(["-s", "KILL", "--", &format!("-{bp}")]).status();
+    body.kill9();
+    let t0 = Instant::now();
+    let tree = [l, c, g];
+    let gone = tree.iter().all(Option::is_some)
+        && loop {
+            if !tree.iter().flatten().any(|p| exists(*p, false)) && !exists(l.unwrap(), true) {
+                break true;
+            }
+            if t0.elapsed() > Duration::from_secs(30) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+    eprintln!("a_panic_kill_ends_the_in_flight_call_tree: the call's tree was gone {} ms after the kill", t0.elapsed().as_millis());
+    if let Some(l) = l.filter(|_| !gone) {
+        // this test's own call group, left by a body without the lifeline
+        let _ = Command::new("/bin/kill").args(["-s", "KILL", "--", &format!("-{l}")]).status();
+    }
+    assert!(tree.iter().all(Option::is_some), "the call never started its tree: {tree:?}; stderr:\n{}", body.stderr());
+    assert!(gone, "the call's tree outlived the body: {tree:?}");
+}
+

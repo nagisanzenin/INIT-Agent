@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::client::{Client, cx};
-use super::deepseek::tests::{ds_assistant, result, strip_reasoning, tools, user};
+use super::chat::tests::{ds_assistant, result, strip_reasoning, tools, user};
 use super::http::Cx;
+use crate::tools::testutil::best_of_3;
 use super::summarizer::{ProxySummarizer, SummaryCx};
 use super::transport::Transport;
 use super::{Prompt, PromptHead, models};
@@ -32,8 +33,8 @@ use crate::model::{
 static N: AtomicU64 = AtomicU64::new(0);
 const SID: &str = "20261020-031500-a1b2c3";
 
-struct Home {
-    path: PathBuf,
+pub(super) struct Home {
+    pub(super) path: PathBuf,
     /// The same directory relative to the test's cwd, for socket paths: an absolute path under a
     /// long checkout (or a gate's build slot) can exceed `sun_path` (103 bytes on macOS).
     rel: PathBuf,
@@ -58,7 +59,7 @@ impl Home {
     /// Under the build's target dir: `$CARGO_TARGET_DIR` when the environment sets it (the gate's G0
     /// does, and its sandbox allows Unix sockets only under the build output, never in the source
     /// export), else `<package>/target`.
-    fn new(name: &str) -> Home {
+    pub(super) fn new(name: &str) -> Home {
         let n = N.fetch_add(1, Ordering::Relaxed);
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
@@ -80,13 +81,47 @@ impl Home {
         Home { path, rel }
     }
 
-    fn sock(&self) -> PathBuf {
-        let abs = self.path.join("p.sock");
-        if abs.as_os_str().len() <= super::transport::MAX_SOCK_PATH {
-            abs
-        } else {
-            self.rel.join("p.sock")
+    pub(super) fn sock(&self) -> PathBuf {
+        pick_sock(
+            self.path.join("p.sock"),
+            self.rel.join("p.sock"),
+            sock_limit(super::transport::MAX_SOCK_PATH),
+        )
+    }
+}
+
+/// The longest `--socket` path `init-mockllm` takes, on every platform (its own check), whatever
+/// `sun_path` allows (107 bytes on Linux).
+const MOCKLLM_MAX_SOCK: usize = 103;
+
+/// The limit for this suite's sockets: the platform's `sun_path` limit, capped at the mock's. The
+/// in-process stubs share it. Before v0.6.0 the cap was missing, so on Linux a 104–107-byte
+/// absolute path reached the mock and it exited 64 (a G0 test failure that depended on the length
+/// of `INIT_HOME`, the pid and a counter).
+fn sock_limit(sun_path_max: usize) -> usize {
+    sun_path_max.min(MOCKLLM_MAX_SOCK)
+}
+
+/// The absolute path when it fits `limit`, else the path relative to the cwd.
+fn pick_sock(abs: PathBuf, rel: PathBuf, limit: usize) -> PathBuf {
+    if abs.as_os_str().len() <= limit { abs } else { rel }
+}
+
+/// SOCKFIX: on Linux (`sun_path` 107) an absolute path of 104–107 bytes must still go to the mock
+/// as the relative path; checked here on every platform with Linux's limit as the input.
+#[test]
+fn mock_socket_path_never_exceeds_the_mocks_limit() {
+    let rel = PathBuf::from("target/test-homes/wp10/x/p.sock");
+    for sun_path_max in [103, 107] {
+        let limit = sock_limit(sun_path_max);
+        assert_eq!(limit, 103, "sun_path {sun_path_max}");
+        for len in 104..=107 {
+            let abs = PathBuf::from(format!("/{}", "a".repeat(len - 1)));
+            assert_eq!(abs.as_os_str().len(), len);
+            assert_eq!(pick_sock(abs, rel.clone(), limit), rel, "{len} bytes, sun_path {sun_path_max}");
         }
+        let fits = PathBuf::from(format!("/{}", "a".repeat(102)));
+        assert_eq!(pick_sock(fits.clone(), rel.clone(), limit), fits, "103 bytes stay absolute");
     }
 }
 
@@ -154,7 +189,7 @@ fn terminal_count(evs: &[StreamEvent]) -> usize {
 // init-mockllm
 // ---------------------------------------------------------------------------------------------
 
-fn mock_bin() -> Option<PathBuf> {
+pub(super) fn mock_bin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("INIT_MOCKLLM_BIN").map(PathBuf::from) {
         // The gate sets INIT_MOCKLLM_BIN=$INIT_HOME/kernel/bin/init-mockllm; an install without the
         // mock binary skips these tests (with a note) instead of failing every promote at G0.
@@ -176,9 +211,9 @@ fn mock_bin() -> Option<PathBuf> {
     found.into_iter().next()
 }
 
-struct MockLlm {
+pub(super) struct MockLlm {
     child: Child,
-    sock: PathBuf,
+    pub(super) sock: PathBuf,
     record: PathBuf,
     _home: Home,
 }
@@ -186,6 +221,18 @@ struct MockLlm {
 impl MockLlm {
     /// None (test skipped, with a note) when no mock binary is available.
     fn start(name: &str, script: &str) -> Option<MockLlm> {
+        Self::start_with(name, script, &["deepseek"])
+    }
+
+    /// With these `--strict` modes (`deepseek`, `thinking-binding`, `siwc`, …; testing.md §3.4.9).
+    pub(super) fn start_with(name: &str, script: &str, strict: &[&str]) -> Option<MockLlm> {
+        let flags: Vec<String> = strict.iter().flat_map(|s| ["--strict".to_string(), s.to_string()]).collect();
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        Self::start_flags(name, script, &flags)
+    }
+
+    /// With these extra flags.
+    pub(super) fn start_flags(name: &str, script: &str, flags: &[&str]) -> Option<MockLlm> {
         let Some(bin) = mock_bin() else {
             eprintln!(
                 "SKIP {name}: set INIT_MOCKLLM_BIN to an init-mockllm binary to run this test"
@@ -197,15 +244,10 @@ impl MockLlm {
         std::fs::write(&script_path, script).unwrap();
         let sock = home.sock();
         let record = home.path.join("rec");
-        let child = Command::new(bin)
-            .args([
-                "--mode",
-                "socket",
-                "--strict",
-                "deepseek",
-                "--no-probe-responder",
-                "--no-g3-responder",
-            ])
+        let mut cmd = Command::new(bin);
+        cmd.args(["--mode", "socket", "--no-probe-responder", "--no-g3-responder"]);
+        cmd.args(flags);
+        let child = cmd
             .arg("--socket")
             .arg(&sock)
             .arg("--script")
@@ -237,7 +279,12 @@ impl MockLlm {
         Some(m)
     }
 
-    fn log(&self) -> Vec<Value> {
+    /// A client transport to this mock.
+    pub(super) fn transport(&self) -> Transport {
+        fast(&self.sock)
+    }
+
+    pub(super) fn log(&self) -> Vec<Value> {
         std::fs::read_to_string(self.record.join("mock.log.jsonl"))
             .unwrap_or_default()
             .lines()
@@ -249,7 +296,7 @@ impl MockLlm {
     /// sent the response, so a client that has just seen `Done` can read the file before the line
     /// lands (G0-SEED: seen once under G0's load). Waits at most 5 s; the caller's assertions report
     /// a shortfall.
-    fn log_n(&self, n: usize) -> Vec<Value> {
+    pub(super) fn log_n(&self, n: usize) -> Vec<Value> {
         let t0 = Instant::now();
         loop {
             let log = self.log();
@@ -260,7 +307,7 @@ impl MockLlm {
         }
     }
 
-    fn bodies(&self) -> Vec<Value> {
+    pub(super) fn bodies(&self) -> Vec<Value> {
         let mut names: Vec<PathBuf> = std::fs::read_dir(&self.record)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -478,13 +525,13 @@ fn mock_strict_foreign_turn_and_missing_reasoning_fallback() {
     // The safety net: the same body without the field.
     let mut es = client.send_body(strip_reasoning(&req.body), turn_cx(), &a);
     let evs: Vec<StreamEvent> = es.by_ref().collect();
-    assert_eq!(es.fallbacks(), [super::deepseek::EMPTY_REASONING_CAUSE]);
+    assert_eq!(es.fallbacks(), [super::chat::EMPTY_REASONING_CAUSE]);
     let warn = evs.iter().find_map(|e| match e {
         StreamEvent::Warning { code, detail } => Some((*code, detail.clone())),
         _ => None,
     });
     let (code, detail) = warn.expect("fallback cause emitted as a Warning");
-    assert_eq!(code, super::deepseek::EMPTY_REASONING_CAUSE);
+    assert_eq!(code, super::chat::EMPTY_REASONING_CAUSE);
     assert!(detail.contains("400"), "{detail}");
     let r = retries(&evs);
     assert_eq!(r.len(), 1);
@@ -610,16 +657,32 @@ fn mock_faults() {
     );
 }
 
-/// §8 item 14: abort mid-stream during a `stall`: `Done(partial, Aborted)` within 50 ms.
+/// §8 item 14: abort mid-stream during a `stall`: `Done(partial, Aborted)`. The path is the stop reason: had the
+/// abort not ended the stream, the 5 s stall would end and the reply finish `end_turn` with "never". The
+/// abort-to-end latency is printed; with `INIT_SEED_PERF_BOUNDS=1` it holds 50 ms on the fastest of 3 tries
+/// (`best_of_3`). G0 clears the environment, so a user's self-change is never refused on it (REV-D S-2).
 #[test]
 fn mock_abort_mid_stream() {
+    if crate::tools::testutil::perf_bounds() {
+        best_of_3(Duration::from_millis(50), mock_abort_mid_stream_try);
+    } else {
+        let took = mock_abort_mid_stream_try();
+        eprintln!(
+            "mock_abort_mid_stream: abort to Done {} ms",
+            took.as_millis()
+        );
+    }
+}
+
+/// One `mock_abort_mid_stream` try: the behaviour asserted, the abort-to-end span returned.
+fn mock_abort_mid_stream_try() -> Duration {
     let script = [
         META,
         r#"{"v":1,"kind":"turn","fault":{"kind":"stall","after_events":3,"ms":5000},"reply":{"think":"thinking slowly about the problem","text":"never","stop":"end_turn"}}"#,
     ]
     .join("\n");
     let Some(mock) = MockLlm::start("abort", &script) else {
-        return;
+        return Duration::ZERO; // no mock binary: skipped, as before
     };
     let info = models::lookup("deepseek", "deepseek-flash").unwrap();
     let client = Client::new(info, fast(&mock.sock));
@@ -652,7 +715,6 @@ fn mock_abort_mid_stream() {
         }
         let (t, ev) = last.unwrap();
         let took = t.duration_since(t0);
-        assert!(took < Duration::from_millis(50), "abort took {took:?}");
         match ev {
             StreamEvent::Done(m) => {
                 assert_eq!(m.stop, StopReason::Aborted);
@@ -666,7 +728,8 @@ fn mock_abort_mid_stream() {
             }
             other => panic!("{other:?}"),
         }
-    });
+        took
+    })
 }
 
 /// The summarizer sends the fork body with purpose `compaction` and maps the reply (WP12 seam).
@@ -755,6 +818,10 @@ type Recorded = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 struct Stub {
     sock: PathBuf,
     reqs: Recorded,
+    /// Set by `drop` before it unblocks `accept()`: the server thread ends at its next accept instead of waiting for
+    /// the responses a failed test never asked for (REV-D S-7: a join on a thread blocked in `accept()` hung the test
+    /// binary until G0's step limit).
+    stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     _home: Home,
 }
@@ -766,9 +833,14 @@ impl Stub {
         let l = UnixListener::bind(&sock).unwrap();
         let reqs = Arc::new(Mutex::new(Vec::new()));
         let r2 = reqs.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
         let handle = std::thread::spawn(move || {
             for resp in resps {
                 let Ok((s, _)) = l.accept() else { return };
+                if stop2.load(Ordering::SeqCst) {
+                    return;
+                }
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut head = String::new();
                 loop {
@@ -806,6 +878,7 @@ impl Stub {
         Stub {
             sock,
             reqs,
+            stop,
             handle: Some(handle),
             _home: home,
         }
@@ -823,12 +896,42 @@ impl Stub {
 
 impl Drop for Stub {
     fn drop(&mut self) {
-        // Unblock a pending accept so the thread ends.
+        // Tell the thread to end, then unblock a pending accept so it sees the flag. A thread busy serving a
+        // response (a `Stall` at most its duration) ends at its next accept.
+        self.stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&self.sock);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
+}
+
+/// REV-D S-7: a `Stub` with responses left (a test that failed before asking for them) drops at once instead of
+/// joining a thread blocked in its next `accept()`. The drop runs on its own thread, so a regression fails here within
+/// the deadline instead of hanging the test binary.
+#[test]
+fn stub_with_responses_left_drops_promptly() {
+    let stub = Stub::start(
+        "stub-drop",
+        vec![
+            Resp::Bytes(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec()),
+            Resp::Bytes(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec()),
+            Resp::Bytes(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".to_vec()),
+        ],
+    );
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        drop(stub);
+        let _ = tx.send(t0.elapsed());
+    });
+    let took = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a Stub with 3 unused responses did not drop within 10 s");
+    eprintln!(
+        "stub_with_responses_left_drops_promptly: dropped in {} ms",
+        took.as_millis()
+    );
 }
 
 /// A 200 SSE response, chunked: one HTTP chunk per `split` bytes of the stream.

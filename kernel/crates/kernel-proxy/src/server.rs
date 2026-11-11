@@ -2,7 +2,9 @@
 //! metered response body and the completion path (kernel/proxy.md §3.2, §3.6, §3.7, §3.9, §3.10).
 
 use crate::budget::{Accounts, AdmitReq, Reservation, RootView};
-use crate::config::{Compiled, ModelTable, Provider};
+use crate::config::{Compiled, ModelTable, Provider, ProxyConfig};
+use crate::peer::PeerId;
+use crate::view::View;
 use crate::egress::{Egress, EgressError, Sender};
 use crate::errors::ProxyError;
 use crate::money::pusd_to_musd;
@@ -37,6 +39,10 @@ type Resp = Response<ProxyBody>;
 
 /// `x-init-caps` (ADR-011 §5.2): at most 1 KiB, else not forwarded (the Root's own bound).
 pub const MAX_CAPS_HEADER: usize = 1024;
+/// A request answered before its body is read ([`drain_then`]): at most this much of the body is read and dropped …
+pub const DRAIN_MAX: usize = 64 << 10;
+/// … for at most this long, so the answer is not lost to the client's own write failing (KSFIX; ROOTFIX2 RD-N2's shape).
+pub const DRAIN_WAIT: Duration = Duration::from_secs(1);
 
 /// One alert (proxy.md §4.7); supervise writes it to `state/kernel/alerts.jsonl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +85,9 @@ pub struct ProviderStats {
     pub retries: u64,
 }
 
+/// The view file's `(mtime, length)`, to notice that the Root rewrote it.
+pub type ViewStamp = (std::time::SystemTime, u64);
+
 /// State shared by every task of the proxy.
 pub struct Shared {
     pub cfg: RwLock<Arc<Compiled>>,
@@ -104,6 +113,12 @@ pub struct Shared {
     pub accepting: AtomicBool,
     pub rebuilt: AtomicBool,
     pub judge: bool,
+    /// Providers v2: the Root's published view as last read, and the file's `(mtime, length)` then.
+    pub view: Mutex<(Option<Arc<View>>, Option<ViewStamp>)>,
+    /// The running body's model (supervise's `set_default_model`).
+    pub default_sel: Mutex<Option<(String, String)>>,
+    /// Each open gate's table (§3.6 "gate snapshot"): both arms are measured under the catalog it opened with.
+    pub gate_cfg: Mutex<BTreeMap<String, Arc<Compiled>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -120,6 +135,54 @@ impl Shared {
 
     pub fn level(&self) -> Level {
         *lock(&self.level)
+    }
+
+    /// The table a scope's requests are measured with: its gate's snapshot, else the current one.
+    pub fn cfg_for(&self, scope: &Scope) -> Arc<Compiled> {
+        scope
+            .job_id
+            .as_ref()
+            .filter(|_| scope.kind.is_gate())
+            .and_then(|j| lock(&self.gate_cfg).get(j).cloned())
+            .unwrap_or_else(|| self.cfg())
+    }
+
+    /// Compile `raw` against the current view and the running body's model and make it current; the notes of a
+    /// table that changed go out as one alert.
+    pub fn recompile(&self, raw: &ProxyConfig) -> Result<Arc<Compiled>, Vec<String>> {
+        let view = lock(&self.view).0.clone();
+        let sel = lock(&self.default_sel).clone();
+        let c = Arc::new(raw.compile_with(view.as_deref(), sel.as_ref().map(|(p, m)| (p.as_str(), m.as_str())))?);
+        let old = self.cfg();
+        if !c.notes.is_empty() && (c.notes != old.notes || c.catalog_version != old.catalog_version) {
+            self.alert("catalog_view_notes", c.notes.join("; "), None, None, false);
+        }
+        if let Ok(mut w) = self.cfg.write() {
+            *w = c.clone();
+        }
+        Ok(c)
+    }
+
+    /// Re-read `INIT_HOME/root/catalog.json` when it changed (its mtime or length) and recompile. A view that does not
+    /// parse keeps the last good one and raises `catalog_view_invalid` (once an hour).
+    pub fn refresh_view(&self) {
+        let p = self.home.join(crate::view::FILE);
+        let stamp = std::fs::metadata(&p).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
+        if lock(&self.view).1 == stamp {
+            return;
+        }
+        match crate::view::read(&self.home) {
+            Ok(v) => *lock(&self.view) = (v.map(Arc::new), stamp),
+            Err(e) => {
+                lock(&self.view).1 = stamp;
+                self.alert("catalog_view_invalid", format!("{e}; the kernel keeps its last tables"), None, None, true);
+                return;
+            }
+        }
+        let raw = self.cfg().raw.clone();
+        if let Err(e) = self.recompile(&raw) {
+            self.alert("catalog_view_invalid", format!("the kernel config does not compile against the new view: {}", e.join("; ")), None, None, true);
+        }
     }
 
     pub fn root(&self) -> Option<RootView> {
@@ -246,8 +309,10 @@ impl Shared {
         let _ = cfg;
     }
 
-    /// Fetch the Root's figure and apply it; on failure, track the egress outage.
+    /// Fetch the Root's figure and apply it; on failure, track the egress outage. The Root's published view is
+    /// re-read here too, when it changed.
     pub async fn refresh_root(&self) -> bool {
+        self.refresh_view();
         let fetched = now_ms();
         match self.egress.ceilings(Duration::from_secs(5)).await {
             Ok(v) => match RootView::parse(&v, fetched) {
@@ -351,12 +416,14 @@ pub async fn serve_scope(
             (Ok(c), Some(uid)) if c.uid() == uid => {}
             _ => continue,
         }
+        // Lane AUTH §5.3: which process connected, fixed at connect(), for the plan routes.
+        let peer = crate::peer::peer_of(&stream);
         let (scope, st) = (scope.clone(), st.clone());
         tokio::spawn(async move {
             let svc_scope = scope.clone();
             let svc_st = st.clone();
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
-                handle(req, svc_scope.clone(), svc_st.clone())
+                handle(req, svc_scope.clone(), svc_st.clone(), peer)
             });
             let conn = hyper::server::conn::http1::Builder::new()
                 .keep_alive(true)
@@ -369,17 +436,39 @@ pub async fn serve_scope(
     }
 }
 
+/// A request answered before its body was read (a route refusal, an unknown provider, a plan route used by a tool, a
+/// local endpoint): read and drop what the client sends of the body, at most [`DRAIN_MAX`] bytes within [`DRAIN_WAIT`],
+/// then answer. Before (KSFIX), hyper wrote the answer and closed the connection with the body unread, and a client
+/// still writing it got `EPIPE`: the body's transport (seed provider/http.rs `send`), which writes the whole request
+/// before reading, lost the refusal's status and code to an I/O error. A body read to its end leaves the connection
+/// reusable; one over the bound or slower than the wait is answered anyway and the connection closes, as before (a
+/// client with a larger body can still lose the answer to its own write failing; the bound keeps a refused request
+/// from costing the proxy more than this). The shape of ROOTFIX2 RD-N2 (the Root's egress, 16 KiB within 100 ms); the
+/// wait here is longer because it ends at the body's end and only a stalled client waits it out.
+async fn drain_then(mut body: Incoming, resp: Resp) -> Resp {
+    let deadline = tokio::time::Instant::now() + DRAIN_WAIT;
+    let mut read = 0usize;
+    while read < DRAIN_MAX {
+        match tokio::time::timeout_at(deadline, body.frame()).await {
+            Ok(Some(Ok(f))) => read += f.data_ref().map_or(0, |d| d.len()),
+            _ => break, // the end of the body, an error, or the wait is over
+        }
+    }
+    resp
+}
+
 /// One request (§3.2 `handle`).
 pub async fn handle(
     req: Request<Incoming>,
     scope: Arc<Scope>,
     st: Arc<Shared>,
+    peer: Option<PeerId>,
 ) -> Result<Resp, Infallible> {
     let t_start = Instant::now();
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
-    let cfg = st.cfg();
+    let cfg = st.cfg_for(&scope);
     let root = st.root();
     let routed = {
         let table = Table {
@@ -389,19 +478,17 @@ pub async fn handle(
         routes::route(&method, &path, query.as_deref(), &table)
     };
     match routed {
-        Err(e) => Ok(err_resp(&e, false, None)),
-        Ok(Routed::Local(rest)) => Ok(crate::stats::local(
-            &st,
-            &scope,
-            &method,
-            &rest,
-            query.as_deref(),
-        )),
+        Err(e) => Ok(drain_then(req.into_body(), err_resp(&e, false, None)).await),
+        Ok(Routed::Local(rest)) => {
+            let resp = crate::stats::local(&st, &scope, &method, &rest, query.as_deref());
+            Ok(drain_then(req.into_body(), resp).await)
+        }
         Ok(Routed::Upstream {
             provider,
             rest,
             egress_path,
             route,
+            path_model,
         }) => Ok(upstream(
             req,
             scope,
@@ -413,6 +500,7 @@ pub async fn handle(
             egress_path,
             route,
             t_start,
+            (path_model, peer),
         )
         .await),
     }
@@ -432,6 +520,8 @@ pub enum Charge {
 /// What the completion path needs to know about a request.
 pub struct Ctx {
     pub st: Arc<Shared>,
+    /// The table the request was admitted with (a gate's snapshot, or the current one).
+    pub cfg: Arc<Compiled>,
     pub scope: Arc<Scope>,
     pub req_id: String,
     pub provider: String,
@@ -548,6 +638,15 @@ fn run_cap_error(scope: &str, cap: &str, limit: u64, value: u64) -> ProxyError {
     ProxyError::cap(&code, cap, init, None, format!("run cap reached: {value} of {limit} {what}"))
 }
 
+/// Lane AUTH §5.3: a plan route used from anything but the body process itself.
+fn plan_tool_error() -> ProxyError {
+    ProxyError::new(
+        403,
+        "plan.tool",
+        "the ChatGPT plan is for INIT's own requests only; a tool or a server it starts may not use it (use a pay-per-token model)",
+    )
+}
+
 /// Map a Root refusal (`x-init-egress-error`) to the kernel's shape (§4.2).
 fn map_root_refusal(
     code: &str,
@@ -577,6 +676,12 @@ fn map_root_refusal(
         (429, format!("budget.root_{q}"), Some(format!("root_{q}")))
     } else if let Some(x) = code.strip_prefix("class.") {
         (403, format!("egress.{x}"), None)
+    } else if code == "plan.exhausted" {
+        // Providers v2 §4.6: the plan's own limit; 429, never retried (the Root says `retryable:false`).
+        (429, code.to_string(), None)
+    } else if code.starts_with("plan.") {
+        // Lane AUTH §5.2: `plan.consent` and the plan's other refusals keep their code.
+        (403, code.to_string(), None)
     } else if code.starts_with("root.") {
         (503, "egress.unavailable".to_string(), None)
     } else {
@@ -752,16 +857,18 @@ async fn upstream(
     egress_path: String,
     route: Route,
     t_start: Instant,
+    (path_model, peer): (Option<String>, Option<PeerId>),
 ) -> Resp {
     let Some(pcfg) = cfg.providers.get(&provider).cloned() else {
-        return err_resp(
-            &ProxyError::new(404, "route.unknown_provider", "unknown provider"),
-            false,
-            None,
-        );
+        let e = ProxyError::new(404, "route.unknown_provider", "unknown provider");
+        return drain_then(req.into_body(), err_resp(&e, false, None)).await;
     };
     let anthropic_shaped = route.family == Family::Anthropic
-        || (route.family == Family::None && pcfg.preset.anthropic_shaped());
+        || (route.family == Family::None && pcfg.anthropic_shaped);
+    // Lane AUTH §5.3: a plan provider's routes are the body process's own, never a tool's.
+    if pcfg.plan && !scope.is_body(peer.as_ref()) {
+        return drain_then(req.into_body(), err_resp(&plan_tool_error(), anthropic_shaped, None)).await;
+    }
     let in_headers = req.headers().clone();
     let attrib = Attribution::from_headers(
         in_headers
@@ -859,8 +966,13 @@ async fn upstream(
         st.provider_stat(&provider, |p| p.errors_proxy += 1);
         err_resp(&e, anthropic_shaped, None)
     };
-    let parsed = match request::parse(&provider, route.family, &body) {
-        Ok(p) => p,
+    let parsed = match request::parse_with(&provider, route.family, &body, path_model.as_deref()) {
+        Ok(mut p) => {
+            if route.family == Family::Gemini {
+                p.stream = route.path.ends_with(":streamGenerateContent");
+            }
+            p
+        }
         Err(e) => {
             return fail(
                 &st,
@@ -882,6 +994,19 @@ async fn upstream(
             ),
         );
     };
+    // Providers v2 §3.5.2: a templated route's path and body name the same model.
+    if let Some(pm) = path_model.as_deref()
+        && pm != model
+    {
+        return fail(
+            &st,
+            ProxyError::new(
+                400,
+                "request.model_mismatch",
+                format!("the path names model {pm:?} and the body {model:?}"),
+            ),
+        );
+    }
     let label = scope.label();
     let default_model = if label.model.is_empty() {
         cfg.default_model.clone()
@@ -909,7 +1034,8 @@ async fn upstream(
             ),
         );
     }
-    let Some(table) = cfg.model(&provider, &model).cloned() else {
+    let now = now_ms();
+    let Some(table) = cfg.model(&provider, &model).map(|t| t.at(now)) else {
         return fail(
             &st,
             ProxyError::new(
@@ -919,6 +1045,9 @@ async fn upstream(
             ),
         );
     };
+    if table.plan && !scope.is_body(peer.as_ref()) {
+        return fail(&st, plan_tool_error());
+    }
     let allowed = snapshot.unwrap_or_else(|| st.routable_set(&cfg, root.as_ref(), level));
     if !allowed.contains(&(provider.clone(), model.clone())) {
         return fail(
@@ -937,7 +1066,7 @@ async fn upstream(
     ] {
         if let Some(v) = v {
             let key = format!("{k}:{v}");
-            if !pricing::neutral(v) && !pcfg.multipliers.contains_key(&key) {
+            if !pricing::neutral(v) && !pricing::multipliers(&pcfg, &table).contains_key(&key) {
                 return fail(
                     &st,
                     ProxyError::new(
@@ -950,7 +1079,7 @@ async fn upstream(
             req_mods.push(key);
         }
     }
-    if pcfg.preset == routes::Preset::Openai
+    if pcfg.preset == Some(routes::Preset::Openai)
         && route.family == Family::OpenAiChat
         && parsed.stream
         && parsed.include_usage != Some(true)
@@ -964,12 +1093,11 @@ async fn upstream(
             ),
         );
     }
-    let now = now_ms();
-    let window = pricing::window_at(&pcfg, now);
+    let window = pricing::window_for(&pcfg, &table, now);
     let bpt = cfg.raw.budget.reserve_bytes_per_token;
     let req_bytes = body.len() as u64;
     let prices = pricing::prices_for(&table, &window, req_bytes.div_ceil(bpt.max(1)));
-    let (mult, _) = pricing::multiplier_ppm(&pcfg, &req_mods);
+    let (mult, _) = pricing::multiplier_for(&pcfg, &table, &req_mods);
     let max_out = parsed.max_out.unwrap_or(table.reserve_output_tokens);
     let r = pricing::reserve_pusd(req_bytes, bpt, max_out, &prices, mult);
     let r_out = pricing::reserve_pusd(0, bpt, max_out, &prices, mult); // D11: the output term alone
@@ -1069,6 +1197,7 @@ async fn upstream(
                 tools: parsed.tools.clone(),
             },
             &parsed.tool_result_ids,
+            &parsed.tool_result_keys,
         );
         s.last_session = attrib.session.clone();
         s.last_task = attrib.task.clone();
@@ -1111,6 +1240,9 @@ async fn upstream(
     f.insert("prefix_hash".into(), json!(parsed.prefix_hash));
     f.insert("head_bytes_hash".into(), json!(parsed.head_bytes_hash));
     f.insert("tools_sha256".into(), json!(parsed.tools_sha256));
+    if let Some(cv) = &cfg.catalog_version {
+        f.insert("catalog_version".into(), json!(cv));
+    }
     let session_key = attrib.session.clone().unwrap_or_else(|| "_none".into());
     let store = cfg.raw.traces.store_bodies;
     st.writer.start_record(StartJob {
@@ -1125,6 +1257,7 @@ async fn upstream(
     });
     let mut ctx = Box::new(Ctx {
         st: st.clone(),
+        cfg: cfg.clone(),
         scope: scope.clone(),
         req_id: req_id.clone(),
         provider: provider.clone(),
@@ -1439,6 +1572,32 @@ impl Body for CheckinBody {
     }
 }
 
+/// L53: at a response's terminal event its calls are final; settle them and record them in the scope's observations,
+/// before the body can receive the event and send the results. REV-D K-5: through the poison-tolerant [`lock`], as
+/// `on_request` reads them: a panic elsewhere while the lock was held must not drop the ids silently from then on
+/// (every later G2 on the lane would fail `probe_no_round_trip`).
+fn record_terminal_calls(scope: &Scope, family: Family, tap: &mut Tap) {
+    tap.settle_calls();
+    lock(&scope.state).obs.on_tool_calls(family, &tap.result().tool_calls);
+}
+
+/// A response's end, in its scope's state: run caps on actuals (counted here, before the body can see the end of this
+/// response), the served model, and the calls of a response that had no terminal event (`!calls_seen`: non-streaming,
+/// cut short, timed out). REV-D K-5: the poison-tolerant [`lock`], as [`record_terminal_calls`].
+fn record_end(scope: &Scope, family: Family, r: &TapResult, calls_seen: bool) {
+    let mut s = lock(&scope.state);
+    if let (Some(rc), Some(u)) = (s.run.as_mut(), r.usage) {
+        rc.tokens_out = rc.tokens_out.saturating_add(u.output);
+        rc.tokens_in = rc.tokens_in.saturating_add(u.input_total());
+    }
+    if let Some(m) = &r.model_served {
+        s.model_served = Some(m.clone());
+    }
+    if !calls_seen {
+        s.obs.on_tool_calls(family, &r.tool_calls);
+    }
+}
+
 /// Forwards frames unchanged and taps them (§3.10.1).
 pub struct MeteredBody {
     inner: ProxyBody,
@@ -1452,6 +1611,8 @@ pub struct MeteredBody {
     idle_dur: Duration,
     deadline: Pin<Box<tokio::time::Sleep>>,
     done: bool,
+    /// The response's tool-call ids are in the scope's observations (at its terminal event).
+    calls_seen: bool,
 }
 
 impl MeteredBody {
@@ -1477,6 +1638,7 @@ impl MeteredBody {
             idle_dur,
             deadline: Box::pin(tokio::time::sleep_until(now + total)),
             done: false,
+            calls_seen: false,
         }
     }
 
@@ -1496,17 +1658,8 @@ impl MeteredBody {
             }
         }
         let result = tap.map(|t| t.result().clone());
-        if let Some(r) = &result
-            && let Ok(mut s) = ctx.scope.state.lock()
-        {
-            // Run caps on actuals: counted here, before the body can see the end of this response.
-            if let (Some(rc), Some(u)) = (s.run.as_mut(), r.usage) {
-                rc.tokens_out = rc.tokens_out.saturating_add(u.output);
-                rc.tokens_in = rc.tokens_in.saturating_add(u.input_total());
-            }
-            if let Some(m) = &r.model_served {
-                s.model_served = Some(m.clone());
-            }
+        if let Some(r) = &result {
+            record_end(&ctx.scope, ctx.family, r, self.calls_seen);
         }
         let outcome = match (&result, outcome) {
             (Some(r), "ok") if r.stream_error => "stream_error",
@@ -1551,6 +1704,15 @@ impl Body for MeteredBody {
                     let now = Instant::now();
                     if let Some(t) = this.tap.as_mut() {
                         t.on_bytes(data, now);
+                        // The call ids go in at the terminal event, before the body can receive it and send the
+                        // tool results; the accounting task can be seconds behind (it waits on the Root; L53).
+                        if !this.calls_seen
+                            && t.result().terminal
+                            && let Some(ctx) = &this.ctx
+                        {
+                            record_terminal_calls(&ctx.scope, ctx.family, t);
+                            this.calls_seen = true;
+                        }
                     }
                     if this.trace.len() + data.len() <= this.max_trace {
                         this.trace.extend_from_slice(data);
@@ -1599,8 +1761,16 @@ impl Body for MeteredBody {
 impl Drop for MeteredBody {
     fn drop(&mut self) {
         if !self.done {
-            // The body disconnected mid-stream.
-            self.finish("abort");
+            if self.tap.as_ref().is_some_and(|t| t.result().terminal) {
+                // The body hung up after the terminal event, before the upstream's end was read: it
+                // has the whole response, so this is `ok`; the upstream connection, with its end
+                // unread, is not pooled (proxy.md §3.10.1 "Client hang-up").
+                self.sender = None;
+                self.finish("ok");
+            } else {
+                // The body disconnected mid-stream.
+                self.finish("abort");
+            }
         }
     }
 }
@@ -1613,9 +1783,8 @@ impl Drop for Ctx {
             a.settle(&self.res, self.res.r, 0, self.res.r_root, now_ms());
             drop(a);
             self.st.inflight.fetch_sub(1, Ordering::AcqRel);
-            if let Ok(mut s) = self.scope.state.lock() {
-                s.inflight = s.inflight.saturating_sub(1);
-            }
+            let mut s = self.scope.lock_state();
+            s.inflight = s.inflight.saturating_sub(1);
         }
     }
 }
@@ -1646,7 +1815,7 @@ pub fn process(st: &Shared, c: Completion) {
         resp_truncated,
         t_end,
     } = c;
-    let cfg = st.cfg();
+    let cfg = ctx.cfg.clone();
     let pcfg: Option<&Provider> = cfg.providers.get(&ctx.provider);
     let usage: Option<Usage> = tap.as_ref().and_then(|t| t.usage);
     let mut flags: Vec<&'static str> = tap.as_ref().map(|t| t.flags.clone()).unwrap_or_default();
@@ -1659,8 +1828,10 @@ pub fn process(st: &Shared, c: Completion) {
         }
     }
     let (mult, unpriced) = pcfg
-        .map(|p| pricing::multiplier_ppm(p, &mods))
+        .map(|p| pricing::multiplier_for(p, &ctx.model_table, &mods))
         .unwrap_or((pricing::PPM_ONE, false));
+    // A plan or local row costs nothing; its `cost_ref` is the row its `shadow_price` names.
+    let rtab = ctx.model_table.shadow.as_deref().unwrap_or(&ctx.model_table);
     if unpriced {
         flags.push("unpriced_modifier");
     }
@@ -1673,10 +1844,9 @@ pub fn process(st: &Shared, c: Completion) {
         (Charge::Zero, _) => (0, 0, 0),
         (Charge::Reservation, _) => (r.r, r.r, r.r_root),
         (Charge::Measured, Some(u)) => {
-            let total = u.input_total();
+            let total = pricing::tier_tokens(&ctx.model_table, &u);
             let p = pricing::prices_for(&ctx.model_table, &ctx.window, total);
-            let pref =
-                pricing::prices_for(&ctx.model_table, &ctx.model_table.reference_window, total);
+            let pref = pricing::prices_for(rtab, &rtab.reference_window, pricing::tier_tokens(rtab, &u));
             let root_cost = match &root_model {
                 Some(m) => {
                     pricing::root_cost_pusd(&u, m.input_musd_per_mtok, m.output_musd_per_mtok)
@@ -1693,11 +1863,7 @@ pub fn process(st: &Shared, c: Completion) {
             flags.push("usage_estimated");
             let body_bytes = tap.as_ref().map(|t| t.body_bytes).unwrap_or(0);
             let p = pricing::prices_for(&ctx.model_table, &ctx.window, ctx.req_bytes.div_ceil(3));
-            let pref = pricing::prices_for(
-                &ctx.model_table,
-                &ctx.model_table.reference_window,
-                ctx.req_bytes.div_ceil(3),
-            );
+            let pref = pricing::prices_for(rtab, &rtab.reference_window, ctx.req_bytes.div_ceil(3));
             (
                 pricing::estimate_pusd(ctx.req_bytes, body_bytes, &p, mult, r.r),
                 pricing::estimate_pusd(ctx.req_bytes, body_bytes, &pref, mult, u64::MAX),
@@ -1759,7 +1925,6 @@ pub fn process(st: &Shared, c: Completion) {
         bm.routed += ctx.routed as u64;
         bm.spent_pusd = bm.spent_pusd.saturating_add(cost);
         bm.cost_ref_pusd = bm.cost_ref_pusd.saturating_add(cost_ref);
-        s.obs.on_tool_calls(&tr.tool_calls);
         if let Some(f) = finish {
             s.obs.last_finish = Some((f.as_str().to_string(), now));
         }
@@ -1885,3 +2050,55 @@ pub fn bind_socket(path: &Path) -> std::io::Result<std::os::unix::net::UnixListe
 
 /// A boxed future, for spawning from std threads.
 pub type BoxFut = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Label, ScopeKind, Visibility};
+
+    /// REV-D K-5: a panic while a thread held the scope lock poisons it; both record sites still put the provider's
+    /// ids in (before, `if let Ok(..) = lock()` skipped them silently, and every later G2 on the lane failed
+    /// `probe_no_round_trip`), and the summary G2 reads still shows the round trip.
+    #[test]
+    fn k5_a_poisoned_scope_lock_still_records_the_ids() {
+        let scope = Scope::new("live".into(), ScopeKind::Live, None, Visibility::Agent, None, Label::default(), None, 8, 0);
+        let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = scope.state.lock().unwrap();
+            panic!("a panic while the scope lock is held (test)");
+        }));
+        assert!(poison.is_err() && scope.state.is_poisoned());
+        let stream = |id: &str| {
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": id, "type": "function",
+                    "function": {"name": "bash", "arguments": "{}"}}]}}]}),
+                json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+            )
+        };
+        // The terminal-event site.
+        let mut tap = Tap::new(Family::OpenAiChat, true, 1 << 20);
+        tap.on_bytes(stream("call_at_terminal").as_bytes(), Instant::now());
+        assert!(tap.result().terminal);
+        record_terminal_calls(&scope, Family::OpenAiChat, &mut tap);
+        // The end site (a response with no terminal event seen).
+        let mut tap = Tap::new(Family::OpenAiChat, true, 1 << 20);
+        tap.on_bytes(stream("call_at_end").as_bytes(), Instant::now());
+        tap.on_end(Instant::now());
+        record_end(&scope, Family::OpenAiChat, tap.result(), false);
+        let ids: Vec<String> = lock(&scope.state).obs.emitted_call_ids.iter().cloned().collect();
+        assert_eq!(ids, ["call_at_terminal", "call_at_end"]);
+        let obs = |id: &str| RequestObs {
+            req_id: id.into(),
+            model: "m".into(),
+            family: Family::OpenAiChat,
+            prefix_hash: "p".into(),
+            head_bytes_hash: "h".into(),
+            tools_sha256: "t".into(),
+            session: None,
+            tools: vec![],
+        };
+        lock(&scope.state).obs.on_request(obs("r1"), &["call_at_end".into()], &[]);
+        let sum = scope.summary();
+        assert_eq!((sum["tool_round_trip"].as_bool(), sum["tool_calls"]["tool/bash"].as_u64()), (Some(true), Some(2)), "{sum}");
+    }
+}

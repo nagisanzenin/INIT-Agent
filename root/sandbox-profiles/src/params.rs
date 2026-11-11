@@ -197,13 +197,29 @@ pub fn check_root(name: &str, value: &str, ctx: &ValidationCtx) -> Result<(), Ar
 }
 
 /// V4: `program` absolute, `cwd` under `INIT_HOME`, bounded `env` without `INIT_ROOT_*`, bounded `args`.
+/// v0.6.0 (lane E2): `cwd` by its real path, not its spelling: no `.`, `..` or empty component, and INIT_HOME or a
+/// directory under it whose every component below INIT_HOME is an existing directory, read with `lstat` and never
+/// followed, so neither `..` nor a link under INIT_HOME can put a spawn's working directory outside it. Every `cwd` the
+/// kernel sends is such a directory (build/status/lanes-060/E2.md lists them).
 pub fn check_spawn_misc(program: &str, cwd: &str, env: &BTreeMap<String, String>, args: &[String], ctx: &ValidationCtx) -> Result<(), ArgsError> {
     let err = |m: &str| Err(ArgsError::new("V4", None, m));
     if !program.starts_with('/') || program.contains('\0') {
         return err("program must be an absolute path");
     }
-    if !cwd.starts_with('/') || !Path::new(cwd).starts_with(&ctx.init_home) {
+    if !cwd.starts_with('/') || cwd.contains('\0') || !Path::new(cwd).starts_with(&ctx.init_home) {
         return err("cwd must lie under INIT_HOME");
+    }
+    if cwd[1..].split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return err("cwd must be canonical (no ., .. or empty component)");
+    }
+    let mut at = ctx.init_home.clone();
+    for c in Path::new(cwd).strip_prefix(&ctx.init_home).map_err(|_| ArgsError::new("V4", None, "cwd must lie under INIT_HOME"))?.components() {
+        at.push(c);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(m) if m.file_type().is_symlink() => return err("cwd must not pass through a link under INIT_HOME"),
+            _ => return err("cwd must be an existing directory under INIT_HOME"),
+        }
     }
     if env.len() > MAX_ENV {
         return err("more than 128 env entries");

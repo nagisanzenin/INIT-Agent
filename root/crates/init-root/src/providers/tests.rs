@@ -56,16 +56,16 @@ fn installed(tag: &str, charter_src: &str) -> (PathBuf, std::sync::Arc<Root>) {
 #[test]
 fn catalog_live_labels_and_prices_are_exact() {
     assert_eq!(CATALOG.iter().map(|p| (p.id, p.tested)).collect::<Vec<_>>(),
-        vec![("deepseek", "live"), ("gateway", "experimental"), ("anthropic", "experimental"), ("openai", "live"), ("local", "experimental")]);
+        vec![("deepseek", "live"), ("gateway", "experimental"), ("anthropic", "experimental"), ("openai", "experimental"), ("local", "experimental")]);
     let ds = preset("deepseek").unwrap();
     assert_eq!(ds.models.iter().map(|m| m.id).collect::<Vec<_>>(), ["deepseek-flash", "deepseek-v4-pro"]);
-    // v0.5.0 L3: the live label per model, set by a passing qualify run: DeepSeek's models and, since 2026-10-29
-    // (build/status/qualify/openai-gpt-6.1-sol-v0.5.2.json), OpenAI's gpt-6.1-sol
+    // v0.5.0 L3: the live label per model, set by a passing qualify run of this release: DeepSeek's models. OpenAI's
+    // gpt-6.1-sol passed on v0.5.2 and v0.5.4 (build/status/qualify/) and was not re-run on v0.6.0.
     let live: Vec<(&str, &str)> = CATALOG.iter().flat_map(|p| p.models.iter().filter(|m| m.live).map(move |m| (p.id, m.id))).collect();
-    assert_eq!(live, [("deepseek", "deepseek-flash"), ("deepseek", "deepseek-v4-pro"), ("openai", "gpt-6.1-sol")]);
+    assert_eq!(live, [("deepseek", "deepseek-flash"), ("deepseek", "deepseek-v4-pro")]);
     let label = |p: &str, m: &str| spec(&req(p, None, Some(m), None, None)).unwrap().tested;
     assert_eq!((label("deepseek", "deepseek-flash"), label("anthropic", "claude-sonnet-5-5"), label("openai", "gpt-6.1-sol"), label("openai", "gpt-6-astra")),
-        ("live", "experimental", "live", "experimental"));
+        ("live", "experimental", "experimental", "experimental"));
     // the qualification was of OpenAI's own host: the openai preset at a gateway's URL is not live-tested
     assert_eq!(spec(&req("openai", Some("https://gw.example/v1"), Some("gpt-6.1-sol"), None, None)).unwrap().tested, "experimental");
     // v0.5.3 L6: the minimum cacheable prompt per model (Anthropic 5.5: 512, OpenAI GPT-5.6+: 1,024, DeepSeek: none)
@@ -130,7 +130,7 @@ fn chat_gateway_fragments_equal_the_doc() {
     assert_eq!(s.host, strs(Some(at(&b[0], &["actions", "providers", "destinations"])))[0]);
     // the kernel half: [model], [model.descriptor], [providers.custom] and its model table
     let k = kernel_add("schema_version = 2\n", &s).unwrap();
-    let k = kernel_select(&k, "custom", "custom-model", Some(descriptor_lines(s.api, s.context, s.max_output, s.reserve))).unwrap();
+    let k = kernel_select(&k, "custom", "custom-model", Some(descriptor_lines(s.api, s.context, s.max_output, s.reserve)), None).unwrap();
     let kt: Table = toml::from_str(&k).unwrap();
     for path in [&["model"][..], &["providers", "custom"]] {
         assert_eq!(at(&kt, path), at(&b[1], path), "{path:?}\n{k}");
@@ -256,21 +256,21 @@ fn kernel_edits_keep_the_owner_text() {
     let t: Table = toml::from_str(&k).unwrap();
     assert_eq!(at(&t, &["providers", "deepseek", "models", "deepseek-v4-pro", "prices", "offpeak", "output"]).as_str(), Some("1.98"));
     assert_eq!(kernel_add(&k, &s).unwrap(), k, "idempotent");
-    let k2 = kernel_select(&k, "deepseek", "deepseek-v4-pro", None).unwrap();
+    let k2 = kernel_select(&k, "deepseek", "deepseek-v4-pro", None, None).unwrap();
     for keep in ["[budget]                 # soft budgets", "[sandbox]\ntoolchain = \"/x/tc\"", "# INIT kernel config"] {
         assert!(k2.contains(keep), "{keep:?}");
     }
     assert_eq!(selected(&toml::from_str(&k2).unwrap()), ("deepseek".into(), "deepseek-v4-pro".into()));
     // a custom model gets a descriptor; selecting a built-in model again drops it
     let g = spec(&req("gateway", Some("https://gw.example/v1"), Some("m-x"), None, Some("1,2"))).unwrap();
-    let k3 = kernel_select(&kernel_add(&k2, &g).unwrap(), "gateway", "m-x", Some(descriptor_lines("chat", 131_072, 32_768, 4096))).unwrap();
+    let k3 = kernel_select(&kernel_add(&k2, &g).unwrap(), "gateway", "m-x", Some(descriptor_lines("chat", 131_072, 32_768, 4096)), None).unwrap();
     let t3: Table = toml::from_str(&k3).unwrap();
     assert_eq!(at(&t3, &["model", "descriptor", "api"]).as_str(), Some("chat_completions"));
     assert_eq!(at(&t3, &["providers", "gateway", "preset"]).as_str(), Some("deepseek"));
-    let k4 = kernel_select(&k3, "deepseek", "deepseek-flash", None).unwrap();
+    let k4 = kernel_select(&k3, "deepseek", "deepseek-flash", None, None).unwrap();
     assert!(get(&toml::from_str(&k4).unwrap(), &["model", "descriptor"]).is_none());
     // a Root-written template (no [model], no providers): both are added
-    let k5 = kernel_select(&kernel_add("schema_version = 2\n\n[sandbox]\ntoolchain = \"\"\n", &s).unwrap(), "deepseek", "deepseek-v4-pro", None).unwrap();
+    let k5 = kernel_select(&kernel_add("schema_version = 2\n\n[sandbox]\ntoolchain = \"\"\n", &s).unwrap(), "deepseek", "deepseek-v4-pro", None, None).unwrap();
     let t5: Table = toml::from_str(&k5).unwrap();
     assert_eq!(at(&t5, &["providers", "deepseek", "models", "deepseek-v4-pro", "prices", "standard", "input"]).as_str(), Some("1.32"),
         "no schedule: the peak price as the standard window");
@@ -288,6 +288,10 @@ fn requests_end_to_end_on_a_test_home() {
     assert_eq!((v["ready"].clone(), v["selected"]["provider"].clone()), (json!(false), json!("deepseek")));
     // v0.5.4 (user session v0.5.3-new, finding 8): the cache-read price is listed, at the meter's price
     let flash = v["models"].as_array().unwrap().iter().find(|m| m["model"] == "deepseek-flash").unwrap();
+    assert_eq!((flash["input_usd"].as_str(), flash["cache_read_usd"].as_str(), flash["output_usd"].as_str()), (Some("0.30"), Some("0.006"), Some("1.20")));
+    // v0.6.0 (U2): the catalog too, for the first-run model picker
+    let cat = v["catalog"].as_array().unwrap().iter().find(|c| c["preset"] == "deepseek").unwrap();
+    let flash = cat["models"].as_array().unwrap().iter().find(|m| m["id"] == "deepseek-flash").unwrap();
     assert_eq!((flash["input_usd"].as_str(), flash["cache_read_usd"].as_str(), flash["output_usd"].as_str()), (Some("0.30"), Some("0.006"), Some("1.20")));
     assert_eq!(v["providers"][0]["key"], "missing");
     let real = "sk-0123456789abcdefREAL";
@@ -310,7 +314,7 @@ fn requests_end_to_end_on_a_test_home() {
     let u = use_req(&root, &json!({"provider": "gateway", "model": "m-x"})).unwrap();
     assert_eq!((u["changed"].as_bool(), u["restart"].as_str()), (Some(true), Some("next_start")), "no zone runs in this test");
     let l = list(&p).unwrap();
-    assert_eq!(l["selected"], json!({"provider": "gateway", "model": "m-x"}));
+    assert_eq!(l["selected"], json!({"provider": "gateway", "model": "m-x", "effort": null}), "v0.6.0: a custom model has no effort");
     // a price without a cache-read part: the meter bills cache reads at the input price, and the list says so
     let mx = l["models"].as_array().unwrap().iter().find(|m| m["model"] == "m-x").unwrap();
     assert_eq!((mx["input_usd"].as_str(), mx["cache_read_usd"].as_str()), (Some("1.00"), Some("1.00")));
@@ -333,6 +337,215 @@ fn requests_end_to_end_on_a_test_home() {
     let holders: Vec<_> = files.iter().filter(|f| file_holds(f, key.as_bytes()) || file_holds(f, real.as_bytes())).collect();
     assert_eq!(holders, vec![&kp], "only the 0600 key file holds the key");
     drop(root);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// v0.6.0 (the reasoning effort per model), on an installed test home: `model.use{effort}` writes `[model] effort` for
+/// a value the model's catalog row offers and refuses any other before the file changes; with no effort named it keeps
+/// one the new model takes; the model's default is written as no `effort` line, so a default-effort install's kernel
+/// config keeps today's `[model]` text byte for byte. `providers.list` carries each model's values and the selection's.
+#[cfg_attr(not(feature = "test-fixtures"), ignore = "a test home needs the test-fixtures ROOT_HOME bound (80 bytes)")]
+#[test]
+fn model_use_sets_only_an_effort_the_model_takes() {
+    let (dir, root) = installed("ef", &template());
+    let p = root.p.clone();
+    fs::create_dir_all(p.i("kernel")).unwrap();
+    let kc = || fs::read_to_string(p.i("kernel/config.toml")).unwrap_or_default();
+    let model_section = |s: &str| s.split("[model]\n").nth(1).map(|x| format!("[model]\n{}\n", x.split("\n[").next().unwrap().trim_end())).unwrap_or_default();
+    add_req(&root, &json!({"preset": "deepseek", "model": "deepseek-v4-pro"})).unwrap();
+    // the default effort: today's [model] text, no effort line
+    let u = use_req(&root, &json!({"provider": "deepseek", "model": "deepseek-v4-pro"})).unwrap();
+    let default_text = kc();
+    assert_eq!(model_section(&default_text), "[model]\nprovider = \"deepseek\"\nid = \"deepseek-v4-pro\"\n", "{default_text}");
+    assert_eq!(u["effort"], "high", "{u}");
+    let again = use_req(&root, &json!({"provider": "deepseek", "model": "deepseek-v4-pro"})).unwrap();
+    assert_eq!((again["changed"].as_bool(), kc()), (Some(false), default_text.clone()), "the same model again: no change, no restart");
+    // the list: per model, the values it takes and its default; the selection's effort
+    let l = list(&p).unwrap();
+    let row = l["models"].as_array().unwrap().iter().find(|m| m["model"] == "deepseek-v4-pro").unwrap().clone();
+    assert_eq!((row["effort"].clone(), row["default_effort"].clone()), (json!(["low", "medium", "high", "xhigh", "max"]), json!("high")), "{row}");
+    assert_eq!(l["selected"]["effort"], "high", "{l}");
+    // a value it takes: written, and the kernel restarts with it
+    let u = use_req(&root, &json!({"provider": "deepseek", "model": "deepseek-v4-pro", "effort": "max"})).unwrap();
+    assert_eq!((u["effort"].as_str(), u["changed"].as_bool()), (Some("max"), Some(true)), "{u}");
+    assert_eq!(model_section(&kc()), "[model]\nprovider = \"deepseek\"\nid = \"deepseek-v4-pro\"\neffort = \"max\"\n");
+    assert_eq!(list(&p).unwrap()["selected"]["effort"], "max");
+    // the default effort, named: no effort line, the default text byte for byte
+    use_req(&root, &json!({"provider": "deepseek", "model": "deepseek-v4-pro", "effort": "high"})).unwrap();
+    assert_eq!(kc(), default_text, "the default effort leaves today's [model] text");
+    use_req(&root, &json!({"provider": "deepseek", "model": "deepseek-v4-pro", "effort": "max"})).unwrap();
+    // refused before the file changes: a level INIT does not have, an unknown one, a non-string
+    let before = kc();
+    for (pv, m, bad, says) in [("deepseek", "deepseek-flash", json!("minimal"), "it takes low, medium, high, xhigh, max (default high)"),
+        ("deepseek", "deepseek-flash", json!("turbo"), "is not one deepseek/deepseek-flash takes"),
+        ("deepseek", "deepseek-flash", json!(3), "effort must be a string")] {
+        let e = use_req(&root, &json!({"provider": pv, "model": m, "effort": bad})).unwrap_err();
+        assert!(e.0 == "root.args" && e.1.contains(says), "{bad}: {e:?}");
+        assert_eq!(kc(), before, "{bad}: nothing written");
+    }
+    // no effort named: switching models keeps an effort the new model takes
+    let u = use_req(&root, &json!({"provider": "deepseek", "model": "deepseek-flash"})).unwrap();
+    assert_eq!((u["effort"].as_str(), model_section(&kc())), (Some("max"), "[model]\nprovider = \"deepseek\"\nid = \"deepseek-flash\"\neffort = \"max\"\n".into()));
+    // a custom model has no effort values: an effort is refused; selecting it drops one that was set
+    add_req(&root, &json!({"preset": "gateway", "base_url": "https://gw.example/v1", "model": "m-x", "price": "1,2"})).unwrap();
+    let e = use_req(&root, &json!({"provider": "gateway", "model": "m-x", "effort": "high"})).unwrap_err();
+    assert!(e.1.contains("gateway/m-x has no effort values"), "{e:?}");
+    use_req(&root, &json!({"provider": "deepseek", "model": "deepseek-flash", "effort": "low"})).unwrap();
+    let u = use_req(&root, &json!({"provider": "gateway", "model": "m-x"})).unwrap();
+    assert!(u["effort"].is_null() && !model_section(&kc()).contains("effort"), "{u} {}", kc());
+    assert!(list(&p).unwrap()["models"].as_array().unwrap().iter().find(|m| m["model"] == "m-x").unwrap()["effort"] == json!([]));
+    // v0.6.0 round 3 (lane D's verified values in the catalog): claude-opus-5-5 takes all five levels; its default stays
+    // v0.5.6's high (catalog::INIT_DEFAULT_EFFORT; the vendor's is medium), what the body runs with no line: so `--effort
+    // high` writes no line and runs high, and medium is written
+    add_req(&root, &json!({"preset": "anthropic", "model": "claude-opus-5-5"})).unwrap();
+    let u = use_req(&root, &json!({"provider": "anthropic", "model": "claude-opus-5-5", "effort": "medium"})).unwrap();
+    assert_eq!((u["effort"].as_str(), model_section(&kc())),
+        (Some("medium"), "[model]\nprovider = \"anthropic\"\nid = \"claude-opus-5-5\"\neffort = \"medium\"\n".into()));
+    let u = use_req(&root, &json!({"provider": "anthropic", "model": "claude-opus-5-5", "effort": "high"})).unwrap();
+    assert_eq!((u["effort"].as_str(), model_section(&kc())), (Some("high"), "[model]\nprovider = \"anthropic\"\nid = \"claude-opus-5-5\"\n".into()));
+    let row = list(&p).unwrap()["models"].as_array().unwrap().iter().find(|m| m["model"] == "claude-opus-5-5").unwrap().clone();
+    assert_eq!((row["effort"].clone(), row["default_effort"].clone()), (json!(["low", "medium", "high", "xhigh", "max"]), json!("high")), "{row}");
+    drop(root);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// v0.6.0 (round 3): the effort values are the model catalog's (root/catalog/models.toml, lane D's verified values),
+/// read through the one reader (`catalog::effort_levels`): the six preset models' levels and defaults, every level of
+/// Opus and Sonnet 5.5 accepted (round 1's UNVERIFIED marks are gone), and the refusals.
+#[test]
+fn the_effort_values_are_the_catalogs() {
+    let cat = crate::catalog::embedded();
+    let all = ["low", "medium", "high", "xhigh", "max"];
+    let rows: Vec<(&str, &str, Vec<String>, String)> = CATALOG.iter().filter(|p| OFFICIAL.contains(&p.id))
+        .flat_map(|p| p.models.iter().map(|m| (p.id, m.id))).map(|(pv, m)| { let e = effort_of(&cat, pv, m); (pv, m, e.offered, e.default) }).collect();
+    let five: Vec<String> = all.iter().map(|l| l.to_string()).collect();
+    assert_eq!(rows, vec![
+        ("deepseek", "deepseek-flash", five.clone(), "high".into()),
+        ("deepseek", "deepseek-v4-pro", five.clone(), "high".into()),
+        ("anthropic", "claude-opus-5-5", five.clone(), "high".into()),
+        ("anthropic", "claude-sonnet-5-5", five.clone(), "high".into()),
+        ("openai", "gpt-6.1-sol", five.clone(), "medium".into()),
+        ("openai", "gpt-6-astra", five.clone(), "medium".into()),
+    ]);
+    for (pv, m, ..) in &rows {
+        for l in all {
+            assert!(check_effort(&cat, pv, m, l).is_ok(), "{pv}/{m} {l}");
+        }
+    }
+    assert_eq!(check_effort(&cat, "deepseek", "deepseek-flash", "minimal").unwrap_err(),
+        "effort \"minimal\" is not one deepseek/deepseek-flash takes; it takes low, medium, high, xhigh, max (default high)");
+    assert!(check_effort(&cat, "gateway", "deepseek-flash", "high").is_err(), "an alias of the model is not the official host's row");
+    assert!(check_effort(&cat, "mock", "mock-frontier-1", "high").is_err());
+    // the view's row reads the same as the compiled one (KT's /model reads the view)
+    let v = crate::catalog::view(&crate::catalog::Active { cat: cat.clone(), source: "embedded" }, &Default::default(), &[]);
+    for r in v["models"].as_array().unwrap() {
+        let m = cat.model(r["provider"].as_str().unwrap(), r["model"].as_str().unwrap()).unwrap();
+        assert_eq!(crate::catalog::effort_levels(r), crate::catalog::effort_levels(m.caps()), "{}", r["key"]);
+    }
+}
+
+/// v0.6.0 (round 3): every catalog model's every effort level round-trips: `model use`'s line (`effort_line`) into
+/// kernel/config.toml, the config as the kernel reads it (`[model] effort`, a string it copies into the body's
+/// boot.json, or none), the level the body runs (`boot.json`'s, else the row's `default_effort`, seed boot/mod.rs), and
+/// the request field the body sends for it (the row's wire value in the published view, seed provider/catalog.rs
+/// `effort_map`; `false`: not sent), which must be the catalog file's own. DeepSeek's default sends what it always did.
+#[test]
+fn every_catalog_effort_level_round_trips_to_the_request_field() {
+    let cat = crate::catalog::embedded();
+    let src: Table = toml::from_str(crate::catalog::EMBEDDED).unwrap();
+    let view = crate::catalog::view(&crate::catalog::Active { cat: cat.clone(), source: "embedded" }, &Default::default(), &[]);
+    let (mut models, mut levels) = (0, 0);
+    for r in view["models"].as_array().unwrap() {
+        let (pv, m) = (r["provider"].as_str().unwrap(), r["model"].as_str().unwrap());
+        let row = effort_of(&cat, pv, m);
+        let file = at(&src, &["models", &format!("{pv}/{m}")]);
+        let file_map = file.get("effort").and_then(toml::Value::as_table).cloned().unwrap_or_default();
+        assert_eq!(row.offered.len(), file_map.len(), "{pv}/{m}: every level of the file's map is offered");
+        models += usize::from(!row.offered.is_empty());
+        for l in &row.offered {
+            let cfg = kernel_select("", pv, m, None, effort_line(&row, Some(l.as_str()))).unwrap();
+            let k: Table = toml::from_str(&cfg).unwrap();
+            let line = get(&k, &["model", "effort"]).and_then(toml::Value::as_str);
+            assert_eq!(line, (*l != row.default).then_some(l.as_str()), "{pv}/{m} {l}: a line only off the default\n{cfg}");
+            let runs = line.unwrap_or(&row.default);
+            assert_eq!(runs, l.as_str(), "{pv}/{m}: the body runs the level chosen");
+            let wire = &r["effort"][runs];
+            let want = file_map.get(runs).and_then(toml::Value::as_str).map_or(json!(false), |w| json!(w));
+            assert_eq!(wire, &want, "{pv}/{m} {l}: the request field is the catalog's");
+            levels += 1;
+        }
+    }
+    assert!(models >= 20 && levels >= 100, "{models} models, {levels} levels");
+    // DeepSeek at its default: no line, and the wire value every install sent before (`reasoning_effort: "high"`)
+    for m in ["deepseek-flash", "deepseek-v4-pro"] {
+        let row = effort_of(&cat, "deepseek", m);
+        assert_eq!((row.default.as_str(), effort_line(&row, Some("high")), effort_line(&row, None)), ("high", None, None));
+        let r = view["models"].as_array().unwrap().iter().find(|r| r["key"] == format!("deepseek/{m}")).unwrap();
+        assert_eq!((&r["effort"]["high"], &r["effort"]["medium"], &r["effort"]["xhigh"]), (&json!("high"), &json!("high"), &json!("high")));
+    }
+}
+
+/// v0.6.0 (the coordinator's rule: an upgrade never changes how an install runs): with no `effort` line, v0.5.6 ran its
+/// six preset models at its body table's defaults (7cfc8573 seed provider/models.rs; the kernel sent no effort): DeepSeek,
+/// Opus and Sonnet 5.5 at high, the OpenAI models at medium. The Root's view keeps exactly those defaults whatever the
+/// vendor's (`catalog::INIT_DEFAULT_EFFORT`; the catalog file says medium for claude-opus-5-5), the readers here agree,
+/// and the seed's copy of the view (its boot-check fixture, which seed CDX-01 pins to the body's fallback table, and from
+/// which the seed's session goldens' bytes follow) has the same effort rows for the six.
+#[test]
+fn the_v056_presets_keep_their_v056_default_effort() {
+    let v056 = [("deepseek/deepseek-flash", "high"), ("deepseek/deepseek-v4-pro", "high"), ("anthropic/claude-opus-5-5", "high"),
+        ("anthropic/claude-sonnet-5-5", "high"), ("openai/gpt-6.1-sol", "medium"), ("openai/gpt-6-astra", "medium")];
+    assert_eq!(crate::catalog::INIT_DEFAULT_EFFORT, v056);
+    let cat = crate::catalog::embedded();
+    let view = crate::catalog::view(&crate::catalog::Active { cat: cat.clone(), source: "embedded" }, &Default::default(), &[]);
+    let row = |v: &Value, k: &str| v["models"].as_array().unwrap().iter().find(|r| r["key"] == k).cloned().unwrap_or_else(|| panic!("{k}"));
+    let seed: Value = serde_json::from_str(include_str!("../../../../../seed/src/provider/testdata/catalog/view-v1.json")).unwrap();
+    for (k, d) in v056 {
+        let (pv, m) = k.split_once('/').unwrap();
+        let r = row(&view, k);
+        assert_eq!((r["default_effort"].as_str(), effort_of(&cat, pv, m).default.as_str()), (Some(d), d), "{k}");
+        assert_eq!(effort_line(&effort_of(&cat, pv, m), Some(d)), None, "{k}: its v0.5.6 default writes no line");
+        let s = row(&seed, k);
+        assert_eq!((&s["effort"], &s["default_effort"]), (&r["effort"], &r["default_effort"]), "{k}: the seed's view fixture is in step");
+    }
+    let src: Table = toml::from_str(crate::catalog::EMBEDDED).unwrap();
+    assert_eq!(at(&src, &["models", "anthropic/claude-opus-5-5", "default_effort"]).as_str(), Some("medium"), "the vendor's, which INIT overrides");
+    // a model not in the list keeps its row's default
+    assert_eq!(row(&view, "anthropic/claude-haiku-5-5")["default_effort"], "medium");
+}
+
+/// v0.6.0: the check before each kernel start (sup.rs `Run::start`) reads the kernel config as the kernel will: no
+/// `effort` line, or one the selected model takes, runs as written (None); any other (hand-edited) runs the model's
+/// default, or no effort for a model with no values, with `status.effort` and the alert naming the file, the line and
+/// the fix. What the kernel itself refuses (a file that does not parse, an effort that is not a string) stays its exit 78.
+#[test]
+fn a_hand_edited_effort_runs_at_the_models_default() {
+    let (dir, p) = home("ek");
+    fs::create_dir_all(p.i("kernel")).unwrap();
+    let file = p.i("kernel/config.toml").display().to_string();
+    let with = |cfg: &str| {
+        fs::write(p.i("kernel/config.toml"), cfg).unwrap();
+        kernel_effort(&p)
+    };
+    assert!(kernel_effort(&p).is_none(), "no file: the defaults, no effort");
+    assert!(with("[model]\nprovider = \"deepseek\"\nid = \"deepseek-flash\"\n").is_none());
+    assert!(with("[model]\neffort = \"max\"\n").is_none(), "the default model deepseek/deepseek-flash takes max");
+    assert!(with("[model]\nprovider = \"openai\"\nid = \"gpt-6.1-sol\"\neffort = \"xhigh\"\n").is_none());
+    assert!(with("[model]\nprovider = \"deepseek\"\nid = \"deepseek-v4-pro\"\neffort = \"medium\"\n").is_none(), "the catalog maps it (to high)");
+    let (v, m) = with("[model]\nprovider = \"deepseek\"\nid = \"deepseek-v4-pro\"\neffort = \"minimal\"\n").unwrap();
+    let fix = p.cmd("model use deepseek/deepseek-v4-pro --effort high");
+    assert_eq!(v, json!({"configured": "minimal", "file": file, "fix": fix, "runs": "high"}));
+    assert_eq!(m, format!("[root] {file}: the line effort = \"minimal\" is ignored: effort \"minimal\" is not one deepseek/deepseek-v4-pro \
+        takes; it takes low, medium, high, xhigh, max (default high). The kernel runs deepseek/deepseek-v4-pro at its default effort, high. To fix \
+        the line, run `{fix}` (or edit it)"));
+    assert!(with("[model]\nprovider = \"anthropic\"\nid = \"claude-opus-5-5\"\neffort = \"max\"\n").is_none(), "lane D verified it");
+    let (v, m) = with("[model]\nprovider = \"anthropic\"\nid = \"claude-opus-5-5\"\neffort = \"none\"\n").unwrap();
+    assert!(v["runs"] == "high" && m.contains("The kernel runs anthropic/claude-opus-5-5 at its default effort, high."), "{m}");
+    let (v, m) = with("[model]\nprovider = \"custom\"\nid = \"custom-model\"\neffort = \"high\"\n").unwrap();
+    assert_eq!((&v["configured"], &v["runs"], &v["fix"]), (&json!("high"), &Value::Null, &json!(p.cmd("model use custom/custom-model"))));
+    assert!(m.contains("is ignored: INIT knows no effort values for custom/custom-model. The kernel runs custom/custom-model with no \
+        effort set, at the model's own default.") && m.ends_with("(or remove it)"), "{m}");
+    assert!(with("[model]\neffort = 3\n").is_none() && with("[model\n").is_none(), "the kernel's own exit 78");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -462,4 +675,33 @@ fn missing_write_prices_never_under_count_and_deepseek_is_unchanged() {
     assert_eq!(u.cost(&flash), tap_musd(&[(u.input - u.cache_read, 300_000), (u.cache_read, 6_000), (u.output, 1_200_000)]));
     assert!(u.json().get("cache_write").is_none(), "DeepSeek's ledger records keep their shape");
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// v0.6.0 (lane CAT): every priced preset model equals its row in the built-in model catalog (root/catalog/models.toml):
+/// limits, prices at peak and off-peak, write prices, the cache minimum and the live-tested label. Claude's maximum
+/// output is its documented 128,000 tokens; 131,072, which this table held before, is a request Anthropic can refuse.
+#[test]
+fn presets_equal_the_built_in_catalog_rows() {
+    let cat = crate::catalog::embedded();
+    assert_eq!((cat_model("anthropic", "claude-opus-5-5").unwrap().max_output, cat_model("anthropic", "claude-sonnet-5-5").unwrap().max_output), (128_000, 128_000));
+    let mut n = 0;
+    for p in CATALOG.iter().filter(|p| OFFICIAL.contains(&p.id)) {
+        for m in p.models {
+            let row = cat.model(p.id, m.id).unwrap_or_else(|| panic!("{}/{} has no catalog row", p.id, m.id));
+            let v = crate::catalog::view(&crate::catalog::Active { cat: cat.clone(), source: "embedded" }, &Default::default(), &[]);
+            let r = v["models"].as_array().unwrap().iter().find(|x| x["key"] == row.key.as_str()).unwrap();
+            assert_eq!((r["context"].as_u64(), r["max_out"].as_u64(), r["min_cache_tokens"].as_u64(), r["wire_verified"] == "live"),
+                (Some(m.context), Some(m.max_output), Some(m.min_cacheable_tokens), m.live), "{}", row.key);
+            let w = &r["price"]["windows"];
+            let peak = if m.offpeak.is_some() { &w["peak"] } else { &w["standard"] };
+            let prices = |b: &Value| (b["input"].as_u64().unwrap(), b["cached_input"].as_u64().unwrap(), b["output"].as_u64().unwrap());
+            assert_eq!(prices(peak), (m.input, m.cache_read, m.output), "{}", row.key);
+            assert_eq!(m.offpeak, m.offpeak.map(|_| prices(&w["offpeak"])), "{}", row.key);
+            let writes = match p.api { "responses" => (peak["cache_write_30m"].as_u64().unwrap(), peak["cache_write_30m"].as_u64().unwrap()),
+                _ => (peak["cache_write_5m"].as_u64().unwrap(), peak["cache_write_1h"].as_u64().unwrap()) };
+            assert_eq!(m.cache_write.unwrap_or((m.input, m.input)), writes, "{}", row.key);
+            n += 1;
+        }
+    }
+    assert_eq!(n, 6);
 }

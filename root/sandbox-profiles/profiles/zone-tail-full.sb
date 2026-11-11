@@ -6,27 +6,21 @@
 ; Z2. the Root's paths outside ROOT_HOME: its service file, no writes in its directory
 (deny file-read* file-write* (literal (param "Z_ROOT_SVC")))
 (deny file-write* (literal (param "Z_ROOT_SVC_DIR")) (subpath (param "Z_ROOT_SVC_DIR")))
-; three lines per full read deny entry i (INIT's provider key directory, then the charter's sandbox.read_deny): the entry,
-; and the folders above it, never moved, replaced or cloned (Z8):
+; one line per full read deny entry i (INIT's provider key directory, then the charter's sandbox.read_deny); the folders
+; above it are Z8's:
 (deny file-read* file-write* (literal (param "Z_DENY_<i>")) (subpath (param "Z_DENY_<i>")))
-(deny file-write-unlink file-clone (path-ancestors (param "Z_DENY_<i>")))
-(deny file-write-create (require-all (vnode-type SYMLINK) (path-ancestors (param "Z_DENY_<i>"))))
 ; Z3a. never the Root's service directories or INIT's launchers (<bin_dir>/init-agent, <bin_dir>/init, <bin_dir>/init-tui);
-;      three lines per entry i: the entry, and the folders above it (Z8):
+;      one line per entry i (the folders above it are Z8's):
 (deny file-write* (literal (param "Z_WDENY_<i>")) (subpath (param "Z_WDENY_<i>")))
-(deny file-write-unlink file-clone (path-ancestors (param "Z_WDENY_<i>")))
-(deny file-write-create (require-all (vnode-type SYMLINK) (path-ancestors (param "Z_WDENY_<i>"))))
-; Z4. never into the Root-written parts of INIT_HOME; INIT_HOME and run/ cannot be renamed or replaced, nor (v0.5.5) the
+; Z4. never into the Root-written parts of INIT_HOME; INIT_HOME and run/ cannot be renamed or replaced, nor (Z8) the
 ;     folders above lineage/kernel.git (lineage/ itself: the kernel profile writes INIT_HOME, and a renamed lineage/ would
-;     carry kernel.git out of this rule); the other paths' parents are INIT_HOME and run/, denied here as literals. Nor
-;     (v0.5.6) is a folder above lineage/kernel.git or run/mark cloned: a clone of run/ held the other marks (Z5) at a new,
-;     readable name
+;     carry kernel.git out of this rule) or above run/mark, nor are they cloned (a clone of run/ held the other marks, Z5,
+;     at a new, readable name); the other paths' parents are INIT_HOME and run/, denied here as literals
 (deny file-write* (literal (param "Z_INIT_HOME")) (literal (param "Z_RUN")) (literal (param "Z_ZONE_MARK"))
   (literal (param "Z_KERNEL")) (subpath (param "Z_KERNEL"))
   (literal (param "Z_PUB")) (subpath (param "Z_PUB"))
   (literal (param "Z_MARKS")) (subpath (param "Z_MARKS"))
   (literal (param "Z_KGIT")) (subpath (param "Z_KGIT")))
-(deny file-write-unlink file-clone (path-ancestors (param "Z_KGIT")) (path-ancestors (param "Z_MARKS")))
 ; Z5. an instance reads only its own mark (other marks and the decoy are denied)
 (deny file-read* (require-all (subpath (param "Z_MARKS")) (require-not (literal (param "Z_MARK")))))
 ; Z7. no XPC services; no signals or inspection outside the instance's own sandbox
@@ -36,12 +30,16 @@
 ; Z8. no folder above a protected path is moved, removed or replaced (v0.5.5). A deny matches the path a file has when it is
 ;     checked, so renaming a parent away (mv ~/.config ~/.cfg) would carry the protected path out of its rule, and a folder
 ;     put in the parent's place would be free to fill. Every way to move or replace an existing folder (a rename from it or
-;     onto it, rmdir, RENAME_SWAP) needs file-write-unlink on it; a missing folder can still be made (mkdir -p), but for a
-;     deny entry not as a symlink (its third line: a key or a launcher the owner adds later would land wherever the link
-;     points), and what lies inside these folders stays writable. path-ancestors is every folder above the path, up to /.
-;     v0.5.6: nor are these folders cloned. Seatbelt checks clonefile(2) against its source path only, so a clone of a
-;     folder above a protected path (~/.config, the home) copied everything under it to a new, readable name; a file's
-;     clone is unchanged (a file is never a folder above a path). ROOT_HOME, the service file and INIT_HOME here (they
-;     exist, and the service directory has its own deny); each deny entry's lines are in its group above, lineage/kernel.git's
-;     and run/mark's in Z4:
-(deny file-write-unlink file-clone (path-ancestors (param "Z_ROOT_HOME")) (path-ancestors (param "Z_ROOT_SVC")) (path-ancestors (param "Z_INIT_HOME")))
+;     onto it, rmdir, RENAME_SWAP) needs file-write-unlink on it; a missing folder can still be made (mkdir -p), but not as
+;     a symlink (the second line: a key or a launcher the owner adds later would land wherever the link points), and what
+;     lies inside these folders stays writable. v0.5.6: nor are these folders cloned. Seatbelt checks clonefile(2) against
+;     its source path only, so a clone of a folder above a protected path (~/.config, the home) copied everything under it
+;     to a new, readable name; a file's clone is unchanged (a file is never a folder above a path). Z_ANC_i is each
+;     distinct folder above ROOT_HOME, the service file, INIT_HOME, lineage/kernel.git, run/mark and every Z2 and Z3a
+;     entry, up to /, once (v0.6.0; before, one path-ancestors line per path compiled to about 330 filters over 21
+;     folders); two lines per folder i:
+(deny file-write-unlink file-clone (literal (param "Z_ANC_<i>")))
+(deny file-write-create (require-all (vnode-type SYMLINK) (literal (param "Z_ANC_<i>"))))
+; v0.6.0 (providers v2 PV-06): no securityd. ROOT_ALLOWS grants com.apple.SecurityServer for TLS, but it serves the
+; login keychain, the owner's own secret store; certificate evaluation keeps trustd and ocspd:
+(deny mach-lookup (global-name "com.apple.SecurityServer"))

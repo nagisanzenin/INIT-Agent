@@ -1,9 +1,11 @@
-//! Route allowlists and the routing algorithm (kernel/proxy.md §3.5).
+//! Route allowlists and the routing algorithm (kernel/proxy.md §3.5; providers v2 §3.5.2, §3.6: the routes come
+//! from the Root's published view when it lists the provider, `{model}` templates, fixed queries). The presets
+//! remain the table of a provider the view does not list.
 
 use crate::errors::ProxyError;
 use crate::tap::Family;
 
-/// A built-in route table.
+/// A built-in route table (the fallback when the Root's view does not list the provider).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
     Deepseek,
@@ -19,6 +21,8 @@ pub struct Route {
     pub path: String,
     pub family: Family,
     pub metered: bool,
+    /// The one query string a request on this route may carry (`alt=sse`); `None`: none on a POST, any on a GET.
+    pub query: Option<String>,
 }
 
 fn r(method: &str, path: &str, family: Family, metered: bool) -> Route {
@@ -27,7 +31,56 @@ fn r(method: &str, path: &str, family: Family, metered: bool) -> Route {
         path: path.into(),
         family,
         metered,
+        query: None,
     }
+}
+
+impl Route {
+    /// Whether `rest` (the path after `/<provider>/`, not decoded) is this route; `Some(model)` for a `{model}`
+    /// segment, with `%3A` decoded to `:` (providers v2 §3.5.2: one segment of `[A-Za-z0-9._@-]`).
+    pub fn matches(&self, rest: &str) -> Option<Option<String>> {
+        if !self.path.contains("{model}") {
+            return (self.path == rest).then_some(None);
+        }
+        let (want, have): (Vec<&str>, Vec<&str>) = (self.path.split('/').collect(), rest.split('/').collect());
+        if want.len() != have.len() {
+            return None;
+        }
+        let mut model = None;
+        for (w, h) in want.iter().zip(&have) {
+            match w.strip_prefix("{model}") {
+                None if w == h => {}
+                None => return None,
+                Some(action) => {
+                    let raw = h.strip_suffix(action)?;
+                    let m = model_segment(raw)?;
+                    if model.replace(m).is_some() {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(model)
+    }
+}
+
+/// A `{model}` segment: `[A-Za-z0-9._@-]` and `%3A` (as `:`; the Root's grammar names only the upper-case escape),
+/// nothing else, not empty.
+fn model_segment(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        if let Some(t) = rest.strip_prefix("%3A") {
+            out.push(':');
+            rest = t;
+        } else if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-') {
+            out.push(c);
+            rest = &rest[1..];
+        } else {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 impl Preset {
@@ -103,6 +156,8 @@ pub enum Routed {
         /// `/<provider>/<rest>[?query]` on the egress socket.
         egress_path: String,
         route: Route,
+        /// The model a `{model}` route's path names (decoded).
+        path_model: Option<String>,
     },
 }
 
@@ -160,7 +215,11 @@ pub fn route(
             "path contains .., //, %2e or %2f",
         ));
     }
-    let Some(route) = routes.iter().find(|r| r.method == method && r.path == rest) else {
+    let Some((route, path_model)) = routes
+        .iter()
+        .filter(|r| r.method == method)
+        .find_map(|r| r.matches(rest).map(|m| (r, m)))
+    else {
         return Err(ProxyError::new(
             403,
             "route.not_allowed",
@@ -168,12 +227,23 @@ pub fn route(
         ));
     };
     let q = query.filter(|q| !q.is_empty());
-    if q.is_some() && method == "POST" {
-        return Err(ProxyError::new(
-            400,
-            "route.query_not_allowed",
-            "a query string is not allowed on POST routes",
-        ));
+    match (&route.query, q) {
+        (Some(fixed), Some(q)) if fixed == q => {}
+        (Some(fixed), _) => {
+            return Err(ProxyError::new(
+                400,
+                "route.query_not_allowed",
+                format!("this route takes exactly the query {fixed:?}"),
+            ));
+        }
+        (None, Some(_)) if method == "POST" => {
+            return Err(ProxyError::new(
+                400,
+                "route.query_not_allowed",
+                "a query string is not allowed on POST routes",
+            ));
+        }
+        _ => {}
     }
     let egress_path = match q {
         Some(q) => format!("/{pid}/{rest}?{q}"),
@@ -184,6 +254,7 @@ pub fn route(
         rest: rest.to_string(),
         egress_path,
         route: route.clone(),
+        path_model,
     })
 }
 
@@ -222,6 +293,24 @@ mod tests {
     fn code(r: Result<Routed, ProxyError>) -> (u16, String) {
         let e = r.unwrap_err();
         (e.status, e.code)
+    }
+
+    /// Providers v2 §3.5.2 (KP-02): `{model}` and `{model}:<action>` segments, the model's grammar, `%3A`.
+    #[test]
+    fn kp02_templates() {
+        let t = Route { method: "POST".into(), path: "v1beta/models/{model}:streamGenerateContent".into(), family: Family::Gemini, metered: true, query: Some("alt=sse".into()) };
+        let m = |rest: &str| t.matches(rest);
+        assert_eq!(m("v1beta/models/gemini-4-argon:streamGenerateContent"), Some(Some("gemini-4-argon".into())));
+        assert_eq!(m("v1beta/models/us.anthropic.claude@2026%3A1:streamGenerateContent"), Some(Some("us.anthropic.claude@2026:1".into())));
+        for bad in ["v1beta/models/a%3ab:streamGenerateContent","v1beta/models/:streamGenerateContent", "v1beta/models/a b:streamGenerateContent", "v1beta/models/a%20b:streamGenerateContent",
+            "v1beta/models/a:generateContent", "v1beta/models/a/b:streamGenerateContent", "v1/models/a:streamGenerateContent", "v1beta/models/a"] {
+            assert_eq!(m(bad), None, "{bad}");
+        }
+        let b = Route { path: "model/{model}/converse".into(), ..t.clone() };
+        assert_eq!(b.matches("model/anthropic.claude-v2%3A1/converse"), Some(Some("anthropic.claude-v2:1".into())));
+        assert_eq!(b.matches("model/x/converse-stream"), None);
+        let plain = Route { path: "chat/completions".into(), ..t };
+        assert_eq!((plain.matches("chat/completions"), plain.matches("chat/completions/x")), (Some(None), None));
     }
 
     /// P-01.

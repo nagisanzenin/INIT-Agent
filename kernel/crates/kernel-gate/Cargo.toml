@@ -16,3 +16,6 @@ toml.workspace = true
 # K-FLAKE: the bounded test watchdog (init_testkit::watchdog) for the process-spawning tests.
 [dev-dependencies]
 init-testkit = { path = "../init-testkit" }
+# seed_g0: the zone tail and its `Z_ANC` folders exactly as the Root renders them (v0.6.0); an in-repo path crate,
+# already a dev-dependency of kernel-supervise.
+init-sandbox-profiles = { path = "../../../root/sandbox-profiles" }

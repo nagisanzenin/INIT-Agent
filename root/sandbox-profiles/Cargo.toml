@@ -17,3 +17,7 @@ path = "src/bin/init-sbx-selftest.rs"
 [dependencies]
 libc.workspace = true
 serde_json.workspace = true
+
+# v0.6.0 lane E2: the bolero targets on the V1-V5 parameter checks (tests/fuzz_params.rs), tests only.
+[dev-dependencies]
+bolero.workspace = true

@@ -115,6 +115,7 @@ mod tests {
     #[test]
     fn tail_rows_and_verify_on_a_real_root() {
         let (dir, root) = crate::grant::tests::test_home("lt", "");
+        root.append("tuple", json!({"id": "tA", "tuple": {}})); // lkg names a tuple that ran (ptr.rs, INV-3)
         root.append("lkg", json!({"tuple": "tA"}));
         root.append("rollback", json!({"from": "tB", "reason": "harm", "target": "parent", "to": "tA"}));
         let a = tail(&root, &json!({"n": 20})).unwrap();

@@ -1,0 +1,1 @@
+{"data":[{"created":0,"id":"qwen3.6-35b-a3b-q4_k_m.gguf","meta":{"n_ctx_train":262144,"n_embd":2048,"n_params":35000000000,"n_vocab":151936,"size":21000000000,"vocab_type":2},"object":"model","owned_by":"llamacpp"}],"object":"list"}

@@ -2,6 +2,305 @@
 
 All notable changes to INIT Agent. Versions follow [semver](https://semver.org). The design is `INIT Agent spec.md`; each line below points at the build status file that records it (`build/status/`).
 
+## v0.6.0-preview (2026-11-11)
+
+The v0.5.7 backlog, the reasoning-effort choice, providers v2 (docs/providers-v2.md; what was built and what was
+not: below and docs/reconciliation/providers-v2.md) and Sign in with ChatGPT (preview), in one release by the owner's
+decision of 2 Nov; it replaces v0.5.7. The tagged code is 81a897a1 (docs and records after it); the release record is
+build/status/REL-060.md, the notes docs/release-notes/v0.6.0-preview.md. The lane records named in parentheses
+below (`CAT.md`, `PANICHOLD.md` and the others) are kept in the private repository. Every new provider, codec and auth flow is
+tested against fixtures and mock servers; live on this release: DeepSeek's three surfaces (every check but Chat L6, which the provider does not trigger; the
+live gate's verdict FAIL),
+gpt-6.1-sol not re-run (no OpenAI key at release time; last live on v0.5.4, so it ships `not live-tested`), Sign in
+with ChatGPT not exercised with a real sign-in (the mock's OAuth mode only; Not verified). Linux aarch64 has no bundle.
+
+### Providers v2: the model catalog and meter v2
+- `root/catalog/models.toml` (version 2026.11.10.1): 129 models from 22 providers (112 enabled, 17 disabled with a
+  reason), every `source_url` fetched from the vendor's own pages, every entry re-read on 2026-11-10
+  (`verified_through = "2026-11-10"`), the Chinese holiday calendar through 2027-12-31; the wire facts and terms
+  verdicts in D-facts.md and D-verdicts.md (CAT.md, D.md, D2.md).
+- The 10 Nov re-read: MiniMax-M3 at its list price (its "permanent" promotion has no end date); gpt-5.6-sol's
+  promotional price until 2026-11-29 (OpenAI says "until November 30", ambiguous, so a day early); gpt-5.5-pro's Flex
+  multiplier removed (no Flex price above 272K: refused); gemini-2.5-pro and -flash deprecated, 2.5 Pro with Google's
+  dated rates from 2026-12-01 and 2027-01-01; two Qwen cache prices lowered (floors until `catalog approve`); Fireworks
+  gpt-oss-120b disabled (left serverless 2026-11-07); claude-fable-5-1 legacy (still listed and selectable); larger
+  stated contexts or `max_out` on the Claude 4.5, Mistral-hosted GLM and DeepSeek, Qwen3.8 and Fireworks GLM rows;
+  mistral-large-4 current (D2.md).
+- The engine: schema, rules CAT-1…16 with key paths, compilation to integer µUSD, `catalog/price.rs` (windows,
+  calendars, tiers, dated changes, promotions, factors, reservation), the published view `INIT_HOME/root/catalog.json`,
+  `init-root catalog status|check|diff|update|rollback|approve`; catalogs are SSHSIG-signed with release key 1 under
+  the namespace `init-catalog` (scripts/sign-release.sh `catalog`), not a second key as the design had it (CAT.md).
+- Meter v2 (PV-04): a charter model without a price is priced by its row (§3.2.4), with the conservative off-peak rule
+  and the clock check from `Date` headers, floors with `catalog approve` for decreases, the OpenRouter cost
+  cross-check (2 %), plan and local rows at 0, 12-hour cache writes, new ledger and `ceilings.json` fields. A charter
+  tariff (every v0.5.6 charter) settles exactly as v0.5.6 (`a_charter_tariff_settles_exactly_as_v0_5_6`) (CAT.md).
+
+### Providers v2: the registry, LOCAL, credentials and auth
+- PV-05: `[providers.<id>]` in charter schema 1 or 2, route templates with `{model}` and fixed queries, the request
+  policy of §3.5.3 (strict JSON, provider tools, state, remote media, betas, `include_usage`, the plan row, gateways),
+  the ToS denylist, custom `https` providers, rules C20/C21; schema 1 routes through the frozen v0.5.6 table (3,060
+  requests compared) (EGR.md).
+- PV-16: `init-root local add|scan|remove` and `doctor` for nine local server kinds, with fingerprint, context, Ollama
+  derived-model, exposure and tool-call probes in the owner's process (EGR.md).
+- PV-06: the credential store (`keys set|check|delete|move`, `--kind`, the index, $0 verification, the line guard,
+  `credential` lineage records, `[keys] store`, rule C19); the macOS keychain in process through Security.framework,
+  opt-in; full access now denies `com.apple.SecurityServer` (AUTH.md).
+- PV-07: ten auth kinds (`auth::Kind`), SigV4, Google service accounts and ADC (RS256 through `ring`, now a direct
+  dependency), Azure Entra, `command` (rule C22), a token cache (AUTH.md).
+- PV-08: Sign in with ChatGPT (`login`, `logout`, `login.*` requests, background consent, the owner-turn window,
+  `requests_per_day`, the error contract), written from OpenAI's docs only and tested against `init-mockllm --oauth`
+  (SIWC.md, AUTH.md §5).
+
+### Providers v2: the body, the kernel, the TUI and the mocks
+- PV-10/12/13: the codec framework (`Api`, dialects, `ModelInfo` from the view), Messages and Responses rendered in
+  log-context with the per-message byte cache (closes WP10), host dialects, codec-aware history edits and round-close,
+  Gemini generateContent; gpt-6.1-sol's requests gain `reasoning.context: "all_turns"` (a stated golden change)
+  (BODY.md).
+- PV-11: 21 Chat Completions dialects; PV-18: `init-mockllm` dialects, Gemini and Interactions rendering, strict
+  modes, `--oauth`, `--server <kind>`, the conformance runner and fixture corpus (DIA.md).
+- PV-09: kernel proxy v2 (routes and measurement prices from the view, Gemini families, `model.json`, the gate's
+  catalog snapshot, the plan peer check); PV-17: `models.list`, `model.select`, `/model` from the catalog,
+  `/providers`, `/login`, `/logout` (KT.md).
+- Not built: PV-14 (Gemini Interactions), PV-15b (Converse). Gemini `generateContent` runs through the Root, which
+  reads `generationConfig.maxOutputTokens` as its output cap (FOLLOW.md, INT-C.md).
+
+### Providers v2: Amazon Bedrock (PV-15a; ea12974e)
+- Two catalog providers signed with SigV4 (or a `credential_process` command): `bedrock-mantle` (Claude on Bedrock
+  Mantle, Messages) and `bedrock` (OpenAI's models on bedrock-runtime, Responses), each with its SigV4 service
+  (`sigv4_service`, rule CAT-13); `content-type` is signed when sent. Six model rows, all disabled until the charter
+  prices them: no official Bedrock price was read, so they are owner-priced only. Fixtures from AWS's and Anthropic's
+  official examples; nothing has run against AWS (BEDROCK.md).
+
+### The backlog
+- The reasoning effort per model, from the catalog; the six v0.5.6 presets keep v0.5.6's defaults; a hand-edited
+  `effort` line never stops the Root (U.md items 9, rounds 2–4).
+- The TUI exits without its terminal and on SIGTERM; the gate's time and spend up front; `lkg` after a kept change and
+  after a panic; one body id; Ctrl-C, SIGTERM and SIGHUP stop records; the gate record's G3 spend; the screen items;
+  t02 without timing (U.md items 1–8).
+- `copy_regular` through `O_NOFOLLOW|O_DIRECTORY` and `openat`; the `Z_ANC` dedup (workspace profile 30,557 → 22,512
+  bytes). Z3b stays a Known limit (the owner's decision, 3 Nov) (SEC.md).
+- The uninstall line pinned to the release's signed `uninstall.sh`; the v0.5.4 PATH block warning and
+  `init-agent doctor`; bundle.sh and release.sh ship one commit's files (I.md). The lines that 0.5.5 and 0.5.6
+  printed still run `main`'s `uninstall.sh`, unpinned, so `main` keeps this tree's copy (a Known limit).
+- The pointer core (`ptr.rs`) and the Root's property harnesses, with the bugs they found; after `/panic` a crash loop
+  halts; durable halts; the owner's `/rollback` survives a Root restart; V4's `cwd` checked by components (E2.md).
+- L5: deps key v2, the background dependency build, all cores, the gate estimate, the judge's quiet stop (L5b); G0's
+  separate `check` step folded into the clippy step (and its `cargo check` restored there on 10 Nov, below);
+  `gate.overlap` built and off by default; the kernel proxy's hang-up race (a false G2 reject in v0.5.6)
+  (L.md). The export bound (120 → 600 s), H15 and t08, and the seed's seven latency bounds on CPU time or the fastest
+  of three tries (lane/060-gates-2, merged in INT-C) (L.md, INT-C.md).
+
+### Follow-ups and the toolchain
+- A source install takes rustup's 1.97 for this host whatever the default toolchain is: install.sh's checkout path
+  uses the bundle path's lookup (`rust197`) and checks that toolchain's clippy and `wasm32-wasip2`; get.sh installs and
+  pins `1.97.1-<host>` by its full name; the Root's `toolchain --set` looks for it first. No default is changed
+  (FOLLOW.md item 1, 0ed3e3aa).
+- A `model.json` selection of another model without an effort no longer runs `[model]`'s effort; it runs the
+  selected model's default (kernel-supervise config.rs; FOLLOW.md item 3, bc5eb272).
+- root/, kernel/ and tui/ pin the release and developer toolchain to 1.97.1 in rust-toolchain.toml; ci/local.sh
+  checks the pin (VERIFY.md, b862f08a).
+
+### Security review (PV-20)
+- One blocker and five should-fixes (PV20.md), fixed and merged on 3 Nov (SECFIX.md):
+  - B1 (67cdbadd): the Root forwards a plan request only from the live kernel process it started (pid and start
+    time); sealed lanes refuse plan routes. 6a9fde15 then closed the wider path, ADR-011's residual:
+    `egress.sock` serves every request only to that kernel process, and any other process (a self-change's G0 code
+    included) is refused before anything is counted or sent (403 `peer.not_kernel`, alert `egress_peer`); scripts read
+    the money block with `init-root egress stats` (PEER.md). Its Linux half was broken (10 Nov, round 1, below).
+  - S1 (8286089b): request keys equal under ASCII case folding are refused; every refusing row finds its key in any
+    case.
+  - S2 (46820369): a keyed LOCAL server is refused while `sandbox.allow_full` is on (C20 and `local add --key` warn).
+  - S3 (2444581f): a wrong-state callback gets 400 and the sign-in keeps waiting.
+  - S4 (2792aaea): a `command` program and every folder above it must be root's and not group- or world-writable.
+  - S5 (4f370952): the line guard compares each secret field of a structured credential and every fetched token.
+  - Notes 2 and 5 (6b9c0a5e): the denylist for any spelling and for schema 1; the Anthropic-bearer row; a free
+    templated route gates its path model.
+
+### The first §4.3 edge review (REV43-EDGE)
+- B1: the uninstall line hashes `printf "%s\n" "$s"`, not `echo "$s"`: with `POSIXLY_CORRECT` set, macOS's
+  `/bin/bash -p` decoded escapes in echo, so the genuine file was refused and a forged one could pass. Every copy,
+  and UNINSTALL_SHA256 for uninstall.sh's new comment (EDGEFIX.md).
+- S1: the background-consent question after a sign-in is asked only in the TUI that ran `/login`, only with no other
+  question waiting, and takes only its phrase typed after it showed; any other line is put back in the box, unsent.
+- S2: a replayed `gate_start` is not announced as running now. S3: the session-log `grep` command and the sign-in
+  address have rows of their own and can be copied in one piece; "the Root tries to open it". S4: no fallback spend
+  for a change kept across the owner's midnight.
+- S8: install.sh warns when `~/.local/bin` is already on PATH before `/usr/bin` (Ubuntu's and Debian's stock
+  `~/.profile`). S9: `sign-release.sh catalog` signs the release tag's models.toml and `check` compares it; N5: a
+  bundle without scripts/uninstall.sh is refused with its reason.
+
+### The kernel proxy's round-trip race
+- Fixed: the kernel proxy records a response's tool-call ids when it forwards the terminal event (without one, when
+  the tap finishes), not on the accounting task, which waits for the Root's `/_root/ceilings` answer after each
+  batch. A tool result sent at once could be checked first: a false G2 `probe_no_round_trip` reject in v0.5.6 (since
+  WP5), seen as kernel-supervise's l53_prewarm failure in INT-D (L53.md, L53FIX.md; 2a0e3d2c).
+
+### 10 Nov, round 1 (REV-D: Root 1 blocker, 1 should-fix, 6 notes; kernel and seed 0, 14, 6; edge 0, 8, 10)
+- Root: on Linux `sys::launched` binds the peer read at accept (start time, parent, namespace pid 2), so a held
+  connection of a dead zone process no longer passes as the kernel after its pid is reused (the blocker); `/resume` of
+  a boundary halt over a standing `panic_hold` starts nothing and says so; a non-kernel peer is refused at its head,
+  its body never read; the peer is re-checked on every request of a connection (a test); a `command` credential's
+  every link hop is held to the root-only rule; a failed panic resume keeps the hold; the sign-in listener's deadline is
+  per request line; SigV4 key material and the session token are zeroed (ROOTFIX2.md).
+- A lineage whose last append a crash cut (a test's SIGKILL found it): `audit verify` exits 0 with "the last append is
+  incomplete" instead of INVALID, offline `status` and the upgrade's preflight read the complete records, set-aside
+  files never overwrite each other; 17 test harnesses end the Root with SIGTERM before any hard kill (ROOTFIX2.md).
+- Kernel: a repeated rustc lint stays a lint (K-1); a killed or cut clippy run is never "lints only" (K-2); id-less
+  tool calls (Gemini, the local servers) can show G2's round trip by name, position and arguments, never an invented
+  one (K-4); every scope lock poison-tolerant (K-5); Gemini families at the terminal event and the L53 test without a
+  wall clock (K-6); corpus candidate K15 applies to any seed, with a guard in ci/local.sh (K-3); a candidate's own
+  `warnings = "deny"` is a check error; the proxy drains a refused request's body before answering, so a client still
+  writing keeps the status; test-home socket paths within macOS's 103 bytes (KSFIX.md).
+- Seed: the class-6 test fixes S-1…S-10 (no tens-of-milliseconds bound on one try, event waits that only a hang
+  reaches, gated tool calls instead of fixed sleeps, ETXTBSY retries, no hard-coded tool paths), with the timing bounds
+  asserted under `INIT_SEED_PERF_BOUNDS=1` (ci/local.sh's full tier); Chat finish reasons of Mistral, Together, GLM and
+  OpenRouter (P-1); Gemini's `FINISH_REASON_UNSPECIFIED` is not the end (P-2); a reused tool-call index with a new id
+  starts the next call on the local rows (P-4); after a write error the transport still reads a refusal (SEEDFIX.md).
+- Edge: the background-consent phrase is `allow background`, not `yes` (D7); the Root's PEM header literals are built
+  from two parts, so `publish-public.sh`'s private-key scan passes the tree unchanged, and the script counts (never
+  refuses) public files that point at private records (D2); the guide's uninstall line is out of its table (D1); on
+  Linux, install.sh warns when a login file will put `~/.local/bin` first from the next login (D8); get.sh names a
+  snap-confined curl (N8); the TUI says when the session-log command is wider than the window (N1); the texts against
+  the tree, with tests/install/test_release_texts.py (D3, D4, N2, N3); the protocol's signing order (N4) (EDGEFIX2.md).
+- PV-19's live harness (`scripts/pv19-live.sh`, `pv19_live.py`) and the test-mode hooks it needs:
+  `[supervise.test_env]` (only with `[proxy] test_mode = true`), `INIT_TEST_API`, `INIT_TEST_MAX_TOKENS`,
+  `INIT_TEST_BAD_REQUEST` (PV19.md).
+
+### 10 Nov, round 2 (REV-E: kernel and harness 1 blocker, 4 should-fix, 13 notes; Root 0, 2, 7)
+- The harness's blocker (no product defect): the live body ran in full access on the real home; it is now confined to
+  workspace mode on a scratch folder, checked before the key is written and after every Root start; evidence windows
+  share one lower bound (PV19.md §10).
+- G0 confirms "lints only" with v0.5.6's `cargo check --workspace --all-targets` (E-G1: cargo's fail-fast; E-G2: a
+  config `-Dwarnings`); K-4's request side is linear and capped at 1,024 calls (E-K1) (KSFIX2.md).
+- Root: a Root that dies inside a panic's `/resume` never starts the panicked tuple (the order of the latch, the
+  rollback record and the halt, and a hold check in every start); `init-root start` over `Halted{no_tuple}` or
+  `Halted{panic_hold}` refuses with the `/resume` hint; `stop` over `Halted{boundary}` keeps it; a refused peer is
+  closed within about 4 s; the sign-in listener reads a queue of stalled clients without blocking; the view's torn-tail
+  note (ROOTFIX3.md). The Linux job runs the peer tests first (the CI workflow, 7b880481).
+
+### 10 Nov, round 3 (REV-F: kernel and seed 1 blocker, 3 should-fix, 9 notes; Root 0, 1, 7)
+- G0 runs the confirming `cargo check` after every clippy run that did not block, on both paths: `#[cfg(not(clippy))]`
+  code in a test, example or bench target no longer passes (the blocker; on the gated path a bench passed too);
+  kernel-selfmap's shared wasm builds run outside the tests' watchdogs (KSFIX2.md).
+- The seed reads an undocumented finish reason conservatively: failure words a retried server error, filter words a
+  refusal, else a stop, each with one warning; `""` and `null` are not an end; Gemini's `OTHER` a refusal (SEEDFIX.md).
+- Root: the next start completes a panic's cut-off `resume` (`recovered: true`), so a later latch is a new panic; the
+  no-tuple `/resume` replies and alerts as a halt; the hold's alert says what the next `/resume` runs; the listener
+  accepts only its free places; then (the coordinator's decision, no new command) every no-tuple text names the two
+  ways out, and `/rollback` with nothing to move says so (ROOTFIX3.md).
+- The harness: the verdict after every failing check; no orphaned Root (PV19.md §11).
+
+### 10 Nov, round 4 (REV-G: 0 blockers, 2 should-fix, 7 notes) and the CI
+- The harness: the day-boundary check has no override; a placeholder FAIL verdict from the start of a run, earlier
+  outputs moved aside, never deleted; folder ownership, the early key removal, `--out`, one lock (PV19.md §12).
+- The CI's printed-command test found a torn-view note naming a bare `init-root audit verify`; the default build's
+  test homes over the 64-byte bound (ROOTFIX4.md). Round 2's no-tuple arm had made a home with no tuple ever formed
+  halt with a false text; it is a first start again (ROOTFIX5.md). Test-only races fixed in l2b, wp21 and the sweep
+  test's pids.
+- Deferred to a later release, with their cost in the notes: a latch written before the first start after a cut-off
+  resume is taken for the old panic (G-N1); two audit-text untruths in the recovered record (G-N2); an undocumented
+  length- or refusal-style finish name is read as a stop (G-N7).
+
+### 10 Nov, the first candidate and its user sessions
+- Candidate 1 (macOS bundle 0520eb6e…, from d573ffbb): RETURNING said ship; NEW said do not ship, with two blockers:
+  the first self-change waited 30 min 55 s before G0 for the background dependency build with nothing on screen and an
+  estimate that never moved, and `/panic` during G3 left the probe body's build running, reported three times
+  (docs/user-sessions/v0.6.0-new.md, v0.6.0-returning.md).
+- Fixed, the wait (36589335; REV-I round 1: 2 blockers, 5 should-fix, 10 notes, fixed in f5ac8fa4 and d2381e2e;
+  round 2: 0, 1, 4, fixed in ab972967): the build slot's holder named per home (`promote/wait.rs`); the owner event
+  `gate_wait`; `gate_start.estimate` gains `wait_s`, `wait_for`, `cpus`, each passed stage `eta_left_s` and the load;
+  the record's `wait_ms` kept out of the history time; `state/kernel/gate/prewarm.json` and a prior (macOS
+  900–2,000 s, Linux 1,250–2,750 s). The panel: "· not started · waiting", "waiting for its turn to build: …", the
+  kernel's figure counted down and re-estimated, the overrun, the load only when fresh. install.sh's self-change line
+  (fresh installs and upgrades with a recorded toolchain); README (0f506fc1); `/usage` "all requests, the self-change
+  checks' included" and the bar's "N tokens (all requests)". Gate logic, verdicts and timeouts unchanged (GATEWAIT.md).
+- Fixed, `/panic` (88ee8190; REV-J round 1: 1 blocker, 6 should-fix, 7 notes, fixed in 0bc85b0f, 3e445e89, 5449cdb4,
+  8ccb7b64, 8d1cff34; round 2: 0, 3, 6, fixed in 5649ac37 and 70e60e40; seed/self.json re-blessed in 913a9b4a). The cause, not new in v0.6.0: on macOS a running
+  tool call of any body survived a panic, since the body starts each call in a process group of its own (WP11, v0.1)
+  and the panic kills only held groups. The body's lifeline (seed `tools/bash.rs` `Lifeline`, ext pipe sessions): a
+  watcher in the call's group ends it when the body dies; cooperative, not a Root guarantee. The Root, reporting only:
+  one survivor check per emptied zone, a survivor on every pass for about 2 s; the alert gives the time, the
+  programs' names (sanitised) and pids, what the Root knows of their network, `ps -o pid,lstart,command -p …` and
+  `kill -KILL …`. The `/panic` question, `/help` and the plain line true per platform; the Linux PANIC line has no
+  note. ci/local.sh runs the Root's lifeline e2e (`INIT_SEED_TEST_BIN`, `INIT_CI_TIER`). ADR-008 amended (the Root's
+  signals unchanged); seed/self.json re-blessed (c42cc0fc, a62e740d) (PANICHOLD.md).
+- Root (a2d79236; REV-H: 0 blockers, 1 should-fix, 4 notes): `status` reads the slot with the lineage head, under the
+  lineage lock, so it never says `panicked` before the latch and record are written (since v0.5.0; the wp21 RT-P6
+  failure on 824e74bc); `start_hint`/`stop_hint` name a service only when its file names this Root's home
+  (`own_service`), the RETURNING session's medium finding (ROOTFIX5.md).
+- New-user texts (7abda92d): get.sh's `--no-rust` line ("this run installed no Rust") and total ("Rust install
+  skipped"), install.sh's "Rust for INIT:", `/resume`'s plain line ("the last version the Root recorded as good"),
+  `/root status`'s `sealed audit`.
+- Test-only: the pointer model's `Close` refuses a retired kernel's tuple, as ptr.rs does (824e74bc; the CI on
+  f994c5ea); e2's no-tuple halt test waits for the halt's alert (0359cbe1, E2FLAKE.md). The x86_64 workflow pins 5 peer
+  tests (84730536). gpt-6.1-sol's catalog row back to `fixture` (bacba7d3).
+- The second NEW session (candidate 2, bundle bc7ddc9a…, from 4f08889d; docs/user-sessions/v0.6.0-new-2.md): ship;
+  the self-change kept in 655 s (deps+G0 274.2 s, G1 1.3 s, G2 19.2 s, G3 359.8 s), every estimate 2–6 times too
+  long; the wait panel and a panic during a gate not exercised. Fixed from it (65909d7f): `/rollback` and `/rollback
+  <arg>` are Root lines, so the Root's "rolling … back" line is the result and no echo is awaited; the "not confirmed"
+  note no longer blames a Root restart; the rollback row's label `(lkg)`, not `(parent)`; the installer's PATH lines.
+  Then (22dbf5e9, e0978414): one plain name per version in `/panic`, `/resume` and `/status`, what runs after
+  `/resume` and that the interrupted task "may" be carried on; a plain line under the Root's "rolling … back"; one
+  `/undo` confirm sentence; "about 3–21 min (first build; an estimate)" and "from times measured on v0.5.6 on a busy
+  M2"; the estimate's cost band dropped (below).
+- The estimate's cost band dropped: it priced past checks at the kernel's window price, about half the Root's bill
+  (18,247 against 36,507 µUSD for one change's 15 gate requests; the numbers audit, kept in the private repository).
+- Fixed (f1cc8501; REV-K: 1 blocker, 2 should-fix, 8 notes, sound with fixes; K-B1 fixed in edfc062e: the pause note is the last thing logged), found by the live check's rehearsal on the mock: at boot the
+  body's `has_pending_work` took the owner's pause note, and a turn it had ended with a shown error, for pending
+  work, so a restart resumed a paused task (v0.5.0–v0.5.6) or re-sent a failed request with no owner input; both now
+  wait for the owner's next message (seed `context/engine.rs`; PAUSEFIX.md). An upgraded agent keeps the old
+  behaviour until its code includes it. The rehearsal's own first failure was the harness's (the mock expected the
+  owner's line last; on Chat Completions the body appends a reload note): 2db25ebf.
+- The final round, REV-L (on c95659f3): 1 blocker (L-B1, the Root's "no network" sentence at the first start of a
+  reinstalled home), 3 should-fix, 7 notes; L-B1, L-S1, L-S2 and L-N1 fixed in 769e69d4
+  (Root: the full-access fact never inferred over survivors, a failed write retried, one writer, an unreadable lineage
+  read as unknown); L-S3 and L-N4 in 6698c002; L-N5, L-N6 deferred. REV-L round 2 read both fix
+  commits: sound, 0 blockers, 1 should-fix for the next release (L2-S1), 2 notes (L2-N1, L2-N2).
+- PV-19 live, three runs on DeepSeek deepseek-flash (11 Nov +07; about 67,300 µUSD booked in all). Run 3, on the
+  fourth candidate (79b076ff…, code 849c73f9): 38 requests, 25,399 µUSD booked; every check on all three
+  surfaces passed but Chat Completions L6, and every run-level check passed; verdict FAIL by the rule set before the
+  run. Chat L6: DeepSeek accepts a request whose `reasoning_content` was stripped, for earlier turns and inside the
+  open tool round, so the fallback re-send is shown on the mock only (rehearsal on the fourth candidate: 39 requests,
+  Chat L6 `[200, 400, 200]`). docs/body/provider.md says so.
+- The operator-run check on the fourth candidate: the wait panel and `/panic` during G3 as intended (nothing of the
+  zone running 5, 30 and 120 s later); its estimates 2–4 times long.
+- Known limits added: a crash between a pause's two log writes leaves lines typed before it without the note; the
+  catalog file's comment on stripped `reasoning_content` (corrected in the next catalog version); after
+  `/resume` the agent may carry on a task the panic interrupted mid-call or mid-reply, without waiting (not new); first-run time estimates from v0.5.6's measured runs, 2–6 times long in the second NEW session;
+  the first self-change waits for the background build (15–33 min on a Mac, 21–46 min on Linux,
+  by the kernel's prior); a TUI opened after the Root's replay dropped `gate_start` shows no panel until the first
+  check reports (REV-I I-N4 (5)); a sleep counted in running times but not in finished ones (I-N8); a wait for another
+  holder has no time; what can still survive `/panic` on macOS (`setsid`, a job a finished command left, a watcher that could not start or was killed, an older agent's code, a rare race) and, under full access, a program handed to a service outside the sandbox; the close-on-exec race
+  (J-N2); a report delayed to the next start (J-N5); `status`'s mixed fields for one poll, `status.json`,
+  `state/root.json` and the queued-line notice one latch fsync early, a latch-write error only logged (REV-H,
+  ROOTFIX5.md).
+
+- Fixed (4ad23bcf, test code only; seed/self.json re-blessed in 81a897a1): a gate flake on Linux. The agent's own
+  model-client tests could hand the test model server a socket path of 104 to 107 bytes, which it refuses, so a good
+  self-change could fail G0 depending on the length of the install's home directory; the tests now keep such paths
+  within the server's 103-byte limit (macOS was not affected). The helper is the same in v0.5.6; v0.6.0's longer
+  build path exposed it, in the release's one Linux x86_64 run (T2 failed at G0 after 863 s; the peer tests, the
+  bundle build with its glibc 2.34 floor, hello, pause and the uninstall line passed). The second run, on 81a897a1:
+  every job green, T2 promoted in 1,420 s, the test passed with a 60-byte socket path; Linux x86_64 ships
+  (`init-v0.6.0-preview-linux-x86_64.tar.gz`, sha256 89197472…). An upgraded agent keeps its own tests until it includes the change.
+- The release bundle is candidate 5 (1f8a024d…, code 81a897a1): against candidate 4 only the agent's test code
+  differs; `init-root`, `initctl`, `init-mockllm`, `init-tui` and the prebuilt body are byte-identical, `init-kernel`
+  and the release `init-body` differ only by the commit they embed.
+- The control corpus: all 20 candidates ran on the candidate 4 bundle (79b076ff, code 849c73f9) on the mock model in
+  3,711 s; 18 matched their expected verdict and stage (the five accepts in 344–646 s each; rejects at build, G0, G1,
+  G2 and G3). K12 and K13 were still calibrated to v0.5.6's seed size and were rejected one stage early (G2 and G0
+  instead of G3). Recalibrated to the final seed (9b13aeec), both were rejected at G3 as expected on the final bundle
+  (1f8a024d). CI now checks the calibration against the seed. (The 10 Nov run, 16 of 16, used v0.5.6's seed with the
+  new kernel.)
+
+
+### Size
+- init-root 23,031 → 28,882 lines at INT-B (+5,851), accepted by the owner (Q4) (INT-B.md). At the code commit of the
+  release bundle (81a897a1, no Root source after 849c73f9): the Root 33,152 lines, init-root 29,580, profiles 3,572
+  (`rootloc.py` at 849c73f9; v0.5.6: 26,481,
+  23,031, 3,450). The TCB split (root.md §4.8, by file): wholly TCB 9,191, upper bound 13,866, the rest 19,286
+  (v0.5.6: 8,344, 12,630, 13,851); `ptr.rs` (224) joins the store and the pointers.
+
 ## v0.5.6-preview (2026-11-01)
 
 A hotfix for v0.5.5's post-release review (REL-055 §7.5; the full record is build/status/REL-056.md). E2, L5 and M #1

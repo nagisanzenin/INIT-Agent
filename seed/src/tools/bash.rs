@@ -135,17 +135,170 @@ pub fn kill_group(pgid: i32, sig: Signal) -> bool {
         .unwrap_or(false)
 }
 
-/// True while any process of the group is alive (`kill -s 0`, which delivers nothing).
+/// True while any process of the group is alive (`kill -s 0`, which delivers nothing). The same
+/// fallback chain as `kill_group`: a distribution without `/bin/kill` (S-9) uses `/usr/bin/kill`,
+/// then bash's builtin.
 pub fn group_alive(pgid: i32) -> bool {
-    pgid > 1
-        && Command::new("/bin/kill")
-            .args(["-s", "0", "--", &format!("-{pgid}")])
+    if pgid <= 1 {
+        return false;
+    }
+    let target = format!("-{pgid}");
+    for bin in ["/bin/kill", "/usr/bin/kill"] {
+        if let Ok(st) = Command::new(bin)
+            .args(["-s", "0", "--", &target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        {
+            return st.success();
+        }
+    }
+    Command::new(bash_path())
+        .args(["-c", &format!("kill -s 0 -- {target}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The lifeline of a call's process group (§3.5.7; v0.6.0, PANICHOLD)
+// ---------------------------------------------------------------------------------------------
+
+/// The watcher's script. A line on stdin is the body's release: `read` succeeds and the shell
+/// exits, signalling nothing. EOF means every holder of the pipe's write end is gone, this body
+/// first: `kill -s KILL 0` then ends the watcher's own process group, the watcher included.
+/// REV-J J-N4: the watcher ignores the signals a group receives in the ordinary course (the
+/// body's own TERM on a timeout or cancel, a script's `kill 0` or `trap 'kill 0' EXIT`, a hangup,
+/// job-control stops), so a body killed during the TERM grace or the drain still takes the group
+/// down. Only KILL and STOP still reach it: the body's KILL of the group ends it with the group.
+pub const LIFELINE_SH: &str = "trap '' TERM HUP INT QUIT PIPE ALRM USR1 USR2 TSTP TTIN TTOU; read -r x || kill -s KILL 0";
+
+/// REV-J J-N1: at most one stderr line per this long when a watcher cannot start.
+const LIFELINE_WARN_EVERY_MS: u64 = 60_000;
+static LIFELINE_WARNED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// What a missing lifeline means on this platform: on Linux the instance's pid namespace still ends the command with the
+/// agent; on macOS nothing does.
+#[cfg(target_os = "linux")]
+const LIFELINE_WARNING: &str = "the agent's sandbox still ends it when the agent stops";
+#[cfg(not(target_os = "linux"))]
+const LIFELINE_WARNING: &str = "if INIT stops the agent now, this command can keep running";
+
+/// Whether a warning is due at `now` (ms), the last one having been at `last` (0: never); claims it.
+pub(super) fn lifeline_warn_due(last: &AtomicU64, now: u64) -> bool {
+    let prev = last.load(Ordering::Relaxed);
+    (prev == 0 || now.saturating_sub(prev) >= LIFELINE_WARN_EVERY_MS)
+        && last
+            .compare_exchange(prev, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// How long a released watcher may take to exit before the body kills it (its own child, by its
+/// handle) and reaps it.
+const LIFELINE_REAP: Duration = Duration::from_secs(5);
+
+/// Makes one call's process group die with this body. Each call leads a group of its own
+/// (`process_group(0)`), so the kill of the body's sandbox instance (the Root's panic and stop
+/// signal the instance's leader and its group, nothing else on macOS) never reached the call:
+/// after `/panic`, a G3 probe's `init-kernel selfmap` → `cargo` → `rustc` kept running.
+///
+/// The watcher is `/bin/sh -c` [`LIFELINE_SH`], spawned into the call's group
+/// (`process_group(pg)`), with stdin the read end of a pipe whose write end only this body
+/// holds. When the body dies (killed, crashed, exited), that end closes, `read` meets EOF and the
+/// watcher SIGKILLs its group. It can only ever signal that group (and inside a sandbox, only
+/// processes of the same sandbox). [`Lifeline::release`] ends it without a signal once the call
+/// is over.
+///
+/// Cooperative, not a guarantee (REV-J J-S6). Not covered: a process that leaves the call's group
+/// (`setsid`, or a background job still running after its call returned); a call whose watcher
+/// could not start (said once a minute on stderr, J-N1) or was killed or stopped (SIGKILL or
+/// SIGSTOP from the call itself); on macOS, a watcher whose write end another thread's spawn
+/// inherited in the instant before it became close-on-exec (J-N2), which fires only when that
+/// process ends too; and every call of a body built before this change.
+pub struct Lifeline {
+    w: Option<io::PipeWriter>,
+    child: std::process::Child,
+}
+
+impl Lifeline {
+    /// A watcher in the group `leader` leads: a child this body just spawned with
+    /// `process_group(0)` and has not reaped, so its pid is the group's id and cannot be reused
+    /// (REV-J J-N3: no caller can hand it the body's own group). None when it cannot start (the
+    /// group has no member any more, no `/bin/sh`, no pipe): the call then runs as before.
+    pub(crate) fn watch(leader: &std::process::Child) -> Option<Lifeline> {
+        Self::watch_pg(leader.id() as i32)
+    }
+
+    /// [`Lifeline::watch`] by group id; refuses pgid ≤ 1 and this process's own pid.
+    pub(super) fn watch_pg(pg: i32) -> Option<Lifeline> {
+        if pg <= 1 || pg == std::process::id() as i32 {
+            return None;
+        }
+        let spawned = io::pipe().and_then(|(r, w)| {
+            Command::new("/bin/sh")
+                .args(["-c", LIFELINE_SH])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(r)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(pg)
+                .spawn()
+                .map(|child| Lifeline { w: Some(w), child })
+        });
+        match spawned {
+            Ok(l) => Some(l),
+            Err(e) => {
+                if lifeline_warn_due(&LIFELINE_WARNED_MS, super::memcap::wall_ms()) {
+                    // REV-J J2-N5: true per platform; the line lands in the kernel's body log
+                    // (`INIT_HOME/state/kernel/logs/body-<n>.stderr`), not in the TUI
+                    eprintln!("init-body: a command runs without its lifeline ({e}): {}", LIFELINE_WARNING);
+                }
+                None
+            }
+        }
+    }
+
+    /// The watcher's pid.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The call is over: the release line, then the watcher is reaped. Nothing in the group is
+    /// signalled. A watcher that a kill of its group already ended is only reaped.
+    pub fn release(mut self) {
+        if let Some(mut w) = self.w.take() {
+            let _ = w.write_all(b"\n"); // a dead watcher: EPIPE, ignored
+        }
+        self.reap();
+    }
+
+    fn reap(&mut self) {
+        let t0 = Instant::now();
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if t0.elapsed() >= LIFELINE_REAP => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        let _ = self.child.kill(); // the watcher alone, our own unreaped child
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Lifeline {
+    /// Dropped without a release (an unwinding call): the write end closes here, so the watcher
+    /// ends the group, as it does when the body dies; then it is reaped.
+    fn drop(&mut self) {
+        if self.w.take().is_some() {
+            self.reap();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -275,6 +428,8 @@ pub struct GroupOutcome {
     pub bg_killed: bool,
     pub output: Captured,
     pub wall: Duration,
+    /// The pid of the call's [`Lifeline`] watcher, already reaped; None when it could not start.
+    pub lifeline: Option<u32>,
 }
 
 /// The last `cap` bytes of a stream.
@@ -536,6 +691,9 @@ pub fn run_group(mut cmd: Command, spec: RunSpec) -> io::Result<GroupOutcome> {
     let mut child = spawned?;
     let t0 = Instant::now();
     let pg = child.id() as i32;
+    // PANICHOLD: the group dies with this body; released below once the call is over
+    let lifeline = Lifeline::watch(&child);
+    let lifeline_pid = lifeline.as_ref().map(Lifeline::pid);
     if let Some(f) = spec.on_spawn
         && !f(pg)
     {
@@ -544,7 +702,7 @@ pub fn run_group(mut cmd: Command, spec: RunSpec) -> io::Result<GroupOutcome> {
     let stdin_pipe = child.stdin.take();
     let cancel = spec.cancel;
     let is_cancelled = || cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false);
-    std::thread::scope(|s| {
+    let out = std::thread::scope(|s| {
         if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, spec.stdin) {
             s.spawn(move || {
                 let _ = pipe.write_all(bytes); // BrokenPipe ignored: the child did not read
@@ -666,7 +824,7 @@ pub fn run_group(mut cmd: Command, spec: RunSpec) -> io::Result<GroupOutcome> {
                 }
             }
         };
-        Ok(GroupOutcome {
+        GroupOutcome {
             pgid: pg,
             status,
             timed_out,
@@ -675,8 +833,14 @@ pub fn run_group(mut cmd: Command, spec: RunSpec) -> io::Result<GroupOutcome> {
             bg_killed,
             output,
             wall,
-        })
-    })
+            lifeline: lifeline_pid,
+        }
+    });
+    // After the drain: a background job that redirected its output keeps running, as before
+    if let Some(l) = lifeline {
+        l.release();
+    }
+    Ok(out)
 }
 
 enum Cap {

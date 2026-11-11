@@ -15,7 +15,7 @@
 -- no cache field @40
  $1.23 live total est      L0 · root ok |.............................mmmaaaaaaa 
 -- no token lines yet @140
- busy 41 s · deepseek-flash · $1.23 live total est · live tokens ? · /usage · /stop · body 3f9c0a1b2c4d lkg           L0 (cap L1) · root ok |..........mmmddddddddddddddmmm....................mmmdddddddddddddmmmmmmmmmmmmmmmmmmmmmmmmmddddddddddddmmmm......................mmmaaaaaaa 
+ busy 41 s · deepseek-flash · $1.23 live total est · all tokens ? · /usage · /stop · body 3f9c0a1b2c4d lkg            L0 (cap L1) · root ok |..........mmmddddddddddddddmmm....................mmmddddddddddddmmmmmmmmmmmmmmmmmmmmmmmmmddddddddddddmmmm.......................mmmaaaaaaa 
 -- no token lines yet @100
  busy 41 s · deepseek-flash · $1.23 live total est · body 3f9c0a1b2c4d lkg             L0 · root ok |..........mmmddddddddddddddmmm....................mmmmmmmmddddddddddddmmmm...............mmmaaaaaaa 
 -- no token lines yet @80

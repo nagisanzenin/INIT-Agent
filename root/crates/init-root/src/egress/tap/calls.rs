@@ -175,7 +175,7 @@ impl Calls {
             Family::Chat => &[b"\"tool_calls\""],
             Family::Messages => &[b"\"tool_use\"", b"input_json_delta"],
             Family::Responses => &[b"function_call"],
-            Family::None => &[],
+            Family::Gemini | Family::None => &[], // Gemini's calls: the X5 caps reader does not read them yet
         };
         needles.iter().any(|n| d.windows(n.len()).any(|w| w == *n))
     }
@@ -248,7 +248,7 @@ impl Calls {
                     _ => {}
                 }
             }
-            Family::None => {}
+            Family::Gemini | Family::None => {}
         }
     }
 
@@ -278,7 +278,7 @@ impl Calls {
                     self.args((0, i as u64), o["arguments"].as_str().unwrap_or(""));
                 }
             }
-            Family::None => {}
+            Family::Gemini | Family::None => {}
         }
     }
 

@@ -9,11 +9,11 @@ Read it.                                                                        
   ◇ bash   cargo test -p crate3                                 ✓ exit 0 · 0.5 s|..mm............................................................dddddddddddddddd
   ◇ bash   cargo test -p crate4                                 ✓ exit 0 · 0.5 s|..mm............................................................dddddddddddddddd
   ◇ bash   cargo test -p crate5                     ✕ exit 101, 12 lines · 0.5 s|..mm................................................hhhhhhhhhhhhhhhhhhhhdddddddd
-⠸ waiting for the model · 0 s                                          run 8.0 s|.......................dddddd..........................................mmmmmmmmm
+⠸ waiting for the model · 0.5 s                                        run 8.0 s|.......................dddddddd........................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 8 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg              L0 · root ok |.........mmm.................mmmmmmmmddddddddddddmmmm................mmmaaaaaaa 
+ busy 8.0 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg            L0 · root ok |...........mmm.................mmmmmmmmddddddddddddmmmm..............mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys  |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm  
 cursor 4,11
 -- thinking between calls
@@ -27,11 +27,11 @@ Read it.                                                                        
   ◇ bash   cargo test -p crate3                                 ✓ exit 0 · 0.5 s|..mm............................................................dddddddddddddddd
   ◇ bash   cargo test -p crate4                                 ✓ exit 0 · 0.5 s|..mm............................................................dddddddddddddddd
   ◇ bash   cargo test -p crate5                     ✕ exit 101, 12 lines · 0.5 s|..mm................................................hhhhhhhhhhhhhhhhhhhhdddddddd
-⠸ thinking · 0 s                                                       run 9.0 s|..........dddddd.......................................................mmmmmmmmm
+⠸ thinking · 0.8 s                                                     run 9.0 s|..........dddddddd.....................................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 9 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg              L0 · root ok |.........mmm.................mmmmmmmmddddddddddddmmmm................mmmaaaaaaa 
+ busy 9.0 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg            L0 · root ok |...........mmm.................mmmmmmmmddddddddddddmmmm..............mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys  |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm  
 cursor 4,11
 == 80x24 ==
@@ -47,11 +47,11 @@ Read it.                                                                        
   ◇ bash   cargo test -p crate3                                 ✓ exit 0 · 0.5 s|..mm............................................................dddddddddddddddd
   ◇ bash   cargo test -p crate4                                 ✓ exit 0 · 0.5 s|..mm............................................................dddddddddddddddd
   ◇ bash   cargo test -p crate5                     ✕ exit 101, 12 lines · 0.5 s|..mm................................................hhhhhhhhhhhhhhhhhhhhdddddddd
-⠸ thinking · 0 s                                                       run 9.0 s|..........dddddd.......................................................mmmmmmmmm
+⠸ thinking · 0.8 s                                                     run 9.0 s|..........dddddddd.....................................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 9 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg              L0 · root ok |.........mmm.................mmmmmmmmddddddddddddmmmm................mmmaaaaaaa 
+ busy 9.0 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg            L0 · root ok |...........mmm.................mmmmmmmmddddddddddddmmmm..............mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys  |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm  
 cursor 4,14
 -- frozen with failures and an interrupted call

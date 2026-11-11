@@ -5,11 +5,11 @@
     ↳ 2 calls · read · write · ✕ 1 failed                                                           |dddddddddddddddddddddddddddddddhhhhhhhhhh                                                           
   ◇ delegate find every caller of render_subtask                                     running · 2.0 s|..ww.................................................................................ddddddddddddddd
     ↳ 2 calls · bash · read · ◇ read read src/context/engine.rs                                     |dddddddddddddddddddddddddddwwwww...............................                                     
-⠸ running delegate · 2 s                                                                   run 2.0 s|..................dddddd...................................................................mmmmmmmmm
+⠸ running delegate · 2.0 s                                                                 run 2.0 s|..................dddddddd.................................................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 2 s · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg           L0 · root ok |.........mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm.............mmmaaaaaaa 
+ busy 2.0 s · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg         L0 · root ok |...........mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm...........mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys                      |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                      
 cursor 4,7
 -- frozen: the summary counts the two delegate calls only

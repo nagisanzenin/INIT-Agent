@@ -1,0 +1,4692 @@
+# The model catalog the Root meters with (providers v2: docs/root/catalog.md; schema docs/providers-v2.md §3.2.2).
+# Built into init-root. Prices are decimal USD per 1M tokens, standard tier; the Root compiles them to integer µUSD.
+#
+# PV-02 seed and PV-03 verification by lane D (build/status/lanes-060/D.md). Every row was re-read on 2026-11-10 from
+# the vendor's own page named in its `source_url` (never an aggregator); D.md lists what changed since the research of
+# 2026-10-20, D2.md what changed since the read of 2026-11-02 (the Bedrock blocks and rows were re-read too: unchanged).
+# Conventions:
+# - Zone-facing paths are the vendor's own paths, with `base_path = ""` (today's anthropic `v1/messages` and openai
+#   `v1/responses` unchanged); only a cloud with a Root-held prefix would use `base_path`.
+# - A model's `apis` are listed in order of preference; its `edit_rule` is the one for the first api (`closed_round` for
+#   messages, responses and Gemini; `free` for Chat Completions dialects whose reasoning is a plain field, because those
+#   providers reject a request whose earlier `reasoning_content` was stripped).
+# - Unknown limits take the PV-02 floors: `max_out = 16_384` when the vendor states no maximum output, and
+#   `context = 128_000` with `ctx_known = false` when it states no context.
+# - Thresholds are "strictly above": "> 272K" → 272_000, "≥ 200K" → 199_999; a "K" the page does not define is 1,000.
+#   A tier whose page does not say "whole request" is billed whole-request and counts cached tokens (the dearer reading).
+# - A promotion without an end date is not priced: the list price (the upper bound) is used instead.
+# - Rows that cannot be verified from an official page ship `enabled = false` with the reason in `why_disabled`.
+
+schema = 1
+version = "2026.11.10.1"
+verified_through = "2026-11-10"
+
+# ── calendars and schedules ───────────────────────────────────────────────────────────────
+# The State Council's holiday notices: 2026 from 国办发明电〔2025〕7号 (published 2025-11-04, www.gov.cn/zhengce/
+# zhengceku/202511/content_7047091.htm, read 2026-11-03), 2027 from 国办发明电〔2026〕10号 (published 2026-11-05,
+# `source_url`, read 2026-11-10). `dates` are the days off (放假调休, weekends inside a span included); `workdays` are
+# the make-up working days (上班). The Root bills DeepSeek at peak on every date after `known_through` until a catalog
+# update adds the next year's notice (the 2028 one is expected in November 2027).
+[calendars.cn-public-holidays]
+tz = "+08:00"
+known_through = "2027-12-31"
+dates = ["2026-01-01", "2026-01-02", "2026-01-03",
+         "2026-02-15", "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-21", "2026-02-22", "2026-02-23",
+         "2026-04-04", "2026-04-05", "2026-04-06",
+         "2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04", "2026-05-05",
+         "2026-06-19", "2026-06-20", "2026-06-21",
+         "2026-09-25", "2026-09-26", "2026-09-27",
+         "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05", "2026-10-06", "2026-10-07",
+         "2027-01-01", "2027-01-02", "2027-01-03",
+         "2027-02-05", "2027-02-06", "2027-02-07", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12", "2027-02-13",
+         "2027-04-03", "2027-04-04", "2027-04-05",
+         "2027-05-01", "2027-05-02", "2027-05-03", "2027-05-04", "2027-05-05",
+         "2027-06-09",
+         "2027-09-15",
+         "2027-10-01", "2027-10-02", "2027-10-03", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07"]
+workdays = ["2026-01-04", "2026-02-14", "2026-02-28", "2026-05-09", "2026-09-20", "2026-10-10",
+            "2027-01-31", "2027-02-14", "2027-05-08", "2027-09-26", "2027-10-09"]
+source_url = "https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm"
+verified_date = "2026-11-10"
+
+# "Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays."
+[schedules.deepseek]
+tz = "+00:00"
+default = "offpeak"
+windows = [ { days = "mon-fri", from = "01:00", to = "04:00", use = "peak" },
+            { days = "mon-fri", from = "06:00", to = "10:00", use = "peak" } ]
+holiday_window = "offpeak"
+dearest = "peak"
+cheap = "offpeak"
+margin_s = 900
+doubt_calendar = "cn-public-holidays"
+source_url = "https://api-docs.deepseek.com/quick_start/pricing/"
+verified_date = "2026-11-10"
+
+# ── providers ─────────────────────────────────────────────────────────────────────────────
+[providers.deepseek]
+display = "DeepSeek"
+kind = "api"
+host = "api.deepseek.com:443"
+base_path = ""
+auth = ["bearer"]
+key_hint = "sk-"
+dialect = "deepseek"
+default_model = "deepseek-flash"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "chat/completions",      api = "chat_completions", meter = "billed" },
+  { method = "POST", path = "beta/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "POST", path = "anthropic/v1/messages", api = "messages",  meter = "billed", dialect = "anthropic-compat" },
+  { method = "POST", path = "responses",             api = "responses", meter = "billed", dialect = "responses-compat" },
+  { method = "GET",  path = "models",                meter = "free" },
+  { method = "GET",  path = "user/balance",          meter = "free", balance = true },
+]
+source_url = "https://api-docs.deepseek.com/"
+verified_date = "2026-11-10"
+
+[providers.anthropic]
+display = "Anthropic"
+kind = "api"
+host = "api.anthropic.com:443"
+base_path = ""
+auth = ["x-api-key"]
+key_hint = "sk-ant-"
+dialect = "anthropic"
+default_model = "claude-sonnet-5-5"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/messages",              api = "messages", meter = "billed" },
+  { method = "POST", path = "v1/messages/count_tokens", meter = "free" },
+  { method = "GET",  path = "v1/models",                meter = "free" },
+]
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+
+[providers.openai]
+display = "OpenAI"
+kind = "api"
+host = "api.openai.com:443"
+base_path = ""
+auth = ["bearer"]
+key_hint = "sk-"
+dialect = "openai"
+default_model = "gpt-6.1-sol"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/responses",        api = "responses",        meter = "billed" },
+  { method = "POST", path = "v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "v1/models",           meter = "free" },
+]
+source_url = "https://developers.openai.com/api/docs/pricing"
+verified_date = "2026-11-10"
+
+# Sign in with ChatGPT (ChatGPT plan usage). The terms (openai.com/policies/sign-in-with-chatgpt-terms, 2026-09-29) add
+# "Obtain express consent before background use" and connected-app-only use: build/status/lanes-060/D-verdicts.md.
+# Wire facts: D-facts.md §1. The `oauth` table is read by lane AUTH (PV-08); the Root never publishes it.
+[providers.openai-chatgpt]
+display = "ChatGPT plan (Sign in with ChatGPT)"
+kind = "plan"
+host = "api.openai.com:443"
+base_path = ""
+auth = ["oauth_pkce"]
+dialect = "siwc"
+default_model = "gpt-6.1-sol"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/responses", api = "responses", dialect = "siwc", meter = "billed" },
+  { method = "GET",  path = "v1/models",    meter = "free" },
+]
+source_url = "https://developers.openai.com/siwc/token-sharing-open-source"
+verified_date = "2026-11-10"
+
+[providers.openai-chatgpt.oauth]
+issuer = "https://auth.openai.com"
+authorize = "/api/accounts/authorize"
+token = "/api/accounts/oauth/token"
+revoke = "/api/accounts/oauth/revoke"
+jwks = "/.well-known/jwks.json"
+scopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+resource = "https://api.openai.com/v1"
+dynamic_client = "dynamic_agent_client"
+redirect_host = "127.0.0.1"
+redirect_port = 1455
+redirect_path = "/auth/callback"
+host_id = "urn:uuid"
+
+[providers.google]
+display = "Google Gemini API"
+kind = "api"
+host = "generativelanguage.googleapis.com:443"
+base_path = ""
+auth = ["goog-api-key"]
+key_hint = "AIza"
+dialect = "ai-studio"
+default_model = "gemini-4-argon"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1beta/models/{model}:streamGenerateContent", query = "alt=sse", api = "gemini_generate", meter = "billed" },
+  { method = "POST", path = "v1beta/models/{model}:generateContent",       api = "gemini_generate", meter = "billed" },
+  { method = "POST", path = "v1beta/models/{model}:countTokens",           meter = "free" },
+  { method = "POST", path = "v1beta/interactions",                         api = "gemini_interactions", meter = "billed" },
+  { method = "GET",  path = "v1beta/models",                               meter = "free" },
+]
+source_url = "https://ai.google.dev/gemini-api/docs/pricing"
+verified_date = "2026-11-10"
+
+[providers.xai]
+display = "xAI"
+kind = "api"
+host = "api.x.ai:443"
+base_path = ""
+auth = ["bearer"]
+key_hint = "xai-"
+dialect = "xai"
+default_model = "grok-4.7"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/responses",        api = "responses",        meter = "billed" },
+  { method = "POST", path = "v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "v1/models",           meter = "free" },
+]
+source_url = "https://docs.x.ai/developers/pricing"
+verified_date = "2026-11-10"
+
+[providers.moonshot]
+display = "Moonshot (Kimi)"
+kind = "api"
+host = "api.moonshot.ai:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "kimi"
+default_model = "kimi-k3.1-pro"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/chat/completions",   api = "chat_completions", meter = "billed" },
+  { method = "POST", path = "anthropic/v1/messages", api = "messages", meter = "billed", dialect = "anthropic-compat" },
+  { method = "GET",  path = "v1/models",             meter = "free" },
+]
+source_url = "https://platform.kimi.ai/docs/api/overview"
+verified_date = "2026-11-10"
+
+# The general (pay-as-you-go) API only; the GLM Coding Plan endpoint `api/coding/` is denied (§3.4.7). Since
+# 2026-10-16 billing follows the key type, so onboarding must ask for a Standard key (D-verdicts.md).
+[providers.zai]
+display = "Z.ai (GLM)"
+kind = "api"
+host = "api.z.ai:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "glm"
+default_model = "glm-5.3"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "api/paas/v4/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "POST", path = "api/anthropic/v1/messages",    api = "messages", meter = "billed", dialect = "anthropic-compat" },
+]
+source_url = "https://docs.z.ai/guides/overview/pricing"
+verified_date = "2026-11-10"
+
+[providers.minimax]
+display = "MiniMax"
+kind = "api"
+host = "api.minimax.io:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "minimax"
+default_model = "MiniMax-M3.1-Flash"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "anthropic/v1/messages",              api = "messages", meter = "billed", dialect = "anthropic-compat" },
+  { method = "POST", path = "anthropic/v1/messages/count_tokens", meter = "free" },
+  { method = "POST", path = "v1/chat/completions",                api = "chat_completions", meter = "billed" },
+]
+source_url = "https://platform.minimax.io/docs/guides/text-generation"
+verified_date = "2026-11-10"
+
+# International (Singapore). Alibaba asks Singapore users to move to the per-workspace host
+# {WorkspaceId}.ap-southeast-1.maas.aliyuncs.com; the legacy host below "remains available". Keys are bound to a region.
+[providers.alibaba]
+display = "Alibaba Cloud Model Studio (Qwen)"
+kind = "api"
+host = "dashscope-intl.aliyuncs.com:443"
+base_path = ""
+auth = ["bearer"]
+key_hint = "sk-"
+dialect = "qwen"
+default_model = "qwen3.8-max"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "compatible-mode/v1/chat/completions", api = "chat_completions", meter = "billed" },
+]
+source_url = "https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope"
+verified_date = "2026-11-10"
+
+[providers.mistral]
+display = "Mistral"
+kind = "api"
+host = "api.mistral.ai:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "mistral"
+default_model = "mistral-large-4"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "v1/models",           meter = "free" },
+]
+source_url = "https://docs.mistral.ai/inference/pricing"
+verified_date = "2026-11-10"
+
+[providers.groq]
+display = "Groq"
+kind = "api"
+host = "api.groq.com:443"
+base_path = ""
+auth = ["bearer"]
+key_hint = "gsk_"
+dialect = "gpt-oss"
+default_model = "openai/gpt-oss-120b"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "openai/v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "openai/v1/models",           meter = "free" },
+]
+source_url = "https://console.groq.com/docs/openai"
+verified_date = "2026-11-10"
+
+[providers.cerebras]
+display = "Cerebras"
+kind = "api"
+host = "api.cerebras.ai:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "gpt-oss"
+default_model = "gpt-oss-120b"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "v1/models",           meter = "free" },
+]
+source_url = "https://inference-docs.cerebras.ai/resources/openai"
+verified_date = "2026-11-10"
+
+[providers.sambanova]
+display = "SambaNova"
+kind = "api"
+host = "api.sambanova.ai:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "gpt-oss"
+default_model = "gpt-oss-120b"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "v1/models",           meter = "free" },
+]
+source_url = "https://docs.sambanova.ai/docs/en/get-started/api-keys-urls"
+verified_date = "2026-11-10"
+
+# Together's docs now use api.together.ai (the research's api.together.xyz is no longer mentioned). Its DeepSeek models
+# return reasoning in `reasoning` with a `reasoning: {enabled}` toggle (D-facts.md W-B-34): body dialect
+# `deepseek-together` (lane DIA, PV-11); the other families override the dialect per model.
+[providers.together]
+display = "Together AI"
+kind = "api"
+host = "api.together.ai:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "deepseek-together"
+default_model = "deepseek-ai/DeepSeek-V4-Pro-0813"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "v1/models",           meter = "free" },
+]
+source_url = "https://docs.together.ai/docs/inference/openai-compatibility"
+verified_date = "2026-11-10"
+
+# DeepSeek V4 Pro is not on Fireworks serverless (its 0813 build left on 2026-09-25), so the default is V4.1 Flash,
+# Fireworks' own recommendation for coding and agents.
+[providers.fireworks]
+display = "Fireworks AI"
+kind = "api"
+host = "api.fireworks.ai:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "deepseek-host"
+default_model = "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "inference/v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "inference/v1/models",           meter = "free" },
+]
+source_url = "https://docs.fireworks.ai/getting-started/quickstart"
+verified_date = "2026-11-10"
+
+[providers.deepinfra]
+display = "DeepInfra"
+kind = "api"
+host = "api.deepinfra.com:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "deepseek-host"
+default_model = "deepseek-ai/DeepSeek-V4-Pro"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/openai/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "v1/openai/models",           meter = "free" },
+]
+source_url = "https://docs.deepinfra.com/chat/overview"
+verified_date = "2026-11-10"
+
+# 5.5% fee on credit purchases (Standard plan; Business pays 8%); "Inference is billed at the provider's list price".
+[providers.openrouter]
+display = "OpenRouter"
+kind = "gateway"
+host = "openrouter.ai:443"
+base_path = ""
+auth = ["bearer"]
+key_hint = "sk-or-"
+dialect = "openrouter"
+default_model = "anthropic/claude-sonnet-5.5"
+account_fee_permille = 55
+tos = "allowed"
+routes = [
+  { method = "POST", path = "api/v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "api/v1/models",           meter = "free" },
+]
+source_url = "https://openrouter.ai/pricing"
+verified_date = "2026-11-10"
+
+[providers.vercel]
+display = "Vercel AI Gateway"
+kind = "gateway"
+host = "ai-gateway.vercel.sh:443"
+base_path = ""
+auth = ["bearer"]
+dialect = "generic"
+default_model = "anthropic/claude-sonnet-5.5"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "v1/chat/completions", api = "chat_completions", meter = "billed" },
+  { method = "GET",  path = "v1/models",           meter = "free" },
+]
+source_url = "https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-chat-completions"
+verified_date = "2026-11-10"
+
+# Microsoft Foundry (Claude). Price parity with the Claude API is stated; US Data Zone Standard is x1.1.
+[providers.azure]
+display = "Microsoft Foundry"
+kind = "cloud"
+params = ["resource"]
+host = "{resource}.services.ai.azure.com:443"
+base_path = ""
+auth = ["api-key", "azure_entra"]
+dialect = "foundry"
+default_model = "claude-sonnet-5-5"
+geo = { us_data_zone = "1.10" }
+tos = "allowed"
+routes = [
+  { method = "POST", path = "anthropic/v1/messages", api = "messages", dialect = "foundry", meter = "billed" },
+]
+source_url = "https://platform.claude.com/docs/en/build-with-claude/claude-in-microsoft-foundry"
+verified_date = "2026-11-10"
+
+# Amazon Bedrock (PV-15a, lane BEDROCK; D-facts W-A-33, W-A-37/38; build/status/lanes-060/BEDROCK.md). Two AWS
+# endpoints, each with its own host and SigV4 service, so two providers: Claude through Bedrock Mantle's Messages API
+# (`bedrock-mantle`), and OpenAI's models through bedrock-runtime's OpenAI-compatible Responses API (`bedrock`, the one
+# AWS recommends; Mantle's `/v1/responses` is its compatibility path, left out). `region` names the AWS region; the
+# Root signs every request with the owner's AWS credential (`keys set <id> --kind aws`), or with a `command` that
+# prints AWS `credential_process` JSON. Neither endpoint serves a models list to these clients, so there is no free
+# route. No official Bedrock price was read: every model row is disabled until the charter prices it. "Regional
+# endpoints carry a 10 percent pricing premium over global endpoints" (Anthropic's Bedrock guide), and the host is
+# the region the `region` param names, so Mantle's factor applies whenever a catalog price does.
+[providers.bedrock-mantle]
+display = "Amazon Bedrock (Claude)"
+kind = "cloud"
+params = ["region"]
+host = "bedrock-mantle.{region}.api.aws:443"
+base_path = ""
+auth = ["aws_sigv4", "command"]
+sigv4_service = "bedrock-mantle"
+dialect = "bedrock-mantle"
+default_model = "anthropic.claude-sonnet-5-5"
+geo = { regional_endpoint = "1.10" }
+tos = "allowed"
+routes = [
+  { method = "POST", path = "anthropic/v1/messages", api = "messages", dialect = "bedrock-mantle", meter = "billed" },
+]
+source_url = "https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock"
+verified_date = "2026-11-10"
+
+[providers.bedrock]
+display = "Amazon Bedrock (OpenAI models)"
+kind = "cloud"
+params = ["region"]
+host = "bedrock-runtime.{region}.amazonaws.com:443"
+base_path = ""
+auth = ["aws_sigv4", "command"]
+sigv4_service = "bedrock"
+dialect = "bedrock-openai"
+default_model = "global.openai.gpt-6.1-sol"
+tos = "allowed"
+routes = [
+  { method = "POST", path = "openai/v1/responses", api = "responses", dialect = "bedrock-openai", meter = "billed" },
+]
+source_url = "https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-mantle.html"
+verified_date = "2026-11-10"
+
+# ── models: deepseek ───────────────────────────────────────────────────────────────────────────────────
+
+[models."deepseek/deepseek-flash"]
+served_as = "DeepSeek-V4.1-Flash-1017"
+status = "current"
+context = 1_000_000
+max_out = 393_216
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages", "responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "live"
+source_url = "https://api-docs.deepseek.com/quick_start/pricing/"
+verified_date = "2026-11-10"
+[models."deepseek/deepseek-flash".price]
+schedule = "deepseek"
+reasoning = "output"
+[models."deepseek/deepseek-flash".price.windows.peak]
+input = "0.30"
+cached_input = "0.006"
+output = "1.20"
+[models."deepseek/deepseek-flash".price.windows.offpeak]
+input = "0.15"
+cached_input = "0.003"
+output = "0.60"
+
+[models."deepseek/deepseek-v4-pro"]
+served_as = "DeepSeek-V4-Pro-0813"
+status = "current"
+context = 1_000_000
+max_out = 393_216
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages", "responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "live"
+source_url = "https://api-docs.deepseek.com/quick_start/pricing/"
+verified_date = "2026-11-10"
+[models."deepseek/deepseek-v4-pro".price]
+schedule = "deepseek"
+reasoning = "output"
+[models."deepseek/deepseek-v4-pro".price.windows.peak]
+input = "1.32"
+cached_input = "0.044"
+output = "3.96"
+[models."deepseek/deepseek-v4-pro".price.windows.offpeak]
+input = "0.66"
+cached_input = "0.022"
+output = "1.98"
+
+# ── models: anthropic ──────────────────────────────────────────────────────────────────────────────────
+
+# legacy since Claude Fable 5.2's release (2026-11-09; no row for it yet), still available
+[models."anthropic/claude-fable-5-1"]
+status = "legacy"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/models/fable-5-1/overview"
+verified_date = "2026-11-10"
+[models."anthropic/claude-fable-5-1".price]
+reasoning = "output"
+input = "10.00"
+cached_input = "0.25"
+cache_write = { 5m = "12.50", 1h = "20.00" }
+output = "50.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+[models."anthropic/claude-mythos-5-1"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "limited availability: Anthropic's verification programs only"
+[models."anthropic/claude-mythos-5-1".price]
+reasoning = "output"
+input = "10.00"
+cached_input = "0.25"
+cache_write = { 5m = "12.50", 1h = "20.00" }
+output = "50.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+# max_out: the documented maximum is 128,000 (v0.5.6's providers.rs had 131,072); Fast mode 8/40 = x2, GA 2026-10-15
+[models."anthropic/claude-opus-5-5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/models/opus-5-5/overview"
+verified_date = "2026-11-10"
+[models."anthropic/claude-opus-5-5".price]
+reasoning = "output"
+input = "4.00"
+cached_input = "0.20"
+cache_write = { 5m = "5.00", 1h = "8.00" }
+output = "20.00"
+multipliers = { "inference_geo:us" = "1.10", "speed:fast" = "2.00" }
+
+[models."anthropic/claude-sonnet-5-5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/models/sonnet-5-5/overview"
+verified_date = "2026-11-10"
+[models."anthropic/claude-sonnet-5-5".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.10"
+cache_write = { 5m = "2.50", 1h = "4.00" }
+output = "10.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+# > 100,000 prompt tokens (cache reads and writes included) reprices the whole request
+[models."anthropic/claude-haiku-5-5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/models/haiku-5-5/overview"
+verified_date = "2026-11-10"
+[models."anthropic/claude-haiku-5-5".price]
+reasoning = "output"
+input = "0.10"
+cached_input = "0.01"
+cache_write = { 5m = "0.125", 1h = "0.20" }
+output = "0.50"
+multipliers = { "inference_geo:us" = "1.10" }
+[[models."anthropic/claude-haiku-5-5".price.tiers]]
+above_prompt_tokens = 100_000
+measure = "total_prompt"
+whole_request = true
+input = "0.50"
+cached_input = "0.05"
+cache_write = { 5m = "0.625", 1h = "1.00" }
+output = "2.50"
+
+[models."anthropic/claude-fable-5"]
+status = "legacy"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+[models."anthropic/claude-fable-5".price]
+reasoning = "output"
+input = "10.00"
+cached_input = "1.00"
+cache_write = { 5m = "12.50", 1h = "20.00" }
+output = "50.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+[models."anthropic/claude-mythos-5"]
+status = "legacy"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "limited availability: Anthropic's verification programs only"
+[models."anthropic/claude-mythos-5".price]
+reasoning = "output"
+input = "10.00"
+cached_input = "1.00"
+cache_write = { 5m = "12.50", 1h = "20.00" }
+output = "50.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+[models."anthropic/claude-opus-5"]
+status = "legacy"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+[models."anthropic/claude-opus-5".price]
+reasoning = "output"
+input = "5.00"
+cached_input = "0.50"
+cache_write = { 5m = "6.25", 1h = "10.00" }
+output = "25.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+[models."anthropic/claude-sonnet-5"]
+status = "legacy"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+[models."anthropic/claude-sonnet-5".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.20"
+cache_write = { 5m = "2.50", 1h = "4.00" }
+output = "10.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+# Fast mode on Opus 4.8 ends 2026-11-30: not priced, so `speed: fast` is refused
+[models."anthropic/claude-opus-4-8"]
+status = "legacy"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+[models."anthropic/claude-opus-4-8".price]
+reasoning = "output"
+input = "5.00"
+cached_input = "0.50"
+cache_write = { 5m = "6.25", 1h = "10.00" }
+output = "25.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+[models."anthropic/claude-opus-4-7"]
+status = "legacy"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 2048
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+[models."anthropic/claude-opus-4-7".price]
+reasoning = "output"
+input = "5.00"
+cached_input = "0.50"
+cache_write = { 5m = "6.25", 1h = "10.00" }
+output = "25.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+[models."anthropic/claude-opus-4-6"]
+status = "legacy"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 4096
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+[models."anthropic/claude-opus-4-6".price]
+reasoning = "output"
+input = "5.00"
+cached_input = "0.50"
+cache_write = { 5m = "6.25", 1h = "10.00" }
+output = "25.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+[models."anthropic/claude-sonnet-4-6"]
+status = "legacy"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+verified_date = "2026-11-10"
+[models."anthropic/claude-sonnet-4-6".price]
+reasoning = "output"
+input = "3.00"
+cached_input = "0.30"
+cache_write = { 5m = "3.75", 1h = "6.00" }
+output = "15.00"
+multipliers = { "inference_geo:us" = "1.10" }
+
+# retires not sooner than 2026-11-24; "Max output: 64K tokens" (its model page, models/opus-4-5/overview)
+[models."anthropic/claude-opus-4-5"]
+served_as = "claude-opus-4-5-20251101"
+status = "legacy"
+context = 200_000
+max_out = 64_000
+default_max_tokens = 16_384
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+caching = "anthropic"
+min_cache_tokens = 4096
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/model-deprecations"
+verified_date = "2026-11-10"
+[models."anthropic/claude-opus-4-5".price]
+reasoning = "output"
+input = "5.00"
+cached_input = "0.50"
+cache_write = { 5m = "6.25", 1h = "10.00" }
+output = "25.00"
+
+# its 'not sooner than 2026-10-15' retirement date has passed; still active; "Max output: 64K tokens" (its model page)
+[models."anthropic/claude-haiku-4-5"]
+served_as = "claude-haiku-4-5-20251001"
+status = "legacy"
+context = 200_000
+max_out = 64_000
+default_max_tokens = 16_384
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+caching = "anthropic"
+min_cache_tokens = 4096
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/model-deprecations"
+verified_date = "2026-11-10"
+[models."anthropic/claude-haiku-4-5".price]
+reasoning = "output"
+input = "1.00"
+cached_input = "0.10"
+cache_write = { 5m = "1.25", 1h = "2.00" }
+output = "5.00"
+
+# retires 2026-11-30 (replacement claude-sonnet-5-5); "Max output: 64K tokens" (its model page)
+[models."anthropic/claude-sonnet-4-5"]
+served_as = "claude-sonnet-4-5-20250929"
+status = "deprecated"
+context = 200_000
+max_out = 64_000
+default_max_tokens = 16_384
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+caching = "anthropic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/about-claude/model-deprecations"
+verified_date = "2026-11-10"
+[models."anthropic/claude-sonnet-4-5".price]
+reasoning = "output"
+input = "3.00"
+cached_input = "0.30"
+cache_write = { 5m = "3.75", 1h = "6.00" }
+output = "15.00"
+
+# ── models: openai ─────────────────────────────────────────────────────────────────────────────────────
+
+# default effort undocumented: INIT always sends one (medium)
+[models."openai/gpt-6-astra"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-6-astra"
+verified_date = "2026-11-10"
+[models."openai/gpt-6-astra".price]
+reasoning = "output"
+input = "10.00"
+cached_input = "1.00"
+cache_write = { 30m = "12.50", 12h = "25.00" }
+output = "50.00"
+multipliers = { "service_tier:flex" = "0.50" }
+[[models."openai/gpt-6-astra".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "20.00"
+cached_input = "2.00"
+cache_write = { 30m = "25.00", 12h = "50.00" }
+output = "75.00"
+
+# live-qualified on v0.5.2 (2026-10-29, build/status/qualify/openai-gpt-6.1-sol-v0.5.2.json) and again on v0.5.4
+# (2026-10-30, openai-gpt-6.1-sol-v0.5.4.json); not re-run on v0.6.0 (no OpenAI key at release time), so `fixture`:
+# /model shows it as "not live-tested".
+[models."openai/gpt-6.1-sol"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+reasoning_context = "all_turns"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-6.1-sol"
+verified_date = "2026-11-10"
+[models."openai/gpt-6.1-sol".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.10"
+cache_write = { 30m = "2.50", 12h = "5.00" }
+output = "10.00"
+multipliers = { "service_tier:flex" = "0.50" }
+[[models."openai/gpt-6.1-sol".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "4.00"
+cached_input = "0.20"
+cache_write = { 30m = "5.00", 12h = "10.00" }
+output = "15.00"
+
+# new 2026-10-26
+[models."openai/gpt-6.1-terra"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+verified_date = "2026-11-10"
+[models."openai/gpt-6.1-terra".price]
+reasoning = "output"
+input = "1.00"
+cached_input = "0.05"
+cache_write = { 30m = "1.25", 12h = "2.50" }
+output = "5.00"
+multipliers = { "service_tier:flex" = "0.50" }
+[[models."openai/gpt-6.1-terra".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "2.00"
+cached_input = "0.10"
+cache_write = { 30m = "2.50", 12h = "5.00" }
+output = "7.50"
+
+[models."openai/gpt-6-sol"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-6-sol"
+verified_date = "2026-11-10"
+[models."openai/gpt-6-sol".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.20"
+cache_write = { 30m = "2.50", 12h = "5.00" }
+output = "10.00"
+multipliers = { "service_tier:flex" = "0.50" }
+[[models."openai/gpt-6-sol".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "4.00"
+cached_input = "0.40"
+cache_write = { 30m = "5.00", 12h = "10.00" }
+output = "15.00"
+
+[models."openai/gpt-6-luna"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-6-luna"
+verified_date = "2026-11-10"
+[models."openai/gpt-6-luna".price]
+reasoning = "output"
+input = "0.10"
+cached_input = "0.01"
+cache_write = { 30m = "0.125", 12h = "0.25" }
+output = "0.50"
+multipliers = { "service_tier:flex" = "0.50" }
+[[models."openai/gpt-6-luna".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "0.20"
+cached_input = "0.02"
+cache_write = { 30m = "0.25", 12h = "0.50" }
+output = "0.75"
+
+# "GPT-5.6 Sol’s promotional pricing is available until November 30, 2026" (pricing page, 2026-11-10); no later
+# price stated, so the row is unpriced (refused) after it
+[models."openai/gpt-5.6-sol"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+reasoning_context = "all_turns"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/pricing"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.6-sol".price]
+reasoning = "output"
+input = "4.00"
+cached_input = "0.40"
+cache_write = { 30m = "5.00", 12h = "10.00" }
+output = "20.00"
+multipliers = { "service_tier:flex" = "0.50" }
+# "available until November 30, 2026" does not say whether the 30th is included or in which time zone: the last day
+# priced here is the 29th (the Root ends a promotion after 23:59:59 at UTC+14), so no reading of it is under-counted.
+valid_until = "2026-11-29"
+[[models."openai/gpt-5.6-sol".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "8.00"
+cached_input = "0.80"
+cache_write = { 30m = "10.00", 12h = "20.00" }
+output = "30.00"
+
+[models."openai/gpt-5.6-terra"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+reasoning_context = "all_turns"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.6-terra"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.6-terra".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.20"
+cache_write = { 30m = "2.50", 12h = "5.00" }
+output = "12.00"
+multipliers = { "service_tier:flex" = "0.50" }
+[[models."openai/gpt-5.6-terra".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "4.00"
+cached_input = "0.40"
+cache_write = { 30m = "5.00", 12h = "10.00" }
+output = "18.00"
+
+[models."openai/gpt-5.6-luna"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+reasoning_context = "all_turns"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.6-luna"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.6-luna".price]
+reasoning = "output"
+input = "0.20"
+cached_input = "0.02"
+cache_write = { 30m = "0.25", 12h = "0.50" }
+output = "1.20"
+multipliers = { "service_tier:flex" = "0.50" }
+[[models."openai/gpt-5.6-luna".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "0.40"
+cached_input = "0.04"
+cache_write = { 30m = "0.50", 12h = "1.00" }
+output = "1.80"
+
+[models."openai/gpt-5.6-cyber"]
+status = "current"
+context = 272_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+reasoning_context = "all_turns"
+replay = "recommended"
+edit_rule = "closed_round"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.6-cyber"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "trusted access only (OpenAI's Daybreak program approval)"
+[models."openai/gpt-5.6-cyber".price]
+reasoning = "output"
+input = "12.50"
+cached_input = "1.25"
+cache_write = { 30m = "15.625", 12h = "31.25" }
+output = "75.00"
+
+[models."openai/gpt-6-rosalind"]
+status = "current"
+context = 128_000
+ctx_known = false
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "closed_round"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/pricing"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "trusted access only (approved research); no public model page, so context, output and effort are unknown"
+[models."openai/gpt-6-rosalind".price]
+reasoning = "output"
+input = "15.00"
+cached_input = "1.50"
+cache_write = { 30m = "18.75", 12h = "37.50" }
+output = "75.00"
+[[models."openai/gpt-6-rosalind".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "30.00"
+cached_input = "3.00"
+cache_write = { 30m = "37.50", 12h = "75.00" }
+output = "112.50"
+
+# cache retention 24h only, no write charge
+[models."openai/gpt-5.5"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.5"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.5".price]
+reasoning = "output"
+input = "5.00"
+cached_input = "0.50"
+output = "30.00"
+multipliers = { "service_tier:flex" = "0.50" }
+[[models."openai/gpt-5.5".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "10.00"
+cached_input = "1.00"
+output = "45.00"
+
+# no cache-read price: cached tokens bill at input. Flex is not priced (refused): the pricing page gives Flex only for
+# the short tier (15 / 90) and "-" for the > 272K tier, and a multiplier cannot be limited to one tier
+[models."openai/gpt-5.5-pro"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "high"
+caching = "none"
+min_cache_tokens = 1024
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.5-pro"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.5-pro".price]
+reasoning = "output"
+input = "30.00"
+cached_input = "30.00"
+output = "180.00"
+[[models."openai/gpt-5.5-pro".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "60.00"
+cached_input = "60.00"
+output = "270.00"
+
+# Flex lists cached 0.13 (not half of 0.25), so service_tier flex is left unpriced
+[models."openai/gpt-5.4"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.4"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.4".price]
+reasoning = "output"
+input = "2.50"
+cached_input = "0.25"
+output = "15.00"
+[[models."openai/gpt-5.4".price.tiers]]
+above_prompt_tokens = 272_000
+measure = "total_prompt"
+whole_request = true
+input = "5.00"
+cached_input = "0.50"
+output = "22.50"
+
+[models."openai/gpt-5.4-mini"]
+status = "current"
+context = 272_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.4-mini"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.4-mini".price]
+reasoning = "output"
+input = "0.75"
+cached_input = "0.075"
+output = "4.50"
+multipliers = { "service_tier:flex" = "0.50" }
+
+# shutdown 2027-04-01 (replacement gpt-6-luna)
+[models."openai/gpt-5.4-nano"]
+status = "deprecated"
+context = 272_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.4-nano"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.4-nano".price]
+reasoning = "output"
+input = "0.20"
+cached_input = "0.02"
+output = "1.25"
+multipliers = { "service_tier:flex" = "0.50" }
+
+# shutdown 2027-04-01 (replacement gpt-6-sol); default effort not stated
+[models."openai/gpt-5.3-codex"]
+status = "deprecated"
+context = 272_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.3-codex"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.3-codex".price]
+reasoning = "output"
+input = "1.75"
+cached_input = "0.175"
+output = "14.00"
+
+[models."openai/gpt-5.2"]
+status = "legacy"
+context = 272_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.2"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.2".price]
+reasoning = "output"
+input = "1.75"
+cached_input = "0.175"
+output = "14.00"
+multipliers = { "service_tier:flex" = "0.50" }
+
+# shutdown 2027-04-01 (replacement gpt-6-sol)
+[models."openai/gpt-5.1"]
+status = "deprecated"
+context = 272_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.1"
+verified_date = "2026-11-10"
+[models."openai/gpt-5.1".price]
+reasoning = "output"
+input = "1.25"
+cached_input = "0.125"
+output = "10.00"
+multipliers = { "service_tier:flex" = "0.50" }
+
+# shutdown 2026-12-11 (replacement gpt-5.6-terra); effort values not listed
+[models."openai/gpt-5-mini"]
+status = "deprecated"
+context = 272_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "closed_round"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://developers.openai.com/api/docs/models/gpt-5-mini"
+verified_date = "2026-11-10"
+[models."openai/gpt-5-mini".price]
+reasoning = "output"
+input = "0.25"
+cached_input = "0.025"
+output = "2.00"
+multipliers = { "service_tier:flex" = "0.50" }
+
+# ── models: openai-chatgpt ─────────────────────────────────────────────────────────────────────────────
+
+# the plan's model list is per account (GET v1/models -> models[].slug); gpt-6.1-sol is the one in OpenAI's examples
+[models."openai-chatgpt/gpt-6.1-sol"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "plan"
+shadow_price = "openai/gpt-6.1-sol"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference"
+verified_date = "2026-11-10"
+
+# ── models: google ─────────────────────────────────────────────────────────────────────────────────────
+
+# "through November 30, 2026", then doubled "starting December 1, 2026" (no time zone stated)
+[models."google/gemini-4-argon"]
+status = "current"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "gemini_implicit"
+min_cache_tokens = 4096
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-4-argon"
+verified_date = "2026-11-10"
+[models."google/gemini-4-argon".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.10"
+output = "10.00"
+[[models."google/gemini-4-argon".price.changes]]
+effective = "2026-12-01"
+input = "4.00"
+cached_input = "0.20"
+output = "20.00"
+
+# Google's pick for coding and agents; never send thinkingLevel minimal (400)
+[models."google/gemini-3.8-flash"]
+status = "current"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "gemini_implicit"
+min_cache_tokens = 4096
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash"
+verified_date = "2026-11-10"
+[models."google/gemini-3.8-flash".price]
+reasoning = "output"
+input = "0.75"
+cached_input = "0.075"
+output = "3.75"
+[[models."google/gemini-3.8-flash".price.changes]]
+effective = "2027-01-01"
+input = "1.50"
+cached_input = "0.15"
+output = "7.50"
+
+[models."google/gemini-3.6-flash"]
+status = "current"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "gemini_implicit"
+min_cache_tokens = 4096
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-3.6-flash"
+verified_date = "2026-11-10"
+[models."google/gemini-3.6-flash".price]
+reasoning = "output"
+input = "0.75"
+cached_input = "0.075"
+output = "3.75"
+[[models."google/gemini-3.6-flash".price.changes]]
+effective = "2027-01-01"
+input = "1.50"
+cached_input = "0.15"
+output = "7.50"
+
+# vendor default thinkingLevel is minimal
+[models."google/gemini-3.5-flash-lite"]
+status = "current"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "low"
+caching = "gemini_implicit"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite"
+verified_date = "2026-11-10"
+[models."google/gemini-3.5-flash-lite".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.03"
+output = "2.50"
+
+# text and image input 0.25 (audio 0.50: not sent); shutdown "May 7, 2027" on the deprecations page, an "earliest
+# possible date" (no deprecation announced; replacement gemini-3.5-flash-lite)
+[models."google/gemini-3.1-flash-lite"]
+status = "current"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "low"
+caching = "gemini_implicit"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite"
+verified_date = "2026-11-10"
+[models."google/gemini-3.1-flash-lite".price]
+reasoning = "output"
+input = "0.25"
+cached_input = "0.025"
+output = "1.50"
+
+# "prompts > 200k tokens": whole request and cached tokens counted (the page does not say; the dearer reading)
+[models."google/gemini-3.1-pro-preview"]
+status = "preview"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "high"
+caching = "gemini_implicit"
+min_cache_tokens = 4096
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview"
+verified_date = "2026-11-10"
+[models."google/gemini-3.1-pro-preview".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.20"
+output = "12.00"
+[[models."google/gemini-3.1-pro-preview".price.tiers]]
+above_prompt_tokens = 200_000
+measure = "total_prompt"
+whole_request = true
+input = "4.00"
+cached_input = "0.40"
+output = "18.00"
+
+[models."google/gemini-3.1-pro-preview-customtools"]
+status = "preview"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "high"
+caching = "gemini_implicit"
+min_cache_tokens = 4096
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview"
+verified_date = "2026-11-10"
+[models."google/gemini-3.1-pro-preview-customtools".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.20"
+output = "12.00"
+[[models."google/gemini-3.1-pro-preview-customtools".price.tiers]]
+above_prompt_tokens = 200_000
+measure = "total_prompt"
+whole_request = true
+input = "4.00"
+cached_input = "0.40"
+output = "18.00"
+
+[models."google/gemini-3-flash-preview"]
+status = "preview"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "high"
+caching = "gemini_implicit"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-3-flash-preview"
+verified_date = "2026-11-10"
+[models."google/gemini-3-flash-preview".price]
+reasoning = "output"
+input = "0.50"
+cached_input = "0.05"
+output = "3.00"
+
+# deprecated, access limited to past users; thinkingLevel errors (budget only). "Effective December 1, 2026, all API
+# requests to `gemini-2.5-pro` will automatically route to `gemini-3.8-flash` and be billed at Gemini 3.8 Flash rates"
+# (deprecations and pricing pages, 2026-11-10): the two dated changes below are those rates (0.75 / 0.075 / 3.75
+# through 2026-12-31, 1.50 / 0.15 / 7.50 from 2027-01-01; no long-context tier). No time zone is stated: the Root
+# applies a decrease from the date's last instant and an increase from its first, so no date is under-counted.
+[models."google/gemini-2.5-pro"]
+status = "deprecated"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+caching = "gemini_implicit"
+min_cache_tokens = 2048
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-2.5-pro"
+verified_date = "2026-11-10"
+[models."google/gemini-2.5-pro".price]
+reasoning = "output"
+input = "1.25"
+cached_input = "0.125"
+output = "10.00"
+[[models."google/gemini-2.5-pro".price.tiers]]
+above_prompt_tokens = 200_000
+measure = "total_prompt"
+whole_request = true
+input = "2.50"
+cached_input = "0.25"
+output = "15.00"
+[[models."google/gemini-2.5-pro".price.changes]]
+effective = "2026-12-01"
+input = "0.75"
+cached_input = "0.075"
+output = "3.75"
+tiers = []
+[[models."google/gemini-2.5-pro".price.changes]]
+effective = "2027-01-01"
+input = "1.50"
+cached_input = "0.15"
+output = "7.50"
+
+# deprecated; from 2026-12-01 its requests "automatically route to `gemini-3.5-flash-lite` and be billed at Gemini 3.5
+# Flash-Lite rates" (0.30 / 0.03 / 2.50, the same as this row)
+[models."google/gemini-2.5-flash"]
+status = "deprecated"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+caching = "gemini_implicit"
+min_cache_tokens = 2048
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/models/gemini-2.5-flash"
+verified_date = "2026-11-10"
+[models."google/gemini-2.5-flash".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.03"
+output = "2.50"
+
+[models."google/gemini-2.5-flash-lite"]
+status = "legacy"
+context = 1_048_576
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+caching = "gemini_implicit"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/pricing"
+verified_date = "2026-11-10"
+[models."google/gemini-2.5-flash-lite".price]
+reasoning = "output"
+input = "0.10"
+cached_input = "0.01"
+output = "0.40"
+
+[models."google/gemini-omni-1.1-flash"]
+status = "current"
+context = 131_072
+max_out = 65_536
+default_max_tokens = 16_384
+apis = ["gemini_generate"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "mandatory"
+edit_rule = "closed_round"
+caching = "gemini_implicit"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://ai.google.dev/gemini-api/docs/pricing"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "a video-output model (limits only on the family page models/gemini-omni-flash); from 2026-12-03 its requests route to gemini-omni-1.2-flash, which has no row"
+[models."google/gemini-omni-1.1-flash".price]
+reasoning = "output"
+input = "1.50"
+cached_input = "1.50"
+output = "9.00"
+
+# ── models: xai ────────────────────────────────────────────────────────────────────────────────────────
+
+# max output not stated by xAI (16,384 is the PV-02 floor); >= 200K prompt tokens reprices the whole request
+[models."xai/grok-4.7"]
+status = "current"
+context = 500_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.x.ai/docs/models/grok-4.7"
+verified_date = "2026-11-10"
+[models."xai/grok-4.7".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.50"
+output = "6.00"
+[[models."xai/grok-4.7".price.tiers]]
+above_prompt_tokens = 199_999
+measure = "total_prompt"
+whole_request = true
+input = "4.00"
+cached_input = "1.00"
+output = "12.00"
+
+[models."xai/grok-4.6"]
+status = "current"
+context = 500_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.x.ai/docs/models/grok-4.6"
+verified_date = "2026-11-10"
+[models."xai/grok-4.6".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.50"
+output = "6.00"
+[[models."xai/grok-4.6".price.tiers]]
+above_prompt_tokens = 199_999
+measure = "total_prompt"
+whole_request = true
+input = "4.00"
+cached_input = "1.00"
+output = "12.00"
+
+# the reasoning guide says xhigh is handled as high; the model page lists xhigh (not offered)
+[models."xai/grok-4.5"]
+status = "current"
+context = 500_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.x.ai/docs/models/grok-4.5"
+verified_date = "2026-11-10"
+[models."xai/grok-4.5".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.30"
+output = "6.00"
+[[models."xai/grok-4.5".price.tiers]]
+above_prompt_tokens = 199_999
+measure = "total_prompt"
+whole_request = true
+input = "4.00"
+cached_input = "0.60"
+output = "12.00"
+
+[models."xai/grok-4.3"]
+status = "current"
+context = 1_000_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+default_effort = "low"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.x.ai/docs/models/grok-4.3"
+verified_date = "2026-11-10"
+[models."xai/grok-4.3".price]
+reasoning = "output"
+input = "1.25"
+cached_input = "0.20"
+output = "2.50"
+[[models."xai/grok-4.3".price.tiers]]
+above_prompt_tokens = 199_999
+measure = "total_prompt"
+whole_request = true
+input = "2.50"
+cached_input = "0.40"
+output = "5.00"
+
+[models."xai/grok-4.20-0309-reasoning"]
+status = "current"
+context = 1_000_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "closed_round"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.x.ai/docs/models/grok-4.20-0309-reasoning"
+verified_date = "2026-11-10"
+[models."xai/grok-4.20-0309-reasoning".price]
+reasoning = "output"
+input = "1.25"
+cached_input = "0.20"
+output = "2.50"
+[[models."xai/grok-4.20-0309-reasoning".price.tiers]]
+above_prompt_tokens = 199_999
+measure = "total_prompt"
+whole_request = true
+input = "2.50"
+cached_input = "0.40"
+output = "5.00"
+
+[models."xai/grok-4.20-0309-non-reasoning"]
+status = "current"
+context = 1_000_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "none"
+replay = "none"
+edit_rule = "closed_round"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.x.ai/docs/models/grok-4.20-0309-non-reasoning"
+verified_date = "2026-11-10"
+[models."xai/grok-4.20-0309-non-reasoning".price]
+reasoning = "output"
+input = "1.25"
+cached_input = "0.20"
+output = "2.50"
+[[models."xai/grok-4.20-0309-non-reasoning".price.tiers]]
+above_prompt_tokens = 199_999
+measure = "total_prompt"
+whole_request = true
+input = "2.50"
+cached_input = "0.40"
+output = "5.00"
+
+[models."xai/grok-4.20-multi-agent-0309"]
+status = "current"
+context = 1_000_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "closed_round"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.x.ai/docs/models/grok-4.20-multi-agent-0309"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "xAI runs 4 or 16 agents server-side (effort sets the count): an agent loop outside INIT's body"
+[models."xai/grok-4.20-multi-agent-0309".price]
+reasoning = "output"
+input = "1.25"
+cached_input = "0.20"
+output = "2.50"
+[[models."xai/grok-4.20-multi-agent-0309".price.tiers]]
+above_prompt_tokens = 199_999
+measure = "total_prompt"
+whole_request = true
+input = "2.50"
+cached_input = "0.40"
+output = "5.00"
+
+# xAI's coding model
+[models."xai/grok-build-0.1"]
+status = "current"
+context = 256_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "closed_round"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.x.ai/docs/models/grok-build-0.1"
+verified_date = "2026-11-10"
+[models."xai/grok-build-0.1".price]
+reasoning = "output"
+input = "1.00"
+cached_input = "0.20"
+output = "2.00"
+[[models."xai/grok-build-0.1".price.tiers]]
+above_prompt_tokens = 199_999
+measure = "total_prompt"
+whole_request = true
+input = "2.00"
+cached_input = "0.40"
+output = "4.00"
+
+# ── models: moonshot ───────────────────────────────────────────────────────────────────────────────────
+
+# new flagship (Oct 2026); max_completion_tokens default 131,072 (max 1,048,576)
+[models."moonshot/kimi-k3.1-pro"]
+status = "current"
+context = 1_048_576
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "max"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.kimi.ai/docs/pricing/chat"
+verified_date = "2026-11-10"
+[models."moonshot/kimi-k3.1-pro".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.20"
+cache_write = { 5m = "2.00", 1h = "4.00" }
+output = "10.00"
+
+[models."moonshot/kimi-k3.1-pro-highspeed"]
+status = "current"
+context = 1_048_576
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "max"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.kimi.ai/docs/pricing/chat"
+verified_date = "2026-11-10"
+[models."moonshot/kimi-k3.1-pro-highspeed".price]
+reasoning = "output"
+input = "4.00"
+cached_input = "0.20"
+cache_write = { 5m = "4.00", 1h = "8.00" }
+output = "20.00"
+
+# previous-generation flagship
+[models."moonshot/kimi-k3"]
+status = "current"
+context = 1_048_576
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "max"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.kimi.ai/docs/pricing/chat"
+verified_date = "2026-11-10"
+[models."moonshot/kimi-k3".price]
+reasoning = "output"
+input = "3.00"
+cached_input = "0.30"
+cache_write = { 5m = "3.00", 1h = "6.00" }
+output = "15.00"
+
+# closed to new users 2026-10-31; all K2 models retire by the end of December 2026
+[models."moonshot/kimi-k2.7-code"]
+status = "deprecated"
+context = 262_144
+max_out = 32_768
+default_max_tokens = 32_768
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.kimi.ai/docs/pricing/chat"
+verified_date = "2026-11-10"
+[models."moonshot/kimi-k2.7-code".price]
+reasoning = "output"
+input = "0.95"
+cached_input = "0.19"
+output = "4.00"
+
+[models."moonshot/kimi-k2.7-code-highspeed"]
+status = "deprecated"
+context = 262_144
+max_out = 32_768
+default_max_tokens = 32_768
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.kimi.ai/docs/pricing/chat"
+verified_date = "2026-11-10"
+[models."moonshot/kimi-k2.7-code-highspeed".price]
+reasoning = "output"
+input = "1.90"
+cached_input = "0.38"
+output = "8.00"
+
+[models."moonshot/kimi-k2.6"]
+status = "deprecated"
+context = 262_144
+max_out = 32_768
+default_max_tokens = 32_768
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.kimi.ai/docs/pricing/chat"
+verified_date = "2026-11-10"
+[models."moonshot/kimi-k2.6".price]
+reasoning = "output"
+input = "0.95"
+cached_input = "0.16"
+output = "4.00"
+
+# ── models: zai ────────────────────────────────────────────────────────────────────────────────────────
+
+# thinking cannot be disabled; cached-input storage 'limited-time free' (no end date)
+[models."zai/glm-5.3"]
+status = "current"
+context = 1_000_000
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "max"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.z.ai/guides/llm/glm-5.3"
+verified_date = "2026-11-10"
+[models."zai/glm-5.3".price]
+reasoning = "output"
+input = "1.40"
+cached_input = "0.26"
+output = "4.40"
+
+[models."zai/glm-5.3-flashx"]
+status = "current"
+context = 1_000_000
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "max"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.z.ai/guides/overview/pricing"
+verified_date = "2026-11-10"
+[models."zai/glm-5.3-flashx".price]
+reasoning = "output"
+input = "0.37"
+cached_input = "0.075"
+output = "1.25"
+
+[models."zai/glm-5.3-flash"]
+status = "current"
+context = 1_000_000
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "max"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.z.ai/guides/overview/pricing"
+verified_date = "2026-11-10"
+[models."zai/glm-5.3-flash".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.03"
+output = "0.50"
+
+# legal-workflow variant
+[models."zai/glm-5.3-flashx-legal"]
+status = "current"
+context = 1_000_000
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "max"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.z.ai/guides/overview/pricing"
+verified_date = "2026-11-10"
+[models."zai/glm-5.3-flashx-legal".price]
+reasoning = "output"
+input = "0.37"
+cached_input = "0.075"
+output = "1.25"
+
+[models."zai/glm-5.2"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.z.ai/guides/overview/pricing"
+verified_date = "2026-11-10"
+[models."zai/glm-5.2".price]
+reasoning = "output"
+input = "1.40"
+cached_input = "0.26"
+output = "4.40"
+
+[models."zai/glm-5.1"]
+status = "current"
+context = 200_000
+max_out = 128_000
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.z.ai/guides/overview/pricing"
+verified_date = "2026-11-10"
+[models."zai/glm-5.1".price]
+reasoning = "output"
+input = "1.40"
+cached_input = "0.26"
+output = "4.40"
+
+[models."zai/glm-5"]
+status = "current"
+context = 200_000
+max_out = 128_000
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.z.ai/guides/overview/pricing"
+verified_date = "2026-11-10"
+[models."zai/glm-5".price]
+reasoning = "output"
+input = "1.00"
+cached_input = "0.20"
+output = "3.20"
+
+[models."zai/glm-4.7"]
+status = "legacy"
+context = 200_000
+max_out = 128_000
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.z.ai/guides/overview/pricing"
+verified_date = "2026-11-10"
+[models."zai/glm-4.7".price]
+reasoning = "output"
+input = "0.60"
+cached_input = "0.11"
+output = "2.20"
+
+[models."zai/glm-4.6"]
+status = "legacy"
+context = 200_000
+max_out = 128_000
+default_max_tokens = 65_536
+apis = ["chat_completions", "messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.z.ai/guides/overview/pricing"
+verified_date = "2026-11-10"
+[models."zai/glm-4.6".price]
+reasoning = "output"
+input = "0.60"
+cached_input = "0.11"
+output = "2.20"
+
+# ── models: minimax ────────────────────────────────────────────────────────────────────────────────────
+
+# thinking off by default on the Anthropic route (send adaptive); "> 512k input tokens": whole request assumed. The
+# pricing page shows 0.30 / 0.06 / 1.20 (0.60 / 0.12 / 2.40 above 512k) under "Permanent 50% off" beside struck-through
+# list prices and states no end date: a promotion without an end date is not priced, so the row carries the list price
+[models."minimax/MiniMax-M3"]
+status = "current"
+context = 1_000_000
+max_out = 524_288
+default_max_tokens = 65_536
+apis = ["messages", "chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "closed_round"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.minimax.io/docs/guides/pricing"
+verified_date = "2026-11-10"
+[models."minimax/MiniMax-M3".price]
+reasoning = "output"
+input = "0.60"
+cached_input = "0.12"
+output = "2.40"
+multipliers = { "service_tier:priority" = "1.50" }
+[[models."minimax/MiniMax-M3".price.tiers]]
+above_prompt_tokens = 512_000
+measure = "total_prompt"
+whole_request = true
+input = "1.20"
+cached_input = "0.24"
+output = "4.80"
+
+# latest M-series (2026-10-19); thinking cannot be disabled; service_tier not accepted
+[models."minimax/MiniMax-M3.1-Flash"]
+status = "current"
+context = 1_000_000
+max_out = 524_288
+default_max_tokens = 65_536
+apis = ["messages", "chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "max"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.minimax.io/docs/guides/pricing"
+verified_date = "2026-11-10"
+[models."minimax/MiniMax-M3.1-Flash".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.015"
+output = "0.60"
+
+# ── models: alibaba ────────────────────────────────────────────────────────────────────────────────────
+
+# implicit-cache read 0.25 (INIT sends no explicit cache markers); preserve_thinking is on by default
+[models."alibaba/qwen3.8-max"]
+status = "current"
+context = 983_616
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "xhigh", xhigh = "xhigh", max = "xhigh" }
+default_effort = "xhigh"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://www.alibabacloud.com/help/en/model-studio/qwen3-8-max"
+verified_date = "2026-11-10"
+[models."alibaba/qwen3.8-max".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.25"
+output = "6.00"
+
+[models."alibaba/qwen3.8-flash"]
+status = "current"
+context = 991_808
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "xhigh", xhigh = "xhigh", max = "xhigh" }
+default_effort = "xhigh"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://www.alibabacloud.com/help/en/model-studio/qwen3-8-flash"
+verified_date = "2026-11-10"
+[models."alibaba/qwen3.8-flash".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.016"
+output = "0.47"
+
+# list price; the page shows "Limited-time 20% off" with no end date (list is the upper bound)
+[models."alibaba/qwen3.7-plus"]
+status = "current"
+context = 991_808
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus"
+verified_date = "2026-11-10"
+[models."alibaba/qwen3.7-plus".price]
+reasoning = "output"
+input = "0.40"
+cached_input = "0.08"
+output = "1.60"
+[[models."alibaba/qwen3.7-plus".price.tiers]]
+above_prompt_tokens = 256_000
+measure = "total_prompt"
+whole_request = true
+input = "1.20"
+cached_input = "0.24"
+output = "4.80"
+
+[models."alibaba/qwen3.7-max"]
+status = "current"
+context = 991_808
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-max"
+verified_date = "2026-11-10"
+[models."alibaba/qwen3.7-max".price]
+reasoning = "output"
+input = "2.50"
+cached_input = "0.50"
+output = "7.50"
+
+[models."alibaba/qwen3.7-flash"]
+status = "current"
+context = 991_808
+max_out = 131_072
+default_max_tokens = 65_536
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-flash"
+verified_date = "2026-11-10"
+[models."alibaba/qwen3.7-flash".price]
+reasoning = "output"
+input = "0.03"
+cached_input = "0.006"
+output = "0.13"
+[[models."alibaba/qwen3.7-flash".price.tiers]]
+above_prompt_tokens = 32_000
+measure = "total_prompt"
+whole_request = true
+input = "0.10"
+cached_input = "0.02"
+output = "0.40"
+[[models."alibaba/qwen3.7-flash".price.tiers]]
+above_prompt_tokens = 256_000
+measure = "total_prompt"
+whole_request = true
+input = "0.20"
+cached_input = "0.04"
+output = "0.80"
+
+# snapshot of 2025-07-28
+[models."alibaba/qwen3-coder-flash"]
+status = "legacy"
+context = 997_952
+max_out = 65_536
+default_max_tokens = 65_536
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "none"
+replay = "none"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://www.alibabacloud.com/help/en/model-studio/qwen3-coder-flash"
+verified_date = "2026-11-10"
+[models."alibaba/qwen3-coder-flash".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.06"
+output = "1.50"
+[[models."alibaba/qwen3-coder-flash".price.tiers]]
+above_prompt_tokens = 32_000
+measure = "total_prompt"
+whole_request = true
+input = "0.50"
+cached_input = "0.10"
+output = "2.50"
+[[models."alibaba/qwen3-coder-flash".price.tiers]]
+above_prompt_tokens = 128_000
+measure = "total_prompt"
+whole_request = true
+input = "0.80"
+cached_input = "0.16"
+output = "4.00"
+[[models."alibaba/qwen3-coder-flash".price.tiers]]
+above_prompt_tokens = 256_000
+measure = "total_prompt"
+whole_request = true
+input = "1.60"
+cached_input = "0.32"
+output = "9.60"
+
+# open-weight; its model page (updated 2026-11-05), Singapore / International: "Input (Cache Hit)" 0.25 (the implicit
+# cache; INIT sends no explicit cache markers); max input 983,616 in thinking mode, max output 131,072
+[models."alibaba/qwen3.8-2.4t-a95b"]
+status = "current"
+context = 983_616
+max_out = 131_072
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "xhigh", xhigh = "xhigh", max = "xhigh" }
+default_effort = "xhigh"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://www.alibabacloud.com/help/en/model-studio/qwen3-8-2-4t-a95b"
+verified_date = "2026-11-10"
+[models."alibaba/qwen3.8-2.4t-a95b".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.25"
+output = "6.00"
+
+# open-weight; its model page (updated 2026-11-05), Singapore / International: "Input(Implicit Cache)" 0.1 (INIT
+# sends no explicit cache markers); max input 983,616 in thinking mode, max output 131,072
+[models."alibaba/qwen3.8-27b"]
+status = "current"
+context = 983_616
+max_out = 131_072
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "xhigh", xhigh = "xhigh", max = "xhigh" }
+default_effort = "xhigh"
+caching = "automatic"
+min_cache_tokens = 1024
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://www.alibabacloud.com/help/en/model-studio/qwen3-8-27b"
+verified_date = "2026-11-10"
+[models."alibaba/qwen3.8-27b".price]
+reasoning = "output"
+input = "0.50"
+cached_input = "0.10"
+output = "3.00"
+
+# ── models: mistral ────────────────────────────────────────────────────────────────────────────────────
+
+# "Status: GA", "Release date: 2026-11-05" (version 26.10); `mistral-large-latest` still points to Large 3; max output
+# not stated
+[models."mistral/mistral-large-4"]
+status = "current"
+context = 1_000_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.mistral.ai/models/mistral-large-4-0"
+verified_date = "2026-11-10"
+[models."mistral/mistral-large-4".price]
+reasoning = "output"
+input = "0.70"
+cached_input = "0.07"
+output = "2.10"
+
+[models."mistral/mistral-medium-3-5"]
+status = "deprecated"
+context = 256_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "free"
+effort = { high = "high" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.mistral.ai/models/mistral-medium-3-5-26-04"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "deprecated 2026-10-31 (retires 2027-04-30); its price is no longer on the official price table"
+[models."mistral/mistral-medium-3-5".price]
+reasoning = "output"
+input = "1.50"
+cached_input = "0.15"
+output = "7.50"
+
+# Mistral Large 3; deprecated 2026-10-31, retires 2027-04-30; cached = the documented 10% of input
+[models."mistral/mistral-large-2512"]
+status = "deprecated"
+context = 256_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "none"
+replay = "none"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.mistral.ai/models/mistral-large-3-25-12"
+verified_date = "2026-11-10"
+[models."mistral/mistral-large-2512".price]
+reasoning = "output"
+input = "0.50"
+cached_input = "0.05"
+output = "1.50"
+
+# Mistral Small 4; cached = 10% of input
+[models."mistral/mistral-small-2603"]
+status = "current"
+context = 256_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "recommended"
+edit_rule = "free"
+effort = { high = "high" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.mistral.ai/inference/pricing"
+verified_date = "2026-11-10"
+[models."mistral/mistral-small-2603".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.015"
+output = "0.60"
+
+# cache price: the rendered pricing table shows 0.03, its Markdown form and the model page show none; the forms
+# disagree, so cached input stays at the input price (the dearer reading)
+[models."mistral/codestral-2508"]
+status = "current"
+context = 128_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "none"
+replay = "none"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.mistral.ai/inference/pricing"
+verified_date = "2026-11-10"
+[models."mistral/codestral-2508".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.30"
+output = "0.90"
+
+# GLM-5.3 hosted by Mistral; "Output token limit: 128k" (models/zai-glm-5-3)
+[models."mistral/zai-glm-5-3"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "free"
+effort = { low = "low", medium = "high", high = "high", xhigh = "high", max = "max" }
+default_effort = "max"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.mistral.ai/inference/pricing"
+verified_date = "2026-11-10"
+[models."mistral/zai-glm-5-3".price]
+reasoning = "output"
+input = "1.40"
+cached_input = "0.14"
+output = "4.40"
+
+# "Output token limit: 128k" (models/zai-glm-5-3-flash)
+[models."mistral/zai-glm-5-3-flash"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.mistral.ai/inference/pricing"
+verified_date = "2026-11-10"
+[models."mistral/zai-glm-5-3-flash".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.03"
+output = "0.50"
+
+# DeepSeek V4.1 Flash hosted by Mistral (no peak/off-peak); "Output token limit: 128k" (models/deepseek-v4-flash-1017)
+[models."mistral/deepseek-v4-1-flash-1017"]
+status = "preview"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.mistral.ai/inference/pricing"
+verified_date = "2026-11-10"
+[models."mistral/deepseek-v4-1-flash-1017".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.007"
+output = "1.20"
+
+# ── models: groq ───────────────────────────────────────────────────────────────────────────────────────
+
+[models."groq/openai/gpt-oss-120b"]
+status = "current"
+context = 131_072
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "drop_after_final"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://console.groq.com/docs/model/openai/gpt-oss-120b"
+verified_date = "2026-11-10"
+[models."groq/openai/gpt-oss-120b".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.075"
+output = "0.60"
+
+# cached shown as "$0.037"; the caching page's 50% rule gives 0.0375 (the dearer value is used)
+[models."groq/openai/gpt-oss-20b"]
+status = "current"
+context = 131_072
+max_out = 65_536
+default_max_tokens = 32_768
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "drop_after_final"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://console.groq.com/docs/model/openai/gpt-oss-20b"
+verified_date = "2026-11-10"
+[models."groq/openai/gpt-oss-20b".price]
+reasoning = "output"
+input = "0.075"
+cached_input = "0.0375"
+output = "0.30"
+
+[models."groq/qwen/qwen3.8-27b"]
+status = "preview"
+context = 131_072
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://console.groq.com/docs/model/qwen/qwen3.8-27b"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "preview that may be discontinued at short notice; Groq returns its reasoning per reasoning_format, which no dialect handles"
+[models."groq/qwen/qwen3.8-27b".price]
+reasoning = "output"
+input = "0.80"
+cached_input = "0.80"
+output = "4.00"
+
+# ── models: cerebras ───────────────────────────────────────────────────────────────────────────────────
+
+# paid tier limits (131K context, 40K output); cached tokens bill at the input price
+[models."cerebras/gpt-oss-120b"]
+status = "current"
+context = 131_000
+max_out = 40_000
+default_max_tokens = 32_768
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "drop_after_final"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://inference-docs.cerebras.ai/models/openai-oss"
+verified_date = "2026-11-10"
+[models."cerebras/gpt-oss-120b".price]
+reasoning = "output"
+input = "0.35"
+cached_input = "0.35"
+output = "0.75"
+
+# reasoning arrives in `reasoning`, as gpt-oss
+[models."cerebras/qwen-3.8-27b"]
+status = "current"
+context = 131_072
+max_out = 40_960
+default_max_tokens = 32_768
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://inference-docs.cerebras.ai/models/qwen-3.8-27b"
+verified_date = "2026-11-10"
+[models."cerebras/qwen-3.8-27b".price]
+reasoning = "output"
+input = "0.99"
+cached_input = "0.99"
+output = "1.49"
+
+# ── models: sambanova ──────────────────────────────────────────────────────────────────────────────────
+
+# no cache discount listed; max output not stated
+[models."sambanova/gpt-oss-120b"]
+status = "current"
+context = 128_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "drop_after_final"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://cloud.sambanova.ai/plans/pricing"
+verified_date = "2026-11-10"
+[models."sambanova/gpt-oss-120b".price]
+reasoning = "output"
+input = "0.22"
+cached_input = "0.22"
+output = "0.59"
+
+[models."sambanova/MiniMax-M3.1-Flash"]
+status = "preview"
+context = 1_000_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "minimax"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://cloud.sambanova.ai/plans/pricing"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "preview SambaNova says \"should not be used in production\""
+[models."sambanova/MiniMax-M3.1-Flash".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.03"
+output = "1.20"
+
+# ── models: together ───────────────────────────────────────────────────────────────────────────────────
+
+# Together returns `reasoning` and maps low/medium to high; max output not stated
+[models."together/deepseek-ai/DeepSeek-V4-Pro-0813"]
+status = "current"
+context = 1_048_576
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+effort = { low = "high", medium = "high", high = "high", xhigh = "max", max = "max" }
+default_effort = "high"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.together.ai/docs/serverless/models"
+verified_date = "2026-11-10"
+[models."together/deepseek-ai/DeepSeek-V4-Pro-0813".price]
+reasoning = "output"
+input = "1.32"
+cached_input = "0.13"
+output = "3.96"
+
+[models."together/deepseek-ai/DeepSeek-V4.1-Flash-1017"]
+status = "current"
+context = 1_000_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.together.ai/docs/serverless/models"
+verified_date = "2026-11-10"
+[models."together/deepseek-ai/DeepSeek-V4.1-Flash-1017".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.006"
+output = "1.20"
+
+[models."together/deepseek-ai/DeepSeek-V4.1-Flash"]
+status = "current"
+context = 1_000_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.together.ai/docs/serverless/models"
+verified_date = "2026-11-10"
+[models."together/deepseek-ai/DeepSeek-V4.1-Flash".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.006"
+output = "1.20"
+
+# Together documents a reasoning toggle only (no effort)
+[models."together/moonshotai/Kimi-K3"]
+status = "current"
+context = 1_048_576
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "kimi"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.together.ai/docs/serverless/models"
+verified_date = "2026-11-10"
+[models."together/moonshotai/Kimi-K3".price]
+reasoning = "output"
+input = "3.00"
+cached_input = "0.30"
+output = "15.00"
+
+[models."together/zai-org/GLM-5.3"]
+status = "current"
+context = 1_048_575
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "glm"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.together.ai/docs/serverless/models"
+verified_date = "2026-11-10"
+[models."together/zai-org/GLM-5.3".price]
+reasoning = "output"
+input = "1.40"
+cached_input = "0.26"
+output = "4.40"
+
+[models."together/zai-org/GLM-5.3-Flash"]
+status = "current"
+context = 1_048_575
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "glm"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.together.ai/docs/serverless/models"
+verified_date = "2026-11-10"
+[models."together/zai-org/GLM-5.3-Flash".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.03"
+output = "0.50"
+
+[models."together/MiniMaxAI/MiniMax-M3.1-Flash"]
+status = "current"
+context = 1_048_576
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "minimax"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.together.ai/docs/serverless/models"
+verified_date = "2026-11-10"
+[models."together/MiniMaxAI/MiniMax-M3.1-Flash".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.015"
+output = "0.60"
+
+# no cache price listed
+[models."together/openai/gpt-oss-120b"]
+status = "current"
+context = 131_072
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "gpt-oss"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "drop_after_final"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.together.ai/docs/serverless/models"
+verified_date = "2026-11-10"
+[models."together/openai/gpt-oss-120b".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.15"
+output = "0.60"
+
+# ── models: fireworks ──────────────────────────────────────────────────────────────────────────────────
+
+# Fireworks' recommendation for coding and agents; DeepSeek V4 Pro left serverless on 2026-09-25
+[models."fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1017"]
+status = "current"
+context = 1_040_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.fireworks.ai/serverless/pricing"
+verified_date = "2026-11-10"
+[models."fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1017".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.006"
+output = "1.20"
+
+[models."fireworks/accounts/fireworks/models/deepseek-v4p1-flash"]
+status = "current"
+context = 1_040_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.fireworks.ai/serverless/pricing"
+verified_date = "2026-11-10"
+[models."fireworks/accounts/fireworks/models/deepseek-v4p1-flash".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.006"
+output = "1.20"
+
+[models."fireworks/accounts/fireworks/models/kimi-k3"]
+status = "current"
+context = 1_040_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "kimi"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.fireworks.ai/serverless/pricing"
+verified_date = "2026-11-10"
+[models."fireworks/accounts/fireworks/models/kimi-k3".price]
+reasoning = "output"
+input = "3.00"
+cached_input = "0.30"
+output = "15.00"
+
+[models."fireworks/accounts/fireworks/models/glm-5p3"]
+status = "current"
+context = 1_040_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "glm"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.fireworks.ai/serverless/pricing"
+verified_date = "2026-11-10"
+[models."fireworks/accounts/fireworks/models/glm-5p3".price]
+reasoning = "output"
+input = "1.40"
+cached_input = "0.26"
+output = "4.40"
+
+# "Serverless Supported Context Length 1040k tokens" (fireworks.ai/models/fireworks/glm-5p3-flash); the global
+# endpoint stays (only its US endpoint left serverless on 2026-11-07)
+[models."fireworks/accounts/fireworks/models/glm-5p3-flash"]
+status = "current"
+context = 1_040_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "glm"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.fireworks.ai/serverless/pricing"
+verified_date = "2026-11-10"
+[models."fireworks/accounts/fireworks/models/glm-5p3-flash".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.03"
+output = "0.50"
+
+[models."fireworks/accounts/fireworks/models/qwen3p8-max"]
+status = "current"
+context = 128_000
+ctx_known = false
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "qwen"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.fireworks.ai/serverless/pricing"
+verified_date = "2026-11-10"
+[models."fireworks/accounts/fireworks/models/qwen3p8-max".price]
+reasoning = "output"
+input = "2.00"
+cached_input = "0.25"
+output = "6.00"
+
+# "Several Serverless models will be decommissioned on November 7, 2026 … GPT OSS 120B — move to a dedicated
+# deployment" (changelog, 2026-10-19); its model pages now read "Serverless Not Supported". The pricing table still
+# lists 0.15 / 0.015 / 0.60 (stale), kept for the record
+[models."fireworks/accounts/fireworks/models/gpt-oss-120b"]
+status = "deprecated"
+context = 131_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "gpt-oss"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "drop_after_final"
+edit_rule = "free"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+default_effort = "medium"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.fireworks.ai/updates/changelog"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "left Fireworks serverless on 2026-11-07 (dedicated deployments only)"
+[models."fireworks/accounts/fireworks/models/gpt-oss-120b".price]
+reasoning = "output"
+input = "0.15"
+cached_input = "0.015"
+output = "0.60"
+
+# Fireworks' spec table says 512k context (its overview says 1M)
+[models."fireworks/accounts/fireworks/models/minimax-m3"]
+status = "current"
+context = 512_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "minimax"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "optional"
+replay = "mandatory"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://docs.fireworks.ai/serverless/pricing"
+verified_date = "2026-11-10"
+[models."fireworks/accounts/fireworks/models/minimax-m3".price]
+reasoning = "output"
+input = "0.30"
+cached_input = "0.06"
+output = "1.20"
+
+# ── models: deepinfra ──────────────────────────────────────────────────────────────────────────────────
+
+[models."deepinfra/deepseek-ai/DeepSeek-V4-Pro"]
+status = "current"
+context = 1_048_576
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://deepinfra.com/deepseek-ai/DeepSeek-V4-Pro"
+verified_date = "2026-11-10"
+[models."deepinfra/deepseek-ai/DeepSeek-V4-Pro".price]
+reasoning = "output"
+input = "1.30"
+cached_input = "0.10"
+output = "2.60"
+
+# cache writes bill only with opt-in retention, which INIT never sends
+[models."deepinfra/deepseek-ai/DeepSeek-V4-Flash"]
+status = "current"
+context = 1_048_576
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://deepinfra.com/deepseek-ai/DeepSeek-V4-Flash"
+verified_date = "2026-11-10"
+[models."deepinfra/deepseek-ai/DeepSeek-V4-Flash".price]
+reasoning = "output"
+input = "0.09"
+cached_input = "0.018"
+output = "0.18"
+
+# list price; the page shows a 30% promotion with no end date (list is the upper bound)
+[models."deepinfra/deepseek-ai/DeepSeek-V4.1-Flash"]
+status = "current"
+context = 1_048_576
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "mandatory_with_tools"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://deepinfra.com/deepseek-ai/DeepSeek-V4.1-Flash"
+verified_date = "2026-11-10"
+[models."deepinfra/deepseek-ai/DeepSeek-V4.1-Flash".price]
+reasoning = "output"
+input = "0.20"
+cached_input = "0.006"
+output = "0.60"
+
+[models."deepinfra/moonshotai/Kimi-K3"]
+status = "current"
+context = 1_048_576
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "kimi"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://deepinfra.com/moonshotai/Kimi-K3"
+verified_date = "2026-11-10"
+[models."deepinfra/moonshotai/Kimi-K3".price]
+reasoning = "output"
+input = "2.85"
+cached_input = "0.285"
+output = "14.25"
+
+[models."deepinfra/Qwen/Qwen3.8-Max"]
+status = "current"
+context = 256_000
+max_out = 16_384
+default_max_tokens = 16_384
+apis = ["chat_completions"]
+dialect = "qwen"
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = false
+reasoning = "default_on"
+replay = "recommended"
+edit_rule = "free"
+caching = "automatic"
+min_cache_tokens = 0
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://deepinfra.com/Qwen/Qwen3.8-Max"
+verified_date = "2026-11-10"
+[models."deepinfra/Qwen/Qwen3.8-Max".price]
+reasoning = "output"
+input = "1.65"
+cached_input = "0.206"
+output = "4.951"
+
+# ── models: openrouter ─────────────────────────────────────────────────────────────────────────────────
+
+# OpenRouter ids use dots; "Inference is billed at the provider's list price"; the 5.5% credit fee is the provider fee
+[models."openrouter/anthropic/claude-sonnet-5.5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "strong"
+billing = "tokens"
+gateway = { only = ["anthropic"] }
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://openrouter.ai/anthropic/claude-sonnet-5.5/providers"
+verified_date = "2026-11-10"
+[models."openrouter/anthropic/claude-sonnet-5.5".price]
+from = "anthropic/claude-sonnet-5-5"
+
+# ── models: vercel ─────────────────────────────────────────────────────────────────────────────────────
+
+[models."vercel/anthropic/claude-sonnet-5.5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["chat_completions"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "strong"
+billing = "tokens"
+confidence = "docs"
+wire_verified = "docs"
+source_url = "https://vercel.com/docs/ai-gateway/pricing"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "per-model prices are only in the gateway's /v1/models JSON (not read); Vercel may serve it at another host's price"
+[models."vercel/anthropic/claude-sonnet-5.5".price]
+from = "anthropic/claude-sonnet-5-5"
+
+# ── models: azure ──────────────────────────────────────────────────────────────────────────────────────
+
+# Microsoft Foundry bills Claude at the Claude API rates (stated); the charter maps a deployment name to this row
+[models."azure/claude-opus-5-5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.claude.com/docs/en/build-with-claude/claude-in-microsoft-foundry"
+verified_date = "2026-11-10"
+[models."azure/claude-opus-5-5".price]
+from = "anthropic/claude-opus-5-5"
+
+# Microsoft Foundry bills Claude at the Claude API rates (stated); the charter maps a deployment name to this row
+[models."azure/claude-sonnet-5-5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "docs"
+source_url = "https://platform.claude.com/docs/en/build-with-claude/claude-in-microsoft-foundry"
+verified_date = "2026-11-10"
+[models."azure/claude-sonnet-5-5".price]
+from = "anthropic/claude-sonnet-5-5"
+
+# ── models: bedrock-mantle (Claude on Amazon Bedrock) ─────────────────────────────────────────────────────────
+
+# The Claude API row's capabilities: the same model behind "the same Messages API shape" (Anthropic's Bedrock guide),
+# its id with the `anthropic.` prefix. Bedrock lists no binding beta (W-A-29), and the `bedrock-mantle` dialect sends
+# none. Caching: 512 tokens at least, 5-minute and 1-hour TTLs (AWS's prompt-caching table).
+[models."bedrock-mantle/anthropic.claude-opus-5-5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "no official Amazon Bedrock price was read (PV-15a); its price is the Claude API's, for reference only: price it in the charter to use it"
+[models."bedrock-mantle/anthropic.claude-opus-5-5".price]
+from = "anthropic/claude-opus-5-5"
+
+[models."bedrock-mantle/anthropic.claude-sonnet-5-5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "no official Amazon Bedrock price was read (PV-15a); its price is the Claude API's, for reference only: price it in the charter to use it"
+[models."bedrock-mantle/anthropic.claude-sonnet-5-5".price]
+from = "anthropic/claude-sonnet-5-5"
+
+[models."bedrock-mantle/anthropic.claude-haiku-5-5"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "default_on"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "cheap"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "no official Amazon Bedrock price was read (PV-15a); its price is the Claude API's, for reference only: price it in the charter to use it"
+[models."bedrock-mantle/anthropic.claude-haiku-5-5".price]
+from = "anthropic/claude-haiku-5-5"
+
+[models."bedrock-mantle/anthropic.claude-fable-5-1"]
+status = "current"
+context = 1_000_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["messages"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+replay = "mandatory"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "high"
+caching = "anthropic"
+min_cache_tokens = 512
+tier = "frontier"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "no official Amazon Bedrock price was read (PV-15a); its price is the Claude API's, for reference only: price it in the charter to use it"
+[models."bedrock-mantle/anthropic.claude-fable-5-1".price]
+from = "anthropic/claude-fable-5-1"
+
+# ── models: bedrock (OpenAI models on Amazon Bedrock's bedrock-runtime) ────────────────────────────────────────
+
+# bedrock-runtime names a system inference profile as the model: "The OpenAI GPT models use the `us.` and `global.`
+# profiles in the commercial Regions" (AWS's Responses page). OpenAI's row's capabilities: "the same request and
+# response format". Caching for GPT-5.6 and later: `prompt_cache_breakpoint`, a 30-minute TTL only, writes at 1.25
+# times the uncached input rate (AWS's prompt-caching page).
+[models."bedrock/global.openai.gpt-6.1-sol"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+reasoning_context = "all_turns"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-mantle.html"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "no official Amazon Bedrock price was read (PV-15a); its price is OpenAI's, for reference only: price it in the charter to use it"
+[models."bedrock/global.openai.gpt-6.1-sol".price]
+from = "openai/gpt-6.1-sol"
+
+[models."bedrock/us.openai.gpt-6.1-sol"]
+status = "current"
+context = 922_000
+max_out = 128_000
+default_max_tokens = 64_000
+apis = ["responses"]
+tools = true
+forced_tool_choice = false
+parallel_tools = true
+images = true
+reasoning = "always"
+reasoning_context = "all_turns"
+replay = "recommended"
+edit_rule = "closed_round"
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
+default_effort = "medium"
+caching = "openai_explicit"
+min_cache_tokens = 1024
+tier = "strong"
+billing = "tokens"
+confidence = "official"
+wire_verified = "fixture"
+source_url = "https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-mantle.html"
+verified_date = "2026-11-10"
+enabled = false
+why_disabled = "no official Amazon Bedrock price was read (PV-15a); its price is OpenAI's, for reference only: price it in the charter to use it"
+[models."bedrock/us.openai.gpt-6.1-sol".price]
+from = "openai/gpt-6.1-sol"
+
+# ── not in this catalog (PV-02 exclusion list, CAT-T13) ──────────────────────────────────────
+# Research rows of llm_api_providers.md Q3 (2026-10-20) without a row here, and why:
+# - SambaNova "MiniMax-M3": gone from SambaNova's price list (MiniMax-M3.1-Flash replaces it, disabled above).
+# - Together "Qwen3.8-2.4T-A95B": removed 2026-11-04; Together "MiniMax M3": removed 2026-11-06 (both before the release).
+# Renamed or split (present under another key): "deepseek-flash (V4.1-Flash-1017)" → deepseek/deepseek-flash;
+# "deepseek-v4-pro (V4-Pro-0813)" → deepseek/deepseek-v4-pro; "claude-opus-4-5", "claude-haiku-4-5" keep their aliases
+# (`served_as` names the dated id); "GLM-5.2 / GLM-5.1" → zai/glm-5.2 and zai/glm-5.1; "GLM-5.3-FlashX",
+# "GLM-5.3-Flash" → the lowercase wire ids; "grok-4.20-0309-reasoning (also -non-reasoning, -multi-agent-0309)" → three
+# rows; "mistral-medium-3.5" → mistral/mistral-medium-3-5; "Mistral Large" → mistral/mistral-large-2512 (Large 3) and
+# mistral/mistral-large-4; "Kimi K3 (display name)" on Together → together/moonshotai/Kimi-K3; "DeepSeek V4 Pro 0813" →
+# together/deepseek-ai/DeepSeek-V4-Pro-0813; "DeepSeek V4.1 Flash 1017" → together/deepseek-ai/DeepSeek-V4.1-Flash-1017;
+# "GLM-5.3" → together/zai-org/GLM-5.3; Fireworks "Kimi K3", "DeepSeek V4.1 Flash", "GLM 5.3", "Qwen 3.8 Max",
+# "OpenAI GPT OSS 120B" → fireworks/accounts/fireworks/models/{kimi-k3, deepseek-v4p1-flash, glm-5p3, qwen3p8-max,
+# gpt-oss-120b}; DeepInfra rows → their `deepseek-ai/…`, `moonshotai/…`, `Qwen/…` ids.
+# Providers of providers-v2 §3.4.7 without rows: Vertex AI (no official rate card was read; Anthropic states no price
+# parity for it, so every model there is refused as unpriced, §3.2.5; Bedrock's rows above are disabled for the same
+# reason, PV-15a); Bedrock's Converse API (PV-15b) and Mantle's OpenAI-compatible paths; Azure OpenAI deployments (no
+# rate card read); the plan routes `minimax-plan`, `cerebras-code` and `ollama-cloud` (their terms allow them, but no
+# lane builds their plan accounting in v0.6.0; only Sign in with ChatGPT's plan mode is built). Local server kinds and
+# `local_recommendations` follow (lane EGR, PV-16).
+
+# ── local server kinds (lane EGR, PV-16; providers-v2 §3.5.5) ──────────────────────────────────────────────────
+# LOCAL templates for the picker and the body: no host (the charter gives the endpoint, init-root local add registers
+# it). The Root's own per-kind path allowlist and probes are code (egress/local.rs), not data. Context sources per
+# lane D: Ollama model parameters `num_ctx` (W-B-43; `api/show` alone does not give the runtime context),
+# llama-server `default_generation_settings.n_ctx` (W-B-45), vLLM `data[].max_model_len` (W-B-47).
+[server_kinds.ollama]
+default_port = 11434
+dialect = "ollama"
+apis = ["chat_completions", "responses", "messages"]
+ctx_probe = { method = "POST", path = "api/show" }
+fingerprint = { path = "v1/models", expect = "owned_by=library" }
+
+[server_kinds.llama-server]
+default_port = 8080
+dialect = "llama-server"
+apis = ["chat_completions", "responses", "messages"]
+ctx_probe = { method = "GET", path = "props" }
+fingerprint = { path = "v1/models", expect = "owned_by=llamacpp" }
+
+[server_kinds.vllm]
+default_port = 8000
+dialect = "vllm"
+apis = ["chat_completions", "responses", "messages"]
+ctx_probe = { method = "GET", path = "v1/models" }
+fingerprint = { path = "v1/models", expect = "owned_by=vllm" }
+
+[server_kinds.sglang]
+default_port = 30000
+dialect = "sglang"
+apis = ["chat_completions"]
+
+[server_kinds.lmstudio]
+default_port = 1234
+dialect = "lmstudio"
+apis = ["chat_completions", "responses", "messages"]
+
+[server_kinds.mlx-lm]
+default_port = 8080
+dialect = "mlx-lm"
+apis = ["chat_completions"]
+
+[server_kinds.jan]
+default_port = 1337
+dialect = "jan"
+apis = ["chat_completions"]
+
+[server_kinds.localai]
+default_port = 8080
+dialect = "localai"
+apis = ["chat_completions"]
+
+[server_kinds.openai-compatible]
+default_port = 8080
+dialect = "generic"
+apis = ["chat_completions"]
+
+# The research's tiers for the picker (research_notes/INIT v1 providers UX vision/proxies_gateways_local.md, 2026-10-20).
+# No prices. The memory figures are estimates, not vendor numbers (lane D: no official per-model memory table).
+[local_recommendations]
+note = "memory figures are estimates; a model must keep a context of at least 32,768 tokens"
+tiers = [
+  { memory_gb_estimate = "16", models = ["gpt-oss-20b"], fit = "chat-grade; Devstral Small 2 only at a tight fit" },
+  { memory_gb_estimate = "32-48", models = ["Qwen3.6-35B-A3B (Q4)", "GLM-4.7-Flash (Q4)", "Devstral Small 2 (Q4)"], fit = "agentic coding" },
+  { memory_gb_estimate = "64", models = ["Qwen3-Coder-Next 80B-A3B (Q4)"], fit = "agentic coding; fits only just" },
+]

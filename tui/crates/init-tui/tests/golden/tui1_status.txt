@@ -59,4 +59,4 @@
 -- state model+cost @40
  $1.23/$5.00 today         L0 · root ok |.............................mmmaaaaaaa 
 -- unreachable NO_COLOR @80
- busy 0 s · $1.23/$5.00 today            L0 · Root unreachable · retry in 1.0 s |.........mmm...............................mmmRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR 
+ busy 0.0 s · $1.23/$5.00 today          L0 · Root unreachable · retry in 1.0 s |...........mmm.............................mmmRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR 

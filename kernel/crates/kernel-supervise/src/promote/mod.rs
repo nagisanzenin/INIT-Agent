@@ -25,6 +25,7 @@
 
 pub mod admit;
 pub mod config;
+pub mod estimate;
 pub mod g4run;
 pub mod g4v2;
 pub mod pipeline;
@@ -33,6 +34,7 @@ pub mod record;
 pub mod screen;
 pub mod stages;
 pub mod t0blob;
+pub mod wait;
 #[cfg(test)]
 mod tests;
 

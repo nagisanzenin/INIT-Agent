@@ -1,0 +1,91 @@
+-- waiting for the background dependency build, 12 min in
+◇ self-change 06be87a12345 · t1  G0 · G1 · G2 · G3 · live · G4 ·      12 min 0 s|ww............ddddddddddddddddd..mmmm.mmmm.mmmm.mmmm.mmmmmm.mmmm......wwwwwwwwww
+    G0  build + tests    · not started · waiting 12 min 0 s                     |....ddddmmmmmmmmmmmmmmmmmmmddddddddddddddddddddddwwwwwwwwww                     
+    G1  self-map         ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    about 11–35 min left in all (the kernel's estimate)                         |ddddddddddddddddddddddddddddddddddddddddddddddddddddddd                         
+    waiting for its turn to build: INIT's dependency build was running when this|dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    change began to wait (that build started 14 min ago; once it is done,       |....ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd       
+    changes with the same dependencies skip it)                                 |....ddddddddddddddddddddddddddddddddddddddddddd                                 
+-- the same (50)
+◇ self-change 06be87a12345 · t1  G0 ·…  12 min 0 s|ww............ddddddddddddddddd..mmmmd..wwwwwwwwww
+    G0  build + tests    · not started · waiting …|....ddddmmmmmmmmmmmmmmmmmmmddddddddddddddddddddddd
+    G1  self-map         ·                        |....ddddmmmmmmmmmmmmmmmmmmm                       
+    about 11–35 min left in all (the kernel's     |ddddddddddddddddddddddddddddddddddddddddddddd     
+    estimate)                                     |....ddddddddd                                     
+    waiting for its turn to build: INIT's         |ddddddddddddddddddddddddddddddddddddddddd         
+    dependency build was running when this change…|dddddddddddddddddddddddddddddddddddddddddddddddddd
+-- the same, a 12-row terminal (4 rows)
+◇ self-change 06be87a12345 · t1  G0 · G1 · G2 · G3 · live · G4 ·      12 min 0 s|ww............ddddddddddddddddd..mmmm.mmmm.mmmm.mmmm.mmmmmm.mmmm......wwwwwwwwww
+    G0  build + tests    · not started · waiting 12 min 0 s                     |....ddddmmmmmmmmmmmmmmmmmmmddddddddddddddddddddddwwwwwwwwww                     
+    about 11–35 min left in all (the kernel's estimate)                         |ddddddddddddddddddddddddddddddddddddddddddddddddddddddd                         
+    waiting for its turn to build: INIT's dependency build was running when th… |ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd 
+-- after the wait: G0 runs (31 min 30 s in)
+◇ self-change 06be87a12345 · t1  G0 □ G1 · G2 · G3 · live · G4 ·     31 min 30 s|ww............ddddddddddddddddd..mmmw.mmmm.mmmm.mmmm.mmmmmm.mmmm.....wwwwwwwwwww
+    G0  build + tests    □ 36 s                                                 |....ddddmmmmmmmmmmmmmmmmwwwwwww                                                 
+    G1  self-map         ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G2  boot probe       ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G3  self-edit probe  ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    goes live            ·                                                      |....ddddddddddmmmmmmmmmmmmm                                                     
+    about 9–15 min left (the kernel's estimate)                                 |ddddddddddddddddddddddddddddddddddddddddddddddd                                 
+-- a minute after G2 passed
+◇ self-change 06be87a12345 · t1  G0 ■ G1 ■ G2 ■ G3 □ live · G4 ·     37 min 30 s|ww............ddddddddddddddddd..mmmp.mmmp.mmmp.mmmw.mmmmmm.mmmm.....wwwwwwwwwww
+    G0  build + tests    ■ pass · 5 min 7 s · waited 30 min 54 s for its turn   |....ddddmmmmmmmmmmmmmmmmpppppppdddddddddddddddddddddddddddddddddddddddddddddd   
+    G1  self-map         ■ pass · 3.9 s                                         |....ddddmmmmmmmmmmmmmmmmpppppppdddddddd                                         
+    G2  boot probe       ■ pass · 25 s                                          |....ddddmmmmmmmmmmmmmmmmpppppppddddddd                                          
+    G3  self-edit probe  □ 1 min 0 s                                            |....ddddmmmmmmmmmmmmmmmmwwwwwwwwwwww                                            
+    goes live            ·                                                      |....ddddddddddmmmmmmmmmmmmm                                                     
+    about 2–6 min left (the kernel's estimate)                                  |dddddddddddddddddddddddddddddddddddddddddddddd                                  
+-- past the estimate: G3 at 47 min
+◇ self-change 06be87a12345 · t1  G0 ■ G1 ■ G2 ■ G3 □ live · G4 ·      47 min 0 s|ww............ddddddddddddddddd..mmmp.mmmp.mmmp.mmmw.mmmmmm.mmmm......wwwwwwwwww
+    G0  build + tests    ■ pass · 5 min 7 s · waited 30 min 54 s for its turn   |....ddddmmmmmmmmmmmmmmmmpppppppdddddddddddddddddddddddddddddddddddddddddddddd   
+    G1  self-map         ■ pass · 3.9 s                                         |....ddddmmmmmmmmmmmmmmmmpppppppdddddddd                                         
+    G2  boot probe       ■ pass · 25 s                                          |....ddddmmmmmmmmmmmmmmmmpppppppddddddd                                          
+    G3  self-edit probe  □ 10 min 29 s                                          |....ddddmmmmmmmmmmmmmmmmwwwwwwwwwwwwww                                          
+    goes live            ·                                                      |....ddddddddddmmmmmmmmmmmmm                                                     
+    the checks are taking longer than estimated                                 |ddddddddddddddddddddddddddddddddddddddddddddddd                                 
+-- stopped by /panic: expanded (Ctrl-O)
+■ stopped by /panic 06be87a12345 · its checks were stopped with the agent, so t…|hhhhhhhhhhhhhhhhhhhhdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    G0  build + tests    ■ pass · 5 min 7 s · waited 30 min 54 s for its turn   |....ddddmmmmmmmmmmmmmmmmpppppppdddddddddddddddddddddddddddddddddddddddddddddd   
+    G1  self-map         ■ pass · 3.9 s                                         |....ddddmmmmmmmmmmmmmmmmpppppppdddddddd                                         
+    G2  boot probe       ■ pass · 25 s                                          |....ddddmmmmmmmmmmmmmmmmpppppppddddddd                                          
+    G3  self-edit probe  ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    goes live            ·                                                      |....ddddddddddmmmmmmmmmmmmm                                                     
+    G4  scored vs LKG    ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    sha 06be87a1234567890abcdef · from 3f9c0a1b2c4d5e6f7a8b · gate j-000001 · s…|dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+-- waiting for its turn: a quick check was running
+◇ self-change 06be87a12345 · t2  G0 · G1 · G2 · G3 · live · G4 ·      1 min 30 s|ww............ddddddddddddddddd..mmmm.mmmm.mmmm.mmmm.mmmmmm.mmmm......wwwwwwwwww
+    G0  build + tests    · not started · waiting 1 min 30 s                     |....ddddmmmmmmmmmmmmmmmmmmmddddddddddddddddddddddwwwwwwwwww                     
+    G1  self-map         ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G2  boot probe       ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    G3  self-edit probe  ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    waiting for its turn to build: a quick check of 1a2b3c4d5e6f was running    |dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd    
+    when this change began to wait                                              |....dddddddddddddddddddddddddddddd                                              
+-- waiting, the background build past its estimate
+◇ self-change 06be87a12345 · t1  G0 · G1 · G2 · G3 · live · G4 ·      35 min 0 s|ww............ddddddddddddddddd..mmmm.mmmm.mmmm.mmmm.mmmmmm.mmmm......wwwwwwwwww
+    G0  build + tests    · not started · waiting 35 min 0 s                     |....ddddmmmmmmmmmmmmmmmmmmmddddddddddddddddddddddwwwwwwwwww                     
+    G1  self-map         ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    INIT's dependency build is taking longer than estimated                     |ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd                     
+    waiting for its turn to build: INIT's dependency build was running when this|dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    change began to wait (that build started 37 min ago; once it is done,       |....ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd       
+    changes with the same dependencies skip it)                                 |....ddddddddddddddddddddddddddddddddddddddddddd                                 
+-- a t0 change waiting, 12 min in
+◇ self-change 06be87a12345 · t0  G0 · G1 · live ·                     12 min 0 s|ww............ddddddddddddddddd..mmmm.mmmm.mmmmmm.....................wwwwwwwwww
+    G0  build + tests    · not started · waiting 12 min 0 s                     |....ddddmmmmmmmmmmmmmmmmmmmddddddddddddddddddddddwwwwwwwwww                     
+    G1  self-map         ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    INIT's dependency build: about 36 s–19 min left (a rough estimate until this|dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    machine has timed that build)                                               |....ddddddddddddddddddddddddddddd                                               
+    waiting for its turn to build: INIT's dependency build was running when this|dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    change began to wait (that build started 14 min ago; once it is done,…      |dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd      
+-- a t0 change waiting, past that build's estimate
+◇ self-change 06be87a12345 · t0  G0 · G1 · live ·                     34 min 0 s|ww............ddddddddddddddddd..mmmm.mmmm.mmmmmm.....................wwwwwwwwww
+    G0  build + tests    · not started · waiting 34 min 0 s                     |....ddddmmmmmmmmmmmmmmmmmmmddddddddddddddddddddddwwwwwwwwww                     
+    G1  self-map         ·                                                      |....ddddmmmmmmmmmmmmmmmmmmm                                                     
+    INIT's dependency build is taking longer than estimated                     |ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd                     
+    waiting for its turn to build: INIT's dependency build was running when this|dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    change began to wait (that build started 36 min ago; once it is done,       |....ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd       
+    changes with the same dependencies skip it)                                 |....ddddddddddddddddddddddddddddddddddddddddddd                                 
+-- 50 columns, a 12-row terminal: the time first, a cut ends with …
+◇ self-change 06be87a12345 · t1  G0 ·…  12 min 0 s|ww............ddddddddddddddddd..mmmmd..wwwwwwwwww
+    G0  build + tests    · not started · waiting …|....ddddmmmmmmmmmmmmmmmmmmmddddddddddddddddddddddd
+    about 11–35 min left in all (the kernel's     |ddddddddddddddddddddddddddddddddddddddddddddd     
+    estimate)…                                    |dddddddddddddd                                    

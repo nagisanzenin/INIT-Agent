@@ -20,9 +20,9 @@ pub const BODY_MAX: usize = 16 << 20;
 /// Full argument text kept per `ext` call to find `ext_name`; past it `ext_name` stays unknown.
 const EXT_ARGS_MAX: usize = 1 << 20;
 /// Tool calls recorded per response; later ones are dropped.
-const TOOL_CALLS_MAX: usize = 1024;
+pub(crate) const TOOL_CALLS_MAX: usize = 1024;
 /// Bound on recorded provider strings (ids, names, finish reasons, modifier values).
-const STR_MAX: usize = 256;
+pub(crate) const STR_MAX: usize = 256;
 /// The fixed extension tool (ADR 004): arguments `{"name": <extension>, "input": {…}}`.
 const EXT_TOOL: &str = "ext";
 
@@ -32,6 +32,10 @@ pub enum Family {
     OpenAiChat,
     Anthropic,
     OpenAiResponses,
+    /// Google `generateContent` and `streamGenerateContent?alt=sse` (providers v2 §3.3.5, §3.3.10).
+    Gemini,
+    /// Google Interactions (`POST interactions`; event names from lane D's W-A-11).
+    GeminiInteractions,
     None,
 }
 
@@ -41,6 +45,8 @@ impl Family {
             Family::OpenAiChat => "openai-chat",
             Family::Anthropic => "anthropic",
             Family::OpenAiResponses => "openai-responses",
+            Family::Gemini => "gemini",
+            Family::GeminiInteractions => "gemini-interactions",
             Family::None => "none",
         }
     }
@@ -49,6 +55,8 @@ impl Family {
             "openai-chat" => Some(Family::OpenAiChat),
             "anthropic" => Some(Family::Anthropic),
             "openai-responses" => Some(Family::OpenAiResponses),
+            "gemini" => Some(Family::Gemini),
+            "gemini-interactions" => Some(Family::GeminiInteractions),
             "none" => Some(Family::None),
             _ => None,
         }
@@ -130,6 +138,11 @@ pub struct TapResult {
     /// A mid-stream error was seen (Anthropic `event: error`, Responses `response.failed`,
     /// DeepSeek `finish_reason: insufficient_system_resource`).
     pub stream_error: bool,
+    /// The protocol's terminal event was forwarded: openai-chat `data: [DONE]`, anthropic
+    /// `message_stop`, openai-responses `response.completed`, `response.incomplete` or
+    /// `response.failed`. The client then has the whole response, and may hang up without reading the
+    /// upstream's end (the body's transport does at `[DONE]`); proxy.md §3.10.1 "Client hang-up".
+    pub terminal: bool,
     /// Pricing modifiers reported by the response: `service_tier:<v>`, `speed:<v>`, `inference_geo:<v>`.
     pub modifiers: Vec<String>,
     /// The served model string, exactly as the response names it (the first non-empty `model`,
@@ -163,6 +176,21 @@ pub struct Tap {
     /// openai-responses item id → position.
     resp_item: BTreeMap<String, usize>,
     anth: AnthUsage,
+    /// Gemini usage, the last non-null value of each field (lane D's W-A-06).
+    gem: GemUsage,
+    /// Interactions `step` index → position in `result.tool_calls`.
+    step_call: BTreeMap<u64, usize>,
+}
+
+/// Gemini `usageMetadata` as the stream reports it: each field's last non-null value (a chunk may carry only some).
+#[derive(Default)]
+struct GemUsage {
+    prompt: Option<u64>,
+    tool_prompt: Option<u64>,
+    cached: Option<u64>,
+    candidates: Option<u64>,
+    thoughts: Option<u64>,
+    tier: Option<String>,
 }
 
 /// What one parsed event showed about generation.
@@ -220,6 +248,8 @@ impl Tap {
             anth_block: BTreeMap::new(),
             resp_item: BTreeMap::new(),
             anth: AnthUsage::default(),
+            gem: GemUsage::default(),
+            step_call: BTreeMap::new(),
         }
     }
     pub fn family(&self) -> Family {
@@ -272,6 +302,11 @@ impl Tap {
     }
     pub fn result(&self) -> &TapResult {
         &self.result
+    }
+    /// Settle the tool calls now, as `on_end` does (idempotent): after the terminal event they are final, and the
+    /// server records their ids then.
+    pub fn settle_calls(&mut self) {
+        self.finish_calls();
     }
 
     // ------------------------------------------------------------------ framing
@@ -353,6 +388,9 @@ impl Tap {
 
     fn on_data(&mut self, data: &[u8], now: Instant) {
         let d = data.trim_ascii();
+        if self.terminal_event(d) {
+            self.result.terminal = true;
+        }
         if d.is_empty() || d == b"[DONE]" {
             return;
         }
@@ -375,6 +413,8 @@ impl Tap {
                     Family::OpenAiChat => self.chat(&v),
                     Family::Anthropic => self.anthropic(&v),
                     Family::OpenAiResponses => self.responses(&v),
+                    Family::Gemini => self.gemini(&v),
+                    Family::GeminiInteractions => self.interactions(&v),
                     Family::None => Tok::default(),
                 }
             }
@@ -391,6 +431,45 @@ impl Tap {
         }
         if t.content && self.result.first_content_at.is_none() {
             self.result.first_content_at = Some(now);
+        }
+    }
+
+    /// Whether this `data` line is the family's terminal event ([`TapResult::terminal`]): by the SSE
+    /// event name, or by the line's own top-level `type`.
+    fn terminal_event(&self, d: &[u8]) -> bool {
+        let named = |names: &[&str]| {
+            names.iter().any(|n| self.event.as_slice() == n.as_bytes())
+                || (names.iter().any(|n| contains(d, n.as_bytes()))
+                    && serde_json::from_slice::<Value>(d)
+                        .ok()
+                        .and_then(|v| v.get("type").and_then(Value::as_str).map(|t| names.contains(&t)))
+                        .unwrap_or(false))
+        };
+        match self.family {
+            Family::OpenAiChat => d == b"[DONE]",
+            Family::Anthropic => named(&["message_stop"]),
+            Family::OpenAiResponses => named(&["response.completed", "response.incomplete", "response.failed"]),
+            // INT-B (L.md §10.9): generateContent's `alt=sse` stream has no sentinel; its last chunk is the one whose
+            // candidate carries a finish reason (with the final usageMetadata), after which the stream ends
+            Family::Gemini => {
+                contains(d, b"finishReason")
+                    && serde_json::from_slice::<Value>(d).ok().is_some_and(|v| {
+                        v.get("candidates").and_then(Value::as_array).is_some_and(|cs| {
+                            cs.iter().any(|c| c.get("finishReason").and_then(Value::as_str).is_some_and(|f| !f.is_empty() && f != "FINISH_REASON_UNSPECIFIED"))
+                        })
+                    })
+            }
+            // Interactions: `interaction.completed` (the final usage), then `done` with `[DONE]`; either is terminal, so a
+            // client that stops at the first is `ok` (by the SSE event name, or the line's own `event_type`)
+            Family::GeminiInteractions => {
+                d == b"[DONE]"
+                    || ["interaction.completed", "done"].iter().any(|n| self.event.as_slice() == n.as_bytes())
+                    || (contains(d, b"interaction.completed")
+                        && serde_json::from_slice::<Value>(d)
+                            .ok()
+                            .is_some_and(|v| v.get("event_type").and_then(Value::as_str) == Some("interaction.completed")))
+            }
+            Family::None => false,
         }
     }
 
@@ -415,6 +494,16 @@ impl Tap {
                     }
                 }
             },
+            Family::Gemini => {
+                self.gemini(&v);
+            }
+            Family::GeminiInteractions => {
+                if v.get("steps").is_some() || v.get("status").is_some() {
+                    self.inter_final(&v);
+                } else {
+                    self.interactions(&v);
+                }
+            }
             Family::None => {}
         }
     }
@@ -424,7 +513,7 @@ impl Tap {
         if self.result.model_served.is_some() {
             return;
         }
-        for path in [&["model"][..], &["message", "model"], &["response", "model"]] {
+        for path in [&["model"][..], &["message", "model"], &["response", "model"], &["modelVersion"], &["interaction", "model"]] {
             if let Some(m) = str_at(v, path).filter(|m| !m.is_empty()) {
                 self.result.model_served = Some(capped(m, 128));
                 return;
@@ -737,6 +826,182 @@ impl Tap {
         }
     }
 
+    // ------------------------------------------------------------------ gemini
+
+    /// One `GenerateContentResponse` (a stream chunk or the whole body): candidate 0's parts, its finish reason, the
+    /// usage. Thought parts are tokens, text and `functionCall` parts are content (providers v2 §3.6).
+    fn gemini(&mut self, v: &Value) -> Tok {
+        let mut t = Tok::default();
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            let raw = str_at(e, &["status"]).or_else(|| err_code(e)).unwrap_or("error");
+            self.set_finish(raw, Finish::Error);
+        }
+        if let Some(u) = v.get("usageMetadata").filter(|u| u.is_object()) {
+            let g = &mut self.gem;
+            set_u(&mut g.prompt, u.get("promptTokenCount"));
+            set_u(&mut g.tool_prompt, u.get("toolUsePromptTokenCount"));
+            set_u(&mut g.cached, u.get("cachedContentTokenCount"));
+            set_u(&mut g.candidates, u.get("candidatesTokenCount"));
+            set_u(&mut g.thoughts, u.get("thoughtsTokenCount"));
+            set_s(&mut g.tier, u.get("serviceTier"));
+            if !self.stopped {
+                self.result.usage = self.gem.usage();
+                self.result.modifiers = self.gem.tier.iter().map(|x| format!("service_tier:{x}")).collect();
+            }
+        }
+        let cand = v.get("candidates").and_then(Value::as_array).and_then(|cs| {
+            cs.iter().find(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
+        });
+        let Some(c) = cand else {
+            return t;
+        };
+        if let Some(parts) = get(c, &["content", "parts"]).and_then(Value::as_array) {
+            for part in parts {
+                if let Some(fc) = part.get("functionCall") {
+                    t.token = true;
+                    t.content = true;
+                    let id = str_at(fc, &["id"]).unwrap_or("");
+                    let name = str_at(fc, &["name"]).unwrap_or("");
+                    if let Some(p) = self.new_call(id, name) {
+                        let args = fc.get("args").map(Value::to_string).unwrap_or_else(|| "{}".into());
+                        self.set_args(p, &args);
+                    }
+                } else if nonempty_str(part.get("text")) {
+                    t.token = true;
+                    if part.get("thought").and_then(Value::as_bool) != Some(true) {
+                        t.content = true;
+                    }
+                }
+            }
+        }
+        if let Some(fr) = str_at(c, &["finishReason"]) {
+            let f = match fr {
+                "STOP" if !self.result.tool_calls.is_empty() => Finish::ToolUse,
+                "STOP" => Finish::Stop,
+                "MAX_TOKENS" => Finish::Length,
+                "FINISH_REASON_UNSPECIFIED" => return t,
+                _ => Finish::Other,
+            };
+            self.set_finish(fr, f);
+        }
+        t
+    }
+
+    // ------------------------------------------------------------------ gemini-interactions
+
+    /// One Interactions event (dispatched on `event_type`; unknown types and delta types are ignored).
+    fn interactions(&mut self, v: &Value) -> Tok {
+        let mut t = Tok::default();
+        let ty = str_at(v, &["event_type"]).map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(&self.event).into_owned());
+        match ty.as_str() {
+            "step.start" => {
+                let idx = v.get("index").and_then(Value::as_u64);
+                if let (Some(idx), Some(step)) = (idx, v.get("step"))
+                    && str_at(step, &["type"]) == Some("function_call")
+                {
+                    let id = str_at(step, &["id"]).unwrap_or("");
+                    let name = str_at(step, &["name"]).unwrap_or("");
+                    if let Some(p) = self.new_call(id, name) {
+                        self.step_call.insert(idx, p);
+                        if let Some(a) = step.get("arguments").filter(|a| a.as_object().is_some_and(|o| !o.is_empty())) {
+                            self.set_args(p, &a.to_string());
+                        }
+                    }
+                    t.content = true;
+                    t.token = true;
+                }
+            }
+            "step.delta" => {
+                let d = v.get("delta").unwrap_or(&Value::Null);
+                match str_at(d, &["type"]).unwrap_or("") {
+                    "text" => {
+                        t.token = true;
+                        t.content = true;
+                    }
+                    "thought_summary" | "thought_signature" => t.token = true,
+                    // The reference says `arguments_delta`/`arguments`, the guide `arguments`/`partial_arguments` (W-A-15).
+                    "arguments_delta" | "arguments" => {
+                        t.token = true;
+                        t.content = true;
+                        let frag = str_at(d, &["partial_arguments"]).or_else(|| str_at(d, &["arguments"]));
+                        if let (Some(idx), Some(frag)) = (v.get("index").and_then(Value::as_u64), frag)
+                            && let Some(&p) = self.step_call.get(&idx)
+                        {
+                            self.append_args(p, frag);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "interaction.completed" => {
+                if let Some(i) = v.get("interaction") {
+                    self.inter_final(i);
+                }
+            }
+            "interaction.status_update" => {
+                if str_at(v, &["status"]) == Some("failed") {
+                    self.set_finish("failed", Finish::Error);
+                }
+            }
+            "error" => {
+                let raw = str_at(v, &["error", "code"]).or_else(|| v.get("error").and_then(err_code)).unwrap_or("error");
+                self.set_finish(raw, Finish::Error);
+            }
+            _ => {}
+        }
+        t
+    }
+
+    /// The final interaction (`interaction.completed`, or a non-streaming body): its function-call steps are
+    /// authoritative, its usage is the final one, its status is the finish.
+    fn inter_final(&mut self, i: &Value) {
+        let mut has_tool = !self.result.tool_calls.is_empty();
+        if let Some(steps) = i.get("steps").and_then(Value::as_array) {
+            for (n, step) in steps.iter().enumerate() {
+                if str_at(step, &["type"]) != Some("function_call") {
+                    continue;
+                }
+                has_tool = true;
+                let id = str_at(step, &["id"]).unwrap_or("");
+                let name = str_at(step, &["name"]).unwrap_or("");
+                let pos = match self.result.tool_calls.iter().position(|c| !id.is_empty() && c.id == id) {
+                    Some(p) => Some(p),
+                    None if self.step_call.is_empty() => self.new_call(id, name),
+                    None => self.step_call.get(&(n as u64)).copied(),
+                };
+                if let (Some(p), Some(a)) = (pos, step.get("arguments")) {
+                    self.set_args(p, &a.to_string());
+                }
+            }
+        }
+        if !self.stopped
+            && let Some(u) = i.get("usage").filter(|u| u.is_object())
+        {
+            let n = |k: &str| u64_at(u, &[k]).unwrap_or(0);
+            let input = n("total_input_tokens") + n("total_tool_use_tokens");
+            let cached = n("total_cached_tokens");
+            self.result.usage = Some(Usage {
+                input_uncached: input.saturating_sub(cached),
+                input_cache_read: cached.min(input),
+                output: n("total_output_tokens") + n("total_thought_tokens"),
+                reasoning: n("total_thought_tokens"),
+                ..Usage::default()
+            });
+        }
+        if let Some(st) = str_at(i, &["status"]) {
+            let f = match st {
+                "completed" if has_tool => Finish::ToolUse,
+                "completed" => Finish::Stop,
+                "requires_action" => Finish::ToolUse,
+                "incomplete" | "requires_continuation" => Finish::Length,
+                "failed" => Finish::Error,
+                "in_progress" => return,
+                _ => Finish::Other,
+            };
+            self.set_finish(st, f);
+        }
+    }
+
     // ------------------------------------------------------------------ tool calls and finish
 
     fn new_call(&mut self, id: &str, name: &str) -> Option<usize> {
@@ -901,6 +1166,26 @@ impl AnthUsage {
     }
 }
 
+impl GemUsage {
+    /// providers v2 §3.3.10: input = prompt + tool-use prompt (cached included), output = candidates + thoughts. No
+    /// usage until an output count arrives (a stream cut before it is charged its reservation).
+    fn usage(&self) -> Option<Usage> {
+        if self.candidates.is_none() && self.thoughts.is_none() {
+            return None;
+        }
+        let input = self.prompt.unwrap_or(0) + self.tool_prompt.unwrap_or(0);
+        let cached = self.cached.unwrap_or(0).min(input);
+        let thoughts = self.thoughts.unwrap_or(0);
+        Some(Usage {
+            input_uncached: input - cached,
+            input_cache_read: cached,
+            output: self.candidates.unwrap_or(0) + thoughts,
+            reasoning: thoughts,
+            ..Usage::default()
+        })
+    }
+}
+
 // ---------------------------------------------------------------------- normalization
 
 /// openai-chat usage: DeepSeek when `prompt_cache_hit_tokens` is present, else OpenAI.
@@ -992,6 +1277,18 @@ fn wanted(family: Family, d: &[u8]) -> bool {
                     || contains(d, b"response.incomplete")
                     || contains(d, b"response.failed")
             }
+            Family::Gemini => {
+                contains(d, b"\"usageMetadata\"")
+                    || key_then(d, b"\"finishReason\"", b"\"")
+                    || contains(d, b"\"functionCall\"")
+                    || key_then(d, b"\"error\"", b"")
+            }
+            Family::GeminiInteractions => {
+                contains(d, b"step.start")
+                    || contains(d, b"arguments")
+                    || contains(d, b"interaction.completed")
+                    || contains(d, b"interaction.status_update")
+            }
             Family::None => false,
         }
 }
@@ -1003,6 +1300,8 @@ fn content_marker(family: Family, d: &[u8]) -> bool {
         Family::OpenAiChat => key_then(d, b"\"content\"", b"\""),
         Family::Anthropic => contains(d, b"text_delta") || contains(d, b"input_json_delta"),
         Family::OpenAiResponses => contains(d, b"output_text.delta"),
+        Family::Gemini => key_then(d, b"\"text\"", b"\"") || contains(d, b"\"functionCall\""),
+        Family::GeminiInteractions => contains(d, b"\"text\"") || contains(d, b"function_call"),
         Family::None => false,
     }
 }
@@ -1105,7 +1404,7 @@ fn push_capped(dst: &mut String, src: &str, cap: usize) -> bool {
     false
 }
 
-fn capped(s: &str, cap: usize) -> String {
+pub(crate) fn capped(s: &str, cap: usize) -> String {
     let mut out = String::new();
     push_capped(&mut out, s, cap);
     out
@@ -1114,7 +1413,7 @@ fn capped(s: &str, cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Family::{Anthropic, OpenAiChat, OpenAiResponses};
+    use Family::{Anthropic, Gemini, GeminiInteractions, OpenAiChat, OpenAiResponses};
     use serde_json::json;
     use std::time::Duration;
 
@@ -1795,6 +2094,117 @@ data: [DONE]
         assert_eq!(capped("€", 2), "");
     }
 
+    /// The terminal event of each family, and nothing before it (a client hang-up then settles `ok`,
+    /// server.rs `MeteredBody`'s drop). An escaped name inside content is not the event.
+    #[test]
+    fn terminal_event_per_family() {
+        let fin = chat_finish("stop", json!({"prompt_tokens": 1, "completion_tokens": 1}));
+        let text = sse(json!({"choices": [{"index": 0, "delta": {"content": "{\"type\": \"message_stop\"}"}}]}));
+        assert!(!run(OpenAiChat, &[text.as_str(), fin.as_str()].concat()).terminal);
+        assert!(run(OpenAiChat, &[text.as_str(), fin.as_str(), "data: [DONE]\n\n"].concat()).terminal);
+
+        let start = ev("message_start", json!({"type": "message_start", "message": {"usage": {"input_tokens": 3, "output_tokens": 1}}}));
+        let delta = ev("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}));
+        let quoted = ev("content_block_delta", json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": "\"type\":\"message_stop\""}}));
+        assert!(!run(Anthropic, &[start.as_str(), quoted.as_str(), delta.as_str()].concat()).terminal);
+        let stop = ev("message_stop", json!({"type": "message_stop"}));
+        assert!(run(Anthropic, &[start.as_str(), delta.as_str(), stop.as_str()].concat()).terminal);
+        // Without the `event:` line, the data's own type.
+        assert!(run(Anthropic, &[start.as_str(), delta.as_str(), &sse(json!({"type": "message_stop"}))].concat()).terminal);
+
+        let added = ev("response.output_item.added", json!({"type": "response.output_item.added", "item": {"type": "message", "id": "m1"}}));
+        assert!(!run(OpenAiResponses, &added).terminal);
+        for kind in ["completed", "incomplete", "failed"] {
+            let done = ev(&format!("response.{kind}"), json!({"type": format!("response.{kind}"), "response": {"status": kind}}));
+            assert!(run(OpenAiResponses, &[added.as_str(), done.as_str()].concat()).terminal, "{kind}");
+        }
+        assert!(!run(Family::None, "data: [DONE]\n\n").terminal);
+
+        // INT-B (L.md §10.9): KT's two Gemini families.
+        let part = sse(json!({"candidates": [{"content": {"parts": [{"text": "\"finishReason\": \"STOP\""}], "role": "model"}, "index": 0}]}));
+        let unspecified = sse(json!({"candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "FINISH_REASON_UNSPECIFIED", "index": 0}]}));
+        assert!(!run(Gemini, &[part.as_str(), unspecified.as_str()].concat()).terminal, "a quoted name, an unspecified reason");
+        let last = sse(json!({"candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "STOP", "index": 0}],
+            "usageMetadata": {"candidatesTokenCount": 1, "promptTokenCount": 3}}));
+        assert!(run(Gemini, &[part.as_str(), last.as_str()].concat()).terminal);
+        let step = ev("step.delta", json!({"delta": {"content": {"text": "interaction.completed", "type": "text"}, "type": "text"}, "event_type": "step.delta", "index": 0}));
+        assert!(!run(GeminiInteractions, &step).terminal, "the name inside content");
+        let completed = json!({"event_type": "interaction.completed", "interaction": {"status": "completed"}});
+        assert!(run(GeminiInteractions, &[step.clone(), ev("interaction.completed", completed.clone())].concat()).terminal);
+        assert!(run(GeminiInteractions, &[step.clone(), sse(completed)].concat()).terminal, "by its event_type alone");
+        assert!(run(GeminiInteractions, &[step, "event: done\ndata: [DONE]\n\n".to_string()].concat()).terminal);
+    }
+
+    /// L53: the server records the call ids at the terminal event, so settled there the calls equal what the end
+    /// gives, for every fixture fed line by line, and for terminal events with no finish reason before them (where only
+    /// the settling fills an Anthropic start input and names an `ext` call).
+    #[test]
+    fn calls_are_final_at_the_terminal_event() {
+        let chat = [chat_tool_chunk(0, Some("c0"), Some("ext"), r#"{"name":"semver-sort","input":{}}"#), "data: [DONE]\n\n".into()].concat();
+        let anthropic = [
+            ev("content_block_start", json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "t1", "name": "ext", "input": {"name": "semver-sort"}}})),
+            ev("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+            ev("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat();
+        // REV-D K-6: the Gemini families too: generateContent (a call with an id; two calls without ids over two chunks,
+        // the finish in the second; the terminal finish in a chunk of its own after the calls) and Interactions (calls
+        // from streamed steps; calls only in the final record).
+        let (gemini, interactions) = (kp03_gemini_stream(), kp03_interactions_stream());
+        let fc = |name: &str, args: serde_json::Value| json!({"functionCall": {"args": args, "name": name}});
+        let gemini_two = [
+            sse(json!({"candidates": [{"content": {"parts": [fc("bash", json!({"command": "ls"}))], "role": "model"}, "index": 0}]})),
+            sse(json!({"candidates": [{"content": {"parts": [fc("read", json!({"path": "a"}))], "role": "model"}, "finishReason": "STOP", "index": 0}],
+                "usageMetadata": {"candidatesTokenCount": 9, "promptTokenCount": 90}})),
+        ]
+        .concat();
+        let gemini_late_finish = [
+            sse(json!({"candidates": [{"content": {"parts": [fc("bash", json!({"command": "ls"}))], "role": "model"}, "index": 0}]})),
+            sse(json!({"candidates": [{"content": {"parts": [{"text": ""}], "role": "model"}, "finishReason": "STOP", "index": 0}],
+                "usageMetadata": {"candidatesTokenCount": 9, "promptTokenCount": 90}})),
+        ]
+        .concat();
+        let inter_final_only = [
+            ev("interaction.created", json!({"event_type": "interaction.created", "interaction": {"id": "i3", "status": "in_progress"}})),
+            ev("interaction.completed", json!({"event_type": "interaction.completed", "interaction": {"id": "i3", "status": "requires_action",
+                "steps": [{"arguments": {"q": 1}, "id": "c9", "name": "find", "type": "function_call"}]}})),
+            "event: done\ndata: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let mut cases: Vec<(Family, &str)> = all_fixtures();
+        cases.extend([(OpenAiChat, chat.as_str()), (Anthropic, anthropic.as_str())]);
+        cases.extend([(Gemini, gemini.as_str()), (Gemini, gemini_two.as_str()), (Gemini, gemini_late_finish.as_str())]);
+        cases.extend([(GeminiInteractions, interactions.as_str()), (GeminiInteractions, inter_final_only.as_str())]);
+        let mut settled = 0;
+        for (family, s) in cases {
+            let now = Instant::now();
+            let mut tap = Tap::new(family, true, MAX_LINE);
+            let mut at_terminal = None;
+            for line in s.split_inclusive('\n') {
+                tap.on_bytes(line.as_bytes(), now);
+                if at_terminal.is_none() && tap.result().terminal {
+                    tap.settle_calls();
+                    at_terminal = Some(tap.result().tool_calls.clone());
+                }
+            }
+            tap.on_end(now);
+            if let Some(calls) = at_terminal {
+                assert_eq!(calls, tap.result().tool_calls, "{family:?}: {s}");
+                settled += 1;
+            }
+        }
+        assert_eq!(settled, 21, "14 fixtures have a terminal event, and the seven streams above");
+        let calls_of = |f, s: &str| run(f, s).tool_calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect::<Vec<_>>();
+        let two = [(String::new(), "bash".to_string()), (String::new(), "read".to_string())];
+        assert_eq!(calls_of(Gemini, &gemini_two), two, "both calls, in order, settled at the terminal chunk");
+        assert_eq!(calls_of(GeminiInteractions, &inter_final_only), [("c9".to_string(), "find".to_string())]);
+        let ext_names = |f, s: &str| run(f, s).tool_calls.iter().map(|c| c.ext_name.clone()).collect::<Vec<_>>();
+        assert_eq!(ext_names(OpenAiChat, &chat), [Some("semver-sort".to_string())]);
+        assert_eq!(ext_names(Anthropic, &anthropic), [Some("semver-sort".to_string())]);
+    }
+
     #[test]
     fn anthropic_tool_input_from_start_or_deltas() {
         let s = [
@@ -2303,9 +2713,106 @@ data: [DONE]
         let _ = feed(Anthropic, false, &[&deep.as_bytes()[6..]], MAX_LINE);
     }
 
+    // ------------------------------------------------------------------ providers v2 KP-03 (Gemini families)
+
+    /// A `streamGenerateContent?alt=sse` stream as Google documents it (W-A-06, W-A-07): early chunks carry the
+    /// prompt counts only, the last one the output counts and the finish; a thought part is a token, text and a
+    /// `functionCall` are content; `STOP` with a function call is a tool-use finish.
+    fn kp03_gemini_stream() -> String {
+        [
+            sse(json!({"candidates": [{"content": {"parts": [{"text": "Let me look", "thought": true}], "role": "model"}, "index": 0}],
+                "modelVersion": "gemini-4-argon", "usageMetadata": {"promptTokenCount": 1200, "cachedContentTokenCount": 1000}})),
+            sse(json!({"candidates": [{"content": {"parts": [{"text": "Files:"}], "role": "model"}, "index": 0}],
+                "usageMetadata": {"promptTokenCount": 1200, "cachedContentTokenCount": 1000}})),
+            sse(json!({"candidates": [{"content": {"parts": [{"functionCall": {"args": {"command": "ls"}, "id": "fc1", "name": "bash"},
+                "thoughtSignature": "c2ln"}], "role": "model"}, "finishReason": "STOP", "index": 0}],
+                "usageMetadata": {"candidatesTokenCount": 20, "cachedContentTokenCount": 1000, "promptTokenCount": 1200,
+                    "thoughtsTokenCount": 15, "toolUsePromptTokenCount": 7, "totalTokenCount": 1242}})),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn kp03_gemini_stream_usage_first_token_and_calls() {
+        let s = kp03_gemini_stream();
+        check(Gemini, &s, Want {
+            usage: Some(u(207, 1000, 0, 0, 35, 15)),
+            finish: Some(Finish::ToolUse),
+            raw: Some("STOP"),
+            calls: vec![call("fc1", "bash", r#"{"command":"ls"}"#)],
+            first_token: Some("Let me look"),
+            first_content: Some("Files:"),
+            ..Want::default()
+        });
+        assert_eq!(run(Gemini, &s).model_served.as_deref(), Some("gemini-4-argon"));
+        // Cut before any output count: no usage (the Root charges the reservation), flagged.
+        let cut: String = s.split_inclusive("\n\n").take(2).collect();
+        let r = run(Gemini, &cut);
+        assert_eq!((r.usage, r.flags.clone()), (None, vec!["usage_missing"]));
+        // MAX_TOKENS, an error body, and the whole response as one JSON body (generateContent).
+        let r = run(Gemini, &sse(json!({"candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "MAX_TOKENS", "index": 0}],
+            "usageMetadata": {"candidatesTokenCount": 3, "promptTokenCount": 9}})));
+        assert_eq!((r.finish, r.usage), (Some(Finish::Length), Some(u(9, 0, 0, 0, 3, 0))));
+        let r = run_body(Gemini, &json!({"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}}).to_string());
+        assert_eq!((r.finish, r.finish_raw.as_deref(), r.stream_error), (Some(Finish::Error), Some("RESOURCE_EXHAUSTED"), true));
+        let body = json!({"candidates": [{"content": {"parts": [{"text": "think", "thought": true}, {"text": "Done."}]}, "finishReason": "STOP", "index": 0}],
+            "usageMetadata": {"candidatesTokenCount": 2, "promptTokenCount": 50, "thoughtsTokenCount": 4, "serviceTier": "priority"}});
+        let r = run_body(Gemini, &body.to_string());
+        assert_eq!((r.finish, r.usage), (Some(Finish::Stop), Some(u(50, 0, 0, 0, 6, 4))));
+        assert_eq!(r.modifiers, ["service_tier:priority"], "a reported tier is priced (or flagged) like any modifier");
+    }
+
+    /// An Interactions stream with lane D's event names (W-A-11): `event:` lines whose data repeat the name in
+    /// `event_type`, the thought step, a function call whose arguments arrive in both documented spellings (W-A-15),
+    /// the final usage in `interaction.completed` (W-A-13), the `done` sentinel.
+    fn kp03_interactions_stream() -> String {
+        [
+            ev("interaction.created", json!({"event_type": "interaction.created", "interaction": {"id": "i1", "model": "gemini-3.1-pro-preview", "status": "in_progress"}})),
+            ev("step.start", json!({"event_type": "step.start", "index": 0, "step": {"type": "thought"}})),
+            ev("step.delta", json!({"delta": {"content": {"text": "plan", "type": "text"}, "type": "thought_summary"}, "event_type": "step.delta", "index": 0})),
+            ev("step.delta", json!({"delta": {"signature": "c2ln", "type": "thought_signature"}, "event_type": "step.delta", "index": 0})),
+            ev("step.stop", json!({"event_type": "step.stop", "index": 0})),
+            ev("step.start", json!({"event_type": "step.start", "index": 1, "step": {"arguments": {}, "id": "call1", "name": "bash", "type": "function_call"}})),
+            ev("step.delta", json!({"delta": {"arguments": "{\"comm", "type": "arguments_delta"}, "event_type": "step.delta", "index": 1})),
+            ev("step.delta", json!({"delta": {"partial_arguments": "and\":\"ls\"}", "type": "arguments"}, "event_type": "step.delta", "index": 1})),
+            ev("step.stop", json!({"event_type": "step.stop", "index": 1})),
+            ev("interaction.completed", json!({"event_type": "interaction.completed", "interaction": {"id": "i1", "status": "requires_action",
+                "usage": {"total_cached_tokens": 600, "total_input_tokens": 1000, "total_output_tokens": 20, "total_thought_tokens": 5, "total_tool_use_tokens": 3}}})),
+            "event: done\ndata: [DONE]\n\n".to_string(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn kp03_gemini_interactions_stream() {
+        let s = kp03_interactions_stream();
+        check(GeminiInteractions, &s, Want {
+            usage: Some(u(403, 600, 0, 0, 25, 5)),
+            finish: Some(Finish::ToolUse),
+            raw: Some("requires_action"),
+            calls: vec![call("call1", "bash", r#"{"command":"ls"}"#)],
+            first_token: Some("thought_summary"),
+            first_content: Some("\"id\":\"call1\""),
+            ..Want::default()
+        });
+        assert_eq!(run(GeminiInteractions, &s).model_served.as_deref(), Some("gemini-3.1-pro-preview"));
+        // A non-streaming interaction; an error event; `incomplete` is the max-tokens finish.
+        let body = json!({"id": "i2", "model": "gemini-3.1-pro-preview", "status": "completed", "steps": [{"content": [{"text": "hi", "type": "text"}], "type": "model_output"}],
+            "usage": {"total_cached_tokens": 0, "total_input_tokens": 10, "total_output_tokens": 2, "total_thought_tokens": 0}});
+        let r = run_body(GeminiInteractions, &body.to_string());
+        assert_eq!((r.finish, r.usage), (Some(Finish::Stop), Some(u(10, 0, 0, 0, 2, 0))));
+        let r = run(GeminiInteractions, &ev("error", json!({"error": {"code": "RESOURCE_EXHAUSTED", "message": "x"}, "event_type": "error"})));
+        assert_eq!((r.finish, r.finish_raw.as_deref()), (Some(Finish::Error), Some("RESOURCE_EXHAUSTED")));
+        let r = run(GeminiInteractions, &ev("interaction.completed", json!({"event_type": "interaction.completed", "interaction": {"status": "incomplete"}})));
+        assert_eq!(r.finish, Some(Finish::Length));
+        // Calls only in the final record's steps (no streamed step.start): taken from there.
+        let r = run_body(GeminiInteractions, &json!({"status": "requires_action", "steps": [{"arguments": {"q": 1}, "id": "c9", "name": "find", "type": "function_call"}]}).to_string());
+        assert_eq!((r.finish, r.tool_calls.clone()), (Some(Finish::ToolUse), vec![call("c9", "find", r#"{"q":1}"#)]));
+    }
+
     #[test]
     fn family_round_trip() {
-        for f in [OpenAiChat, Anthropic, OpenAiResponses, Family::None] {
+        for f in [OpenAiChat, Anthropic, OpenAiResponses, Gemini, GeminiInteractions, Family::None] {
             assert_eq!(Family::parse(f.as_str()), Some(f));
         }
         assert_eq!(Family::parse("x"), None);

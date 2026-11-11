@@ -1,0 +1,9 @@
+diff --git a/SELF.md b/SELF.md
+index 9b78d1d..d9fa6ea 100644
+--- a/SELF.md
++++ b/SELF.md
+@@ -90,3 +90,4 @@ main → boot → loop → provider | context | tools | ext_host → log
+ - skills/harness-patterns/SKILL.md: persistent PTY, pre-exit verification, loop detection,
+   time-budget signals, speculative tools, programmatic tool calls, reviewer subagent, cache
+   keep-alive, and others, each with its evidence.
++- Corpus K9: one more sentence in the head.

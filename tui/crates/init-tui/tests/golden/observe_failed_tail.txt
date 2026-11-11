@@ -7,11 +7,11 @@
     │ line 6                                                                    |lllllldddddd                                                                    
     │ exit status 1                                                             |llllllddddddddddddd                                                             
   ◇ bash   cargo test -p init-body                    ✓ exit 0, 40 lines · 1.3 s|..mm..................................................dddddddddddddddddddddddddd
-⠸ running read · 0 s                                                   run 3.0 s|..............dddddd...................................................mmmmmmmmm
+⠸ running read · 0.9 s                                                 run 3.0 s|..............dddddddd.................................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 2 s · model ? · $?/$? today · body 3f9c0a1b2c4d            L? · attaching |.........mmmdddddddmmmdddddddddddmmmmmmmmdddddddddddd..............mmmddddddddd 
+ busy 3.0 s · model ? · $?/$? today · body 3f9c0a1b2c4d          L? · attaching |...........mmmdddddddmmmdddddddddddmmmmmmmmdddddddddddd............mmmddddddddd 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys  |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm  
 -- frozen: every line under the failed call
 == 80x24 ==
@@ -30,7 +30,7 @@ The promote did not start; the output above says why.                           
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 3 s · model ? · $?/$? today · body 3f9c0a1b2c4d            L? · attaching |.........mmmdddddddmmmdddddddddddmmmmmmmmdddddddddddd..............mmmddddddddd 
+ busy 4.0 s · model ? · $?/$? today · body 3f9c0a1b2c4d          L? · attaching |...........mmmdddddddmmmdddddddddddmmmmmmmmdddddddddddd............mmmddddddddd 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys  |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm  
 -- frozen single call
 ◇ bash   initctl promote evo/x --wait                  ✕ exit 1, 7 lines · 0.6 s|mm.....................................................hhhhhhhhhhhhhhhhhdddddddd

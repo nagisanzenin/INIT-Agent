@@ -190,6 +190,10 @@ pub fn line_kind(text: &str, root_rootish: bool) -> LineKind {
         // v0.5.2 (R-UNDO): `/undo list`, `/undo <id>` and `/undo <id> confirm` are the Root's lines too
         // (plain `/undo` is the TUI's `undo` request, access.rs)
         _ if t.starts_with("/undo ") => return LineKind::RootCommand,
+        // v0.6.0 (user session us-new2: `/rollback lkg` worked, then was marked "no confirmation seen"): the Root answers
+        // `/rollback …` itself (sentinel `owner_text`) and never queues it for the kernel, so no echo comes
+        // REV-L L-N4: the Root splits on any whitespace (a tab too)
+        _ if t.split_whitespace().next() == Some("/rollback") => return LineKind::RootCommand,
         // ADR-013: the owner's goal lines (`/goal`, `/goal "<intent>" …`, `/goal stop`): only the Root reads them
         _ if t == "/goal" || t.starts_with("/goal ") => return LineKind::RootCommand,
         _ => {}
@@ -212,7 +216,7 @@ pub fn line_kind(text: &str, root_rootish: bool) -> LineKind {
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/usage", "show metered cost and tokens locally"),
     ("/details", "print the last tool activity: each call (a long one: the agent's preview), its result, its output's last lines, tokens per request"),
-    ("/model", "list the models and switch (the Root restarts the agent)"),
+    ("/model", "list the models and switch, then the reasoning effort (the agent switches at its next idle point)"),
     ("/new", "start a new session (body)"),
     ("/clear", "start a new session (same as /new)"),
     ("/compact", "compact the context: /compact [focus]"),
@@ -224,11 +228,16 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/undo list", "the workspace's snapshots: id, time, what took each one"),
     ("/undo ", "restore one snapshot: /undo <id> (ids from /undo list)"),
     ("/help", "list these commands"),
+    // v0.6.0 (U2; user session v0.5.6-new: `/quit` was not a command): Ctrl-D's quit, as a line
+    ("/quit", "quit init-agent (also /exit, or Ctrl-D on an empty box); the agent keeps running under the Root"),
     ("/root status", "the Root's status"),
     ("/root help", "the Root's lines"),
     ("/root ledger", "the autonomy ledger"),
     ("/key", "set a provider's API key (hidden; kept by the Root)"),
     ("/setup", "choose a provider, key and model"),
+    ("/providers", "the charter's providers and whether each has a key"),
+    ("/login ", "sign in: /login openai-chatgpt (Sign in with ChatGPT; the Root opens your browser)"),
+    ("/logout ", "sign out of a provider: /logout <provider>"),
     ("/goal ", "the owner's goal (Root): /goal \"<intent>\" done=card:cost_turn<=N usd=1.00 wall=24h rounds=10 guard=<card>; /goal stop|pause|continue"),
     ("/full off", "confine this session: write only the workspace, no network but the provider"),
     ("/full on", "full access: read and write anywhere except INIT's Root, network (the default)"),
@@ -242,7 +251,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/rollback", "acts at once, without asking: stops the run and restarts the agent on the version before its newest self-change; /root help lists the forms"),
     ("/resume", "leave panic, halt or stop (Root), or resume the kernel"),
     ("/root stop", "stop the agent (Root; /resume starts it again, no demotion)"),
-    ("/panic", "emergency stop: kills every agent process and demotes a level (asks to confirm)"),
+    ("/panic", "emergency stop: stops the agent and its model spend, demotes a level (asks to confirm)"),
 ];
 
 /// The first word of every line some part of INIT reads as a command (v0.5.2): the TUI's own, the
@@ -251,7 +260,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
 /// not sent at once ([`slash`]).
 pub const KNOWN_WORDS: &[&str] = &[
     // the TUI
-    "/usage", "/details", "/help", "/model", "/key", "/setup", "/clear", "/panic",
+    "/usage", "/details", "/help", "/model", "/key", "/setup", "/providers", "/login", "/logout", "/clear", "/panic", "/quit", "/exit",
     // the Root
     "/root", "/resume", "/workspace", "/full", "/undo", "/rollback", "/grants", "/grant", "/deny", "/release", "/twin", "/goal",
     // the kernel
@@ -398,7 +407,8 @@ fn bad_argument(word: &str, t: &str) -> Option<(String, bool)> {
     let near = |forms: &[&'static str]| closest(t, forms, 2);
     let with = |why: &str, n: Option<&str>| (n.map_or_else(|| why.to_string(), |n| format!("{why}; did you mean {n}?")), n.is_some());
     match word {
-        "/usage" | "/details" | "/help" | "/clear" | "/panic" | "/stop" | "/status" | "/kernel" | "/resume" | "/workspace" | "/grants" | "/setup" => {
+        "/usage" | "/details" | "/help" | "/quit" | "/exit" | "/clear" | "/panic" | "/stop" | "/status" | "/kernel" | "/resume" | "/workspace" | "/grants"
+        | "/setup" => {
             (t != word).then(|| (format!("{word} takes no argument: type {word} alone"), true))
         }
         "/root" => {
@@ -482,6 +492,11 @@ mod tests {
         assert_eq!(line_kind("/goals are nice", false), LineKind::Input);
         assert_eq!(line_kind(" /full ", false), LineKind::RootCommand);
         assert_eq!(line_kind("/undo confirm", false), LineKind::RootCommand);
+        // v0.6.0 (user session us-new2): the Root answers `/rollback …` itself, so the TUI waits for no echo
+        for l in ["/rollback", "/rollback lkg", " /rollback settled ", "/rollback t0e2ade8741cb", "/rollback\tlkg"] {
+            assert_eq!(line_kind(l, false), LineKind::RootCommand, "{l}");
+        }
+        assert_eq!(line_kind("/rollbacks", false), LineKind::Input);
     }
 
     /// v0.5.3 (the v0.5.2 post-release review, finding 10): the five classes of a `/word` line. A path

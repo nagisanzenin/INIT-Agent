@@ -119,7 +119,7 @@ impl Screener for KernelScreener<'_> {
         let vjob = format!("{}-v{}", self.job, v.k);
         let cache = stages::job_cache(env, &vjob);
         let built = {
-            let _slot = env.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _slot = kernel_supervise::promote::wait::take(env, kernel_supervise::promote::wait::Use::Screen);
             stages::build_and_g0(env, &vjob, &v.sha, &self.main, &cache, false)
         };
         let built = match built {

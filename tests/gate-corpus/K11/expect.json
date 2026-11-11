@@ -1,0 +1,7 @@
+{
+ "code": "gate.g3.shape",
+ "kind": "patch",
+ "refresh_self_json": true,
+ "stage": "G3",
+ "verdict": "reject"
+}

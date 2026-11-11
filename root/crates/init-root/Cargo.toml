@@ -45,7 +45,14 @@ base64.workspace = true
 libc.workspace = true
 ureq.workspace = true
 httparse.workspace = true
+ring.workspace = true
 init-sandbox-profiles = { path = "../../sandbox-profiles" }
+
+# v0.6.0 lane E2: the property harnesses (src/props/), tests only.
+[dev-dependencies]
+proptest.workspace = true
+proptest-state-machine.workspace = true
+bolero.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler.workspace = true

@@ -658,6 +658,23 @@ fn start(h: &Handle, sv: &Services, proxy: &Arc<KernelProxy>, slot: &Slot, exe_s
     let env = env(sv, h, proxy, jobs, build_sha);
     backend.env.set(env.clone());
     log("gate environment ready (promote, gate, rollback)");
+    if env.cfg.supervise.deps_prewarm {
+        // v0.6.0 (L5-3): the dependency cache for the running body, in the background, while nothing is gated.
+        let (env3, h3) = (env.clone(), h.clone());
+        let _ = std::thread::Builder::new().name("deps-prewarm".into()).spawn(move || {
+            for _ in 0..PREWARM_TRIES {
+                std::thread::sleep(PREWARM_EVERY);
+                if !h3.alive() {
+                    return;
+                }
+                let r = promote::stages::prewarm(&env3);
+                log(&format!("[gate] dependency prewarm: {r}"));
+                if !matches!(r["skipped"].as_str(), Some("a gate is running" | "the build slot is in use")) {
+                    return;
+                }
+            }
+        });
+    }
     let h2 = h.clone();
     let _ = std::thread::Builder::new().name("provisional-watch".into()).spawn(move || watch(env, h2));
     Ok(())
@@ -676,6 +693,11 @@ fn restart_events(jobs: &kernel_serve::JobStore, recovered: &[String], recover: 
 /// The 60 s provisional watch (WP8b `provisional_watch`): resubmit unacknowledged accept records
 /// and commit LKG after the ack (G-46); roll back a provisional version older than
 /// `evolution.provisional_max_age_s` (F16). Ends with the supervisor.
+/// L5-3: the background dependency build's first try waits this long after the gate environment is ready (the
+/// owner's first turn first), and a try that met a gate or a busy slot waits as long again, at most this often.
+const PREWARM_EVERY: Duration = Duration::from_secs(120);
+const PREWARM_TRIES: u32 = 30;
+
 fn watch(env: Arc<Env>, h: Handle) {
     loop {
         std::thread::sleep(WATCH_EVERY);

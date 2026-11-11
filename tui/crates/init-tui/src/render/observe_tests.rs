@@ -219,6 +219,44 @@ fn details_say_where_the_whole_call_is() {
     let Kind::Activity(a) = &t.blocks.back().unwrap().kind else { panic!("a details copy") };
     let rows: Vec<String> = live::activity_rows(a, 200, now, &RowOpts { verbose: false, expanded: false, spin: 0, first: false }).iter().map(|l| l.text()).collect();
     let all = rows.join(" ");
-    assert!(all.contains("the agent's preview: the first lines of the call only; the whole call is in the agent's session log, \
-        INIT_HOME/state/sessions/ (~/.init/state/sessions/ by default), under its call_id"), "{all}");
+    // v0.6.0 (U2; user session v0.5.6-new: the owner grepped the raw log to see the call): the command that prints it
+    assert!(all.contains("(the agent's preview: the first lines of the call only; this prints the whole call:")
+        && rows.iter().any(|r| r.trim() == "grep -hF c1 ~/.init/state/sessions/*.jsonl")
+        && all.contains("(put your INIT_HOME for ~/.init if you set one)"), "{all}");
+    // a call id that is not safe to paste into a shell (the body sends it) gets the words, not a command
+    for id in ["x'; rm -rf ~; '", "-e", "a b", "$(id)", &"a".repeat(65)] {
+        assert_eq!(live::call_cmd(id), None, "{id}");
+    }
+    // the §4.3 review (S3): the command has a row of its own, so a copy pastes as one command (it was hard-wrapped
+    // inside a 170-character sentence, with an indent on each row: a paste ran `grep` on stdin, then a path)
+    let id = "toolu_01AbCdEfGhIjKl";
+    let mut t = Transcript::default();
+    t.display(&call(DisplayKind::ToolStart, id, "bash", "set -eu\ncat > x.py <<'EOF'…", None, None), now, NOW_MS);
+    t.display(&call(DisplayKind::ToolEnd, id, "bash", "exit 0, 0 lines", Some(true), None), now, NOW_MS);
+    t.end_activity(now);
+    t.details(NOW_MS).unwrap();
+    let Kind::Activity(a) = &t.blocks.back().unwrap().kind else { panic!("a details copy") };
+    let cmd = format!("grep -hF {id} ~/.init/state/sessions/*.jsonl");
+    for width in [80, 100, 140] {
+        let rows: Vec<String> = live::activity_rows(a, width, now, &RowOpts { verbose: false, expanded: false, spin: 0, first: false })
+            .iter().map(|l| l.text()).collect();
+        assert_eq!(rows.iter().filter(|r| r.trim() == cmd).count(), 1, "{width}: {rows:#?}");
+    }
+    assert!(live::CALL_CUT.contains("INIT_HOME/state/sessions/ (~/.init/state/sessions/ by default), under its call_id"));
+    // REV-D-EDGE N1: a 46-character id at 80 columns, or a 32-character one at 70: the command does not fit its row, and the
+    // rows say so in words; where it fits, they do not
+    for (id, width, wide) in [("toolu_01AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab", 80, true), ("toolu_01AbCdEfGhIjKlMnOpQrStUvWx", 70, true),
+                              ("toolu_01AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ab", 140, false), ("toolu_01AbCdEfGhIjKl", 80, false)] {
+        let mut t = Transcript::default();
+        t.display(&call(DisplayKind::ToolStart, id, "bash", "set -eu\ncat > x.py <<'EOF'…", None, None), now, NOW_MS);
+        t.display(&call(DisplayKind::ToolEnd, id, "bash", "exit 0, 0 lines", Some(true), None), now, NOW_MS);
+        t.end_activity(now);
+        t.details(NOW_MS).unwrap();
+        let Kind::Activity(a) = &t.blocks.back().unwrap().kind else { panic!("a details copy") };
+        let rows: Vec<String> = live::activity_rows(a, width, now, &RowOpts { verbose: false, expanded: false, spin: 0, first: false })
+            .iter().map(|l| l.text()).collect();
+        let all = rows.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        let fits = rows.iter().any(|r| r.trim() == format!("grep -hF {id} ~/.init/state/sessions/*.jsonl"));
+        assert_eq!((fits, all.contains(live::CALL_WIDE)), (!wide, wide), "{id} at {width}: {rows:#?}");
+    }
 }

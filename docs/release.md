@@ -15,6 +15,7 @@ A release is a directory of binaries and bundles built from one commit, plus a g
 3. CI is green as release-protocol.md §4 sets it: `ci/local.sh` once, then the body suite five more times under load, and the GitHub `fast-linux` job.
 4. `CHANGELOG.md` has the version's entry.
 5. Disk: release.sh checks 8,000 MB free for a cold build and 6,000 MB for a warm one (`NEED_MB` in scripts/release.sh; the three release target dirs grew by 2.35 GB, measured), and `--min-free` overrides it.
+6. The toolchain is the pinned one, never rustup's default. From v0.6.0, `rust-toolchain.toml` in `root/`, `kernel/` and `tui/` names Rust 1.97.1 with clippy (the kernel's also `wasm32-wasip2`, for the seed extensions its tests build), so a plain `cargo` in those workspaces builds and lints with it. `seed/` has none: it is the agent's body, and G0 builds it with the install's recorded toolchain. `scripts/release.sh`, `scripts/bundle.sh` and `ci/local.sh` export `RUSTUP_TOOLCHAIN` from `root/rust-toolchain.toml` for everything they run, the seed and `seed/ext` included, unless the caller set it; release.sh still refuses a rustc that is not 1.97.x, and ci/local.sh checks that the three files agree. Release builds therefore use 1.97.1 even when rustup's `stable` moves (it moved to 1.99.1 on 3 Nov 2026, mid-release, and its new clippy lints fail `-D warnings` in code that had not changed). Moving the pin is one release-wide change: the three files, the 1.97 checks in release.sh and install.sh, get.sh's and install.sh's install commands, `install.rs`'s hints and `RUST_VERSION` in the GitHub workflows.
 
 ## 2. Build: `scripts/release.sh`
 
@@ -34,7 +35,7 @@ scripts/release.sh            # builds, runs the release-mode test guard, assemb
 | `--min-free MB` | override the free-space check (8 GB cold, 6 GB warm) when the tree is partly built |
 
 What it does:
-1. Preflight: rustc 1.97.x, `wasm32-wasip2`, `vendor/` present, the version check, the dirty check, disk.
+1. Preflight: the pinned toolchain (§1 item 6: `RUSTUP_TOOLCHAIN` from `root/rust-toolchain.toml` unless set), rustc 1.97.x, `wasm32-wasip2`, `vendor/` present, the version check, the dirty check, disk.
 2. Snapshots `root/crates/init-root/assets/{charter-template.toml,CONSTITUTION.md}`, the files `init-root` embeds, so install.sh writes a charter in exactly this binary's dialect.
 3. Builds in parallel, `--release --offline --locked`, each workspace in its default target dir: `init-kernel`, `initctl` and `init-mockllm` (kernel/; the $0 mock the gate's G0 runs the seed's provider tests against, inside every T2 gate; it makes no network calls), `init-root` (root/), `init-body` (seed/). Then the template extension `count-lines` (seed/ext, `wasm32-wasip2`, dev profile: ext/authoring.md §3.4 says the dev profile is the only one used for extensions).
 4. **Quality guard:** `cargo test --release --offline --locked` in `root/` and in `seed/`, as ci/local.sh runs them (no features). Both must be green.
@@ -65,10 +66,10 @@ scripts/bundle.sh -- --with-tests # the same with release.sh's test guard
 
 It writes `target/dist/v<version>-<label>/` (label `preview` by default, `--label` changes it): `init-v<version>-<label>-macos-arm64.tar.gz`, its `.sha256` and `latest.json` (version, file, sha256, bytes, commit, body sha256). Then it removes the release directory and its scratch homes by exact path (`--keep-release` keeps the release directory), so only the bundle stays.
 
-1. **The release directory** of §2, built from HEAD (`--from-head`); `--reuse-release` takes an existing one that names HEAD and is clean.
+1. **The release directory** of §2, built from HEAD (`--from-head`); `--reuse-release` takes an existing one that names HEAD and is clean (from v0.6.0 it also stops when HEAD changes `README.md` or the shipped scripts since that build, because the bundle ships the build's copies).
 2. **The prebuilt body.** It installs the release into scratch homes `target/ub/{r,h}` with `install.sh --reuse --yes --no-service --mock-upstream` (nothing outside `target/`; no model call), so the body is the one the install-mode kernel builds with the G0 build command from the seed tag, as on an owner's Mac. It checks that `bin/init-body`'s sha256 equals `lkg.json`'s and the genesis tuple's body blob, and that its commit is the seed tag's.
 3. **G1.** `init-kernel selfmap` in gate mode on the seed tag's tree, with that body and the release's components, must reproduce the committed `self.json`; otherwise the agent's first gate would fail `gate.g1.self_json_drift`.
-4. **The bundle.** The release directory, plus `body/init-body` and `body/BODY.json` (`sha256`, `commit`, `tag`, `profile: "dev"`, `rustc`), `scripts/{install.sh,init-agent,uninstall.sh,get.sh}` (v0.5.0 ships no `init-shim`), `VERSION` (for example `0.5.2-preview`), `README.md`, and `SHA256SUMS` over every other file. It is packed without macOS metadata.
+4. **The bundle.** The release directory, plus `body/init-body` and `body/BODY.json` (`sha256`, `commit`, `tag`, `profile: "dev"`, `rustc`), `scripts/{install.sh,init-agent,uninstall.sh,get.sh}` (v0.5.0 ships no `init-shim`), `VERSION` (for example `0.5.2-preview`), `README.md`, and `SHA256SUMS` over every other file. From v0.6.0 the scripts and `README.md` are exported from the release's commit (the one `MANIFEST.json` and `latest.json` name), as the release directory is; v0.5.6 copied them from the working tree when it packed, so its `README.md` was a later docs commit's (REL-056). release.sh likewise exports the kernel source, the seed and `docs/kernel/` from the commit it started from, never from a later HEAD. It is packed without macOS metadata.
 
 Measured on 2026-10-23 for v0.2.0-preview: see build/status/UX-BUNDLE.md.
 
@@ -93,7 +94,7 @@ records it once `rustup toolchain list` shows it: a bare `1.97.1` installs it fo
 rustup on Apple silicon sets to x86_64-apple-darwin. It names every command by its path (`/usr/bin/curl`, `/bin/sh`, `~/.cargo/bin/rustup`, `/bin/launchctl`,
 `/usr/bin/systemctl`), because the owner's PATH may start with `~/.local/bin`, which the agent can write.
 
-`init-root toolchain --set [DIR]` (Root stopped) checks `rustc 1.97.x` and the Wasm target and records the toolchain in `install.json` and the kernel config's `[sandbox]` together, which the broker compares. A rustup on PATH with 1.97.x and the target at install time is recorded directly.
+`init-root toolchain --set [DIR]` (Root stopped) checks `rustc 1.97.x` and the Wasm target and records the toolchain in `install.json` and the kernel config's `[sandbox]` together, which the broker compares. Without `DIR` it takes the toolchain of `~/.cargo/bin/rustup which --toolchain 1.97.1-<host> rustc`, else that of `rustup which rustc` (the default), asked with `RUSTUP_AUTO_INSTALL=0`; up to v0.6.0 it took the default only, and refused a default of another version with 1.97.1 installed. A rustup on PATH with 1.97.x and the target at install time is recorded directly.
 
 ### Checking the bundle: `scripts/bundle-e2e.sh`
 
@@ -159,20 +160,22 @@ docs and the INIT Labs site link to.
 ```sh
 git clone https://github.com/nagisanzenin/INIT-Agent.git /tmp/init-public
 scripts/publish-public.sh /tmp/init-public            # stages HEAD there; never commits or pushes
-git -C /tmp/init-public diff --cached --stat           # review, then commit and tag with the noreply identity, push
+git -C /tmp/init-public diff --cached --stat           # review, then commit and tag with the noreply identity; push the tag,
+                                                       # publish the release, then push main (release-protocol.md §6)
 ```
 
 The script exports the commit with `git archive` (committed files only), syncs the clone's work tree to it, removes
 any path the exclude list keeps private, stages the result and scans it: the DeepSeek key's first bytes (never
 printed), GitHub tokens, private-key headers, `sk-`/`sk-ant-`/`AKIA` keys, this repository's git e-mail and its
 origin's name. Any hit stops it. Then the GitHub release gets the assets of §2b (both tarballs, their `.sha256`, the
-merged `latest.json`, `get.sh`) and the two that sign them (§4c), all in a draft whose asset names and sizes are
+merged `latest.json`, `get.sh` and, from v0.6.0, `uninstall.sh`, both the tagged commit's) and the two that sign them (§4c), all in a draft whose asset names and sizes are
 checked, then published. With immutable releases (from v0.5.3, release-signing.md §7.1) nothing can be added to or
 replaced in it after that.
 
 ## 4c. Sign: `scripts/sign-release.sh`
 
 ```sh
+scripts/sign-release.sh catalog --key /Volumes/INITRK/init-release-1 DIR   # v0.6.0: the tag's catalog and its .sig, before sums
 scripts/sign-release.sh sums --version 0.5.3-preview DIR     # DIR/SHA256SUMS over every asset in DIR, valid 180 days
 scripts/sign-release.sh sign --key /Volumes/INITRK/init-release-1 DIR   # the offline step: DIR/SHA256SUMS.sig
 scripts/sign-release.sh check DIR                             # verify it as get.sh and the Root will
@@ -181,12 +184,15 @@ scripts/sign-release.sh check DIR                             # verify it as get
 DIR holds the release's assets exactly as uploaded. `SHA256SUMS` lists each one's sha256 under
 `# version: <V>` and `# expires: <date>`. `SHA256SUMS.sig` is `ssh-keygen -Y sign -n init-release` of it, made with the
 offline ed25519 release key. `sums` checks latest.json, the bundle names and their `.sha256` against the version,
-and that DIR's get.sh pins a release key. `sign` refuses a key file others can read, a link, a non-ed25519 key or one
+that DIR's get.sh pins a release key, and (v0.6.0) that DIR's `uninstall.sh` is the one get.sh pins
+(`UNINSTALL_TAG=v<V>`, `UNINSTALL_SHA256`) and every bundle ships as `scripts/uninstall.sh`: the uninstall line
+downloads it from the release and runs it only with that sha256 (release-signing.md A13). `sign` refuses a key file others can read, a link, a non-ed25519 key or one
 inside a git work tree, shows what it signs, and lets ssh-keygen read the key (and ask its passphrase).
 `check` verifies:
 - the signature, under the key DIR's get.sh pins;
 - every listed sha256, and that every file in DIR is listed;
 - the version, against latest.json;
+- the uninstaller, as `sums` checks it;
 - the days left;
 - on a Mac, with the macOS bundle's own `init-root release verify` (its compiled-in key).
 
@@ -200,7 +206,7 @@ sh get.sh --from init-v0.5.0-preview-macos-arm64.tar.gz [-- <install.sh args>]  
 curl -fsSL …/get.sh | /bin/bash -p -s -- --upgrade                                                      # upgrade an install of 0.4.1 or later
 ```
 
-POSIX `sh` (checked with dash). It refuses root, and any platform except macOS 14+ on arm64 or Linux on x86_64 or aarch64 with `/usr/bin/bwrap` (install.sh then checks it is 0.13.0 or newer) and `/usr/bin/python3`. On macOS it also refuses a machine without the Command Line Tools. It downloads over HTTPS only (curl `-q`: no `~/.curlrc`), or takes `--from` a local file, which it copies into its own directory first and then checks and unpacks only that copy. It checks the archive's sha256 against `--sha256`, `latest.json`, or the `.sha256` file next to the bundle, and refuses without one. An upgrade from a local file takes `--sha256` only, because the agent can write that file's folder. It unpacks into `~/.local/share/init/<version>/` (`INIT_APP_DIR` overrides the parent), checks `SHA256SUMS`, makes the tree read-only, and installs the Rust toolchain unless `--no-rust`. Then it runs the bundle's `scripts/install.sh --yes` plus any arguments after `--`.
+POSIX `sh` (checked with dash). It refuses root, and any platform except macOS 14+ on arm64 or Linux on x86_64 or aarch64 with `/usr/bin/bwrap` (install.sh then checks it is 0.13.0 or newer) and `/usr/bin/python3`. On macOS it also refuses a machine without the Command Line Tools. It downloads over HTTPS only (curl `-q`: no `~/.curlrc`), or takes `--from` a local file, which it copies into its own directory first and then checks and unpacks only that copy. It checks the archive's sha256 against `--sha256`, `latest.json`, or the `.sha256` file next to the bundle, and refuses without one. An upgrade from a local file takes `--sha256` only, because the agent can write that file's folder. It unpacks into `~/.local/share/init/<version>/` (`INIT_APP_DIR` overrides the parent), checks `SHA256SUMS`, makes the tree read-only, and installs the Rust toolchain unless `--no-rust`: `1.97.1-<host>`, this machine's by its full name (v0.6.0; a bare `1.97.1` went to rustup's default host, which an x86_64 rustup on Apple silicon sets to `x86_64-apple-darwin`, and install.sh then recorded no toolchain). Then it runs the bundle's `scripts/install.sh --yes` plus any arguments after `--`.
 
 The provider, the key and the model are chosen on the first run of `init-agent`. `INIT_DIST_URL` overrides the release URL. `--version V` picks a release: the tag `vV`, else `vV-preview`, so `0.5.0` finds `v0.5.0-preview`. A version with a label is that tag, and with neither tag get.sh names both. A mirror URL, one not ending in `/latest/download`, holds one release, and `--version` leaves it as it is.
 
@@ -223,6 +229,7 @@ The release's `get.sh` asset is the file users run, so it is checked in its own 
 
 `scripts/install.sh`, then `init-root keys set deepseek`, then `init-agent` (README.md). Notes:
 - `install.sh` reuses `target/dist/v<version>/` when its `MANIFEST.json` names HEAD, a clean build, a still-clean tree and files that match their hashes; otherwise it runs `release.sh --skip-tests` (`--with-tests` keeps the guard, `--rebuild` forces a build).
+- It builds with, and records for self-evolution, rustup's Rust 1.97 for this machine, whatever rustup's default is (v0.6.0): the toolchain rustup resolves when it is a 1.97 for this host, else an installed `1.97.1-<host>`, then the 1.97 channel, then any 1.97.N, as a bundle install takes it. `release.sh` runs with `RUSTUP_TOOLCHAIN` set to that toolchain and rustup's directory first on `PATH`. rustup is only asked (`which`, `toolchain list`, `target list`; the toolchain it resolves with `RUSTUP_AUTO_INSTALL=0`, so a missing one is not installed on the way): the default stays as it is and nothing is installed. Without a 1.97 toolchain it stops with `need rustc 1.97.x, found: <the default's rustc -V>, and rustup has no 1.97 toolchain for this machine` and the command that adds one beside the default, `rustup toolchain install 1.97.1-<host> --profile minimal --component clippy --target wasm32-wasip2`; a 1.97 toolchain without clippy (the gate's G0 runs it) or `wasm32-wasip2` stops with the command that adds that part. Up to v0.6.0 it took the default only, so a default of another version (`stable` at 1.99.1) was refused with 1.97.1 installed.
 - It writes the charter from the release's `assets/charter-template.toml` with the default settings or its flags (`--disk-floor`, `--day-usd`, `--total-usd`, `--max-level`, `--access`, `--purpose`), checks it with the release's own `init-root charter check`, prints the settings and asks one question, `Install with these settings? [Y/n]` (`--yes` skips it). The provider, the model and the key are chosen on the first run of `init-agent`.
 - After the install it writes `INIT_HOME/kernel/config.toml`: the model, its prices (kernel/config.md §4.10), soft budgets under the ceilings (`request_max_usd = min(1.00, day/5)`, so the D6 clamp `ceiling − request_max` stays positive), and the `[sandbox]` table the Root wrote, verbatim.
 - It frees the build slot `INIT_HOME/cache/build/slot` (a cache the next build resets, supervise.md §3.6.2), installs `init-agent` into `INIT_BIN_DIR` with ROOT_HOME baked in, and loads the LaunchAgent with `launchctl bootstrap` unless `--no-service`.

@@ -1,7 +1,7 @@
 {
- "body_sha256": "08a883939e60c5a2ac9ac2c6a6a6721ec6f745ba06568baa43f166b630c8ff3a",
- "bundle": "init-v0.5.6-preview-macos-arm64.tar.gz",
- "bundle_bytes": 55407325,
+ "body_sha256": "6d63873134f0d56a9d59e363f4ff03f5d18e983e048761d204913a15afef9662",
+ "bundle": "init-v0.6.0-preview-macos-arm64.tar.gz",
+ "bundle_bytes": 57588855,
  "checks": {
   "genesis_body_is_prebuilt": true,
   "idle_after_sigint_le_1s": true,
@@ -25,12 +25,12 @@
   "busy2": true,
   "idle1": true,
   "idle2": true,
-  "idle_after_sigint_ms": 50,
+  "idle_after_sigint_ms": 39,
   "infos1": [
    "paused \u00b7 type to continue, or say what to do instead"
   ],
   "reply": "resumed after the pause",
-  "wall_ms": 3390
+  "wall_ms": 3065
  },
  "mock_log_lines": 1,
  "mock_requests": 3,
@@ -40,10 +40,10 @@
  "requests": 2,
  "rust": "none (--no-rust)",
  "times_ms": {
-  "drive_wall": 3390,
-  "get_sh_install": 36971,
-  "get_sh_to_first_reply": 44207,
-  "start_to_ready": 2926
+  "drive_wall": 3065,
+  "get_sh_install": 9596,
+  "get_sh_to_first_reply": 14043,
+  "start_to_ready": 1231
  },
  "toolchain": "None",
  "v": 1

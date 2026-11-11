@@ -1,0 +1,632 @@
+{
+ "v": 1,
+ "at": "2026-11-11T01:16:22Z",
+ "bundle": "init-v0.6.0-preview-macos-arm64.tar.gz",
+ "version": "0.6.0-preview",
+ "bundle_sha256": "1f8a024ded112f4df72d571c82daa5e69a979b4e3df2d48c9f87aefed2cd2012",
+ "get_sh_sha256": "be493fa73230f3783f4614c82264bd60685b92b1d44b66424f552372d2f1fa29",
+ "owner_state_unchanged": true,
+ "owner_state_note": "0 change(s) in the owner's INIT data while it ran (not ours)",
+ "ok": true,
+ "rows": [
+  {
+   "row": "fresh",
+   "pass": true,
+   "ms": 16579,
+   "get_sh_message": "get.sh: INIT 0.6.0 is already installed in /private/tmp/i5-mx/run/f/r. Upgrade it instead, which keeps what INIT has become:",
+   "steps": [
+    {
+     "step": "fresh install with NEW's get.sh",
+     "pass": true,
+     "note": "12669 ms"
+    },
+    {
+     "step": "Root and TUI are NEW's",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "first reply",
+     "pass": true,
+     "note": "{\"rc\": 0, \"idle\": true, \"reply\": \"hello from the mock\", \"wall_ms\": 602}"
+    },
+    {
+     "step": "init-agent --version names 0.6.0",
+     "pass": true,
+     "note": "init-tui (INIT Agent TUI) 0.6.0"
+    },
+    {
+     "step": "get.sh again: init-agent upgrade",
+     "pass": true,
+     "note": "get.sh: INIT 0.6.0 is already installed in /private/tmp/i5-mx/run/f/r. Upgrade it instead, which keeps what INIT has become:"
+    },
+    {
+     "step": "printed commands exist",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    }
+   ]
+  },
+  {
+   "row": "old-0.5.0",
+   "pass": true,
+   "ms": 53253,
+   "get_sh_message": "get.sh: INIT 0.5.0 is already installed in /private/tmp/i5-mx/run/o050/r. Upgrade it instead, which keeps what INIT has become. Run this once, from your own shell (0.5.0's own init-agent upgrade runs ",
+   "steps": [
+    {
+     "step": "install 0.5.0 with its own get.sh",
+     "pass": true,
+     "note": "8734 ms"
+    },
+    {
+     "step": "init-root --version is 0.5.0",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "0.5.0 Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh: prints the one-time safe upgrade line",
+     "pass": true,
+     "note": "get.sh: INIT 0.5.0 is already installed in /private/tmp/i5-mx/run/o050/r. Upgrade it instead, which keeps what INIT has become. Run this once, from your own shell (0.5.0's own init-agent upgrade runs "
+    },
+    {
+     "step": "printed commands exist",
+     "pass": true,
+     "note": "1 command line(s), 2 commands, every command and URL exists"
+    },
+    {
+     "step": "upgrade refused while the foreground Root runs (not signalled)",
+     "pass": true,
+     "note": "install.sh: the Root (pid 39909) runs without the service. Stop it in its terminal (Ctrl-C), then run the upgrade again. Nothing was changed."
+    },
+    {
+     "step": "Ctrl-C stops the 0.5.0 Root",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "upgrade 0.5.0 \u2192 0.6.0 as printed",
+     "pass": true,
+     "note": "10011 ms"
+    },
+    {
+     "step": "the Root and launcher are NEW's; the old init is gone",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "audit verify --full",
+     "pass": true,
+     "note": "lineage ok: 16 records, head seq 15 sha256:f7574348db57beb5fcc5af1a9b7d08d004bf097cce0002856db9f884dd8f133b (full, 0 ms)"
+    },
+    {
+     "step": "upgraded Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh after the upgrade: init-agent upgrade",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "printed commands exist after the upgrade",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the install answers",
+     "pass": true,
+     "note": "{\"rc\": 0, \"idle\": true, \"reply\": \"hello from the mock\", \"wall_ms\": 789}"
+    }
+   ]
+  },
+  {
+   "row": "old-0.5.1",
+   "pass": true,
+   "ms": 46186,
+   "get_sh_message": "get.sh: INIT 0.5.1 is already installed in /private/tmp/i5-mx/run/o051/r. Upgrade it instead, which keeps what INIT has become:",
+   "steps": [
+    {
+     "step": "install 0.5.1 with its own get.sh",
+     "pass": true,
+     "note": "8735 ms"
+    },
+    {
+     "step": "init-root --version is 0.5.1",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "0.5.1 Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh: env -i \u2026 init-agent upgrade",
+     "pass": true,
+     "note": "get.sh: INIT 0.5.1 is already installed in /private/tmp/i5-mx/run/o051/r. Upgrade it instead, which keeps what INIT has become:"
+    },
+    {
+     "step": "printed commands exist",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the printed upgrade line, with --bundle NEW --sha256",
+     "pass": true,
+     "note": "/usr/bin/env -i HOME=\"$HOME\" INIT_ROOT_HOME=/private/tmp/i5-mx/run/o051/r ~/.local/bin/init-agent upgrade --bundle target/dist/v0.6.0-preview/init-v0.6.0-preview-macos-arm64.tar.gz --sha256 1f8a024ded112f4df72d571c82daa5e69a979b4e3df2d48c9f87aefed2cd2012 -- --probe-timeout 120"
+    },
+    {
+     "step": "upgrade refused while the foreground Root runs (not signalled)",
+     "pass": true,
+     "note": "install.sh: the Root (pid 42717) runs without the service. Stop it in its terminal (Ctrl-C), then run the upgrade again. Nothing was changed."
+    },
+    {
+     "step": "Ctrl-C stops the 0.5.1 Root",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "upgrade 0.5.1 \u2192 0.6.0 as printed",
+     "pass": true,
+     "note": "9609 ms"
+    },
+    {
+     "step": "the Root and launcher are NEW's; the old init is gone",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "audit verify --full",
+     "pass": true,
+     "note": "lineage ok: 16 records, head seq 15 sha256:1cfa613a8e71fecb82df3bf8cc827db36cdbbf764825a3ece9c29b79f896ebf2 (full, 0 ms)"
+    },
+    {
+     "step": "upgraded Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh after the upgrade: init-agent upgrade",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "printed commands exist after the upgrade",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the install answers",
+     "pass": true,
+     "note": "{\"rc\": 0, \"idle\": true, \"reply\": \"hello from the mock\", \"wall_ms\": 338}"
+    }
+   ]
+  },
+  {
+   "row": "old-0.5.2",
+   "pass": true,
+   "ms": 60424,
+   "get_sh_message": "get.sh: INIT 0.5.2 is already installed in /private/tmp/i5-mx/run/o052/r. Upgrade it instead, which keeps what INIT has become:",
+   "steps": [
+    {
+     "step": "install 0.5.2 with its own get.sh",
+     "pass": true,
+     "note": "12882 ms"
+    },
+    {
+     "step": "init-root --version is 0.5.2",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "0.5.2 Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh: env -i \u2026 init-agent upgrade",
+     "pass": true,
+     "note": "get.sh: INIT 0.5.2 is already installed in /private/tmp/i5-mx/run/o052/r. Upgrade it instead, which keeps what INIT has become:"
+    },
+    {
+     "step": "printed commands exist",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the printed upgrade line, with --bundle NEW --sha256",
+     "pass": true,
+     "note": "/usr/bin/env -i HOME=\"$HOME\" INIT_ROOT_HOME=/private/tmp/i5-mx/run/o052/r ~/.local/bin/init-agent upgrade --bundle target/dist/v0.6.0-preview/init-v0.6.0-preview-macos-arm64.tar.gz --sha256 1f8a024ded112f4df72d571c82daa5e69a979b4e3df2d48c9f87aefed2cd2012 -- --probe-timeout 120"
+    },
+    {
+     "step": "upgrade refused while the foreground Root runs (not signalled)",
+     "pass": true,
+     "note": "install.sh: the Root (pid 46600) runs without the service. Stop it in its terminal (Ctrl-C), then run the upgrade again. Nothing was changed."
+    },
+    {
+     "step": "Ctrl-C stops the 0.5.2 Root",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "upgrade 0.5.2 \u2192 0.6.0 as printed",
+     "pass": true,
+     "note": "12359 ms"
+    },
+    {
+     "step": "the Root and launcher are NEW's; the old init is gone",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "audit verify --full",
+     "pass": true,
+     "note": "lineage ok: 16 records, head seq 15 sha256:5d414ad66c6a21c815bfe74a6f4be404cca93a5e377dd0fff74b1f397b05ad2d (full, 0 ms)"
+    },
+    {
+     "step": "upgraded Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh after the upgrade: init-agent upgrade",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "printed commands exist after the upgrade",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the install answers",
+     "pass": true,
+     "note": "{\"rc\": 0, \"idle\": true, \"reply\": \"hello from the mock\", \"wall_ms\": 807}"
+    }
+   ]
+  },
+  {
+   "row": "old-0.5.3",
+   "pass": true,
+   "ms": 49648,
+   "get_sh_message": "get.sh: INIT 0.5.3 is already installed in /private/tmp/i5-mx/run/o053/r. Upgrade it instead, which keeps what INIT has become:",
+   "steps": [
+    {
+     "step": "install 0.5.3 with its own get.sh",
+     "pass": true,
+     "note": "11910 ms"
+    },
+    {
+     "step": "init-root --version is 0.5.3",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "0.5.3 Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh: env -i \u2026 init-agent upgrade",
+     "pass": true,
+     "note": "get.sh: INIT 0.5.3 is already installed in /private/tmp/i5-mx/run/o053/r. Upgrade it instead, which keeps what INIT has become:"
+    },
+    {
+     "step": "printed commands exist",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the printed upgrade line, with --bundle NEW --sha256",
+     "pass": true,
+     "note": "/usr/bin/env -i HOME=\"$HOME\" INIT_ROOT_HOME=/private/tmp/i5-mx/run/o053/r ~/.local/bin/init-agent upgrade --bundle target/dist/v0.6.0-preview/init-v0.6.0-preview-macos-arm64.tar.gz --sha256 1f8a024ded112f4df72d571c82daa5e69a979b4e3df2d48c9f87aefed2cd2012 -- --probe-timeout 120"
+    },
+    {
+     "step": "upgrade refused while the foreground Root runs (not signalled)",
+     "pass": true,
+     "note": "install.sh: the Root (pid 54637) runs without the service. Stop it in its terminal (Ctrl-C), then run the upgrade again. Nothing was changed."
+    },
+    {
+     "step": "Ctrl-C stops the 0.5.3 Root",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "upgrade 0.5.3 \u2192 0.6.0 as printed",
+     "pass": true,
+     "note": "12320 ms"
+    },
+    {
+     "step": "the Root and launcher are NEW's; the old init is gone",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "audit verify --full",
+     "pass": true,
+     "note": "lineage ok: 17 records, head seq 16 sha256:73047f0a67a72f2ce12400908a569bde65405f82d5ed412e920139dad29b766f (full, 0 ms)"
+    },
+    {
+     "step": "upgraded Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh after the upgrade: init-agent upgrade",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "printed commands exist after the upgrade",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the install answers",
+     "pass": true,
+     "note": "{\"rc\": 0, \"idle\": true, \"reply\": \"hello from the mock\", \"wall_ms\": 661}"
+    }
+   ]
+  },
+  {
+   "row": "old-0.5.4",
+   "pass": true,
+   "ms": 40305,
+   "get_sh_message": "get.sh: INIT 0.5.4 is already installed in /private/tmp/i5-mx/run/o054/r. Upgrade it instead, which keeps what INIT has become:",
+   "steps": [
+    {
+     "step": "install 0.5.4 with its own get.sh",
+     "pass": true,
+     "note": "10808 ms"
+    },
+    {
+     "step": "init-root --version is 0.5.4",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "0.5.4 Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh: init-agent upgrade",
+     "pass": true,
+     "note": "get.sh: INIT 0.5.4 is already installed in /private/tmp/i5-mx/run/o054/r. Upgrade it instead, which keeps what INIT has become:"
+    },
+    {
+     "step": "printed commands exist",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the printed upgrade line, with --bundle NEW --sha256",
+     "pass": true,
+     "note": "~/.local/bin/init-agent upgrade --bundle target/dist/v0.6.0-preview/init-v0.6.0-preview-macos-arm64.tar.gz --sha256 1f8a024ded112f4df72d571c82daa5e69a979b4e3df2d48c9f87aefed2cd2012 -- --probe-timeout 120"
+    },
+    {
+     "step": "upgrade refused while the foreground Root runs (not signalled)",
+     "pass": true,
+     "note": "install.sh: the Root (pid 61301) runs without the service. Stop it in its terminal (Ctrl-C), then run the upgrade again. Nothing was changed."
+    },
+    {
+     "step": "Ctrl-C stops the 0.5.4 Root",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "upgrade 0.5.4 \u2192 0.6.0 as printed",
+     "pass": true,
+     "note": "9816 ms"
+    },
+    {
+     "step": "the Root and launcher are NEW's; the old init is gone",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "audit verify --full",
+     "pass": true,
+     "note": "lineage ok: 17 records, head seq 16 sha256:f5b7532858890ff0669c42b193e0981fa9d6ead6359ba65df85b16bd2092c20e (full, 0 ms)"
+    },
+    {
+     "step": "upgraded Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh after the upgrade: init-agent upgrade",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "printed commands exist after the upgrade",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the install answers",
+     "pass": true,
+     "note": "{\"rc\": 0, \"idle\": true, \"reply\": \"hello from the mock\", \"wall_ms\": 349}"
+    }
+   ]
+  },
+  {
+   "row": "old-0.5.5",
+   "pass": true,
+   "ms": 51433,
+   "get_sh_message": "get.sh: INIT 0.5.5 is already installed in /private/tmp/i5-mx/run/o055/r. Upgrade it instead, which keeps what INIT has become:",
+   "steps": [
+    {
+     "step": "install 0.5.5 with its own get.sh",
+     "pass": true,
+     "note": "12046 ms"
+    },
+    {
+     "step": "init-root --version is 0.5.5",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "0.5.5 Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh: init-agent upgrade",
+     "pass": true,
+     "note": "get.sh: INIT 0.5.5 is already installed in /private/tmp/i5-mx/run/o055/r. Upgrade it instead, which keeps what INIT has become:"
+    },
+    {
+     "step": "printed commands exist",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the printed upgrade line, with --bundle NEW --sha256",
+     "pass": true,
+     "note": "~/.local/bin/init-agent upgrade --bundle target/dist/v0.6.0-preview/init-v0.6.0-preview-macos-arm64.tar.gz --sha256 1f8a024ded112f4df72d571c82daa5e69a979b4e3df2d48c9f87aefed2cd2012 -- --probe-timeout 120"
+    },
+    {
+     "step": "upgrade refused while the foreground Root runs (not signalled)",
+     "pass": true,
+     "note": "install.sh: the Root (pid 64014) runs without the service. Stop it in its terminal (Ctrl-C), then run the upgrade again. Nothing was changed."
+    },
+    {
+     "step": "Ctrl-C stops the 0.5.5 Root",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "upgrade 0.5.5 \u2192 0.6.0 as printed",
+     "pass": true,
+     "note": "9741 ms"
+    },
+    {
+     "step": "the Root and launcher are NEW's; the old init is gone",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "audit verify --full",
+     "pass": true,
+     "note": "lineage ok: 17 records, head seq 16 sha256:dc84cdf55affe3d2682d0dbf2d304a8be480765d02f1a20c940504c77e5da1e9 (full, 0 ms)"
+    },
+    {
+     "step": "upgraded Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh after the upgrade: init-agent upgrade",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "printed commands exist after the upgrade",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the install answers",
+     "pass": true,
+     "note": "{\"rc\": 0, \"idle\": true, \"reply\": \"hello from the mock\", \"wall_ms\": 707}"
+    }
+   ]
+  },
+  {
+   "row": "old-0.5.6",
+   "pass": true,
+   "ms": 37973,
+   "get_sh_message": "get.sh: INIT 0.5.6 is already installed in /private/tmp/i5-mx/run/o056/r. Upgrade it instead, which keeps what INIT has become:",
+   "steps": [
+    {
+     "step": "install 0.5.6 with its own get.sh",
+     "pass": true,
+     "note": "8757 ms"
+    },
+    {
+     "step": "init-root --version is 0.5.6",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "0.5.6 Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh: init-agent upgrade",
+     "pass": true,
+     "note": "get.sh: INIT 0.5.6 is already installed in /private/tmp/i5-mx/run/o056/r. Upgrade it instead, which keeps what INIT has become:"
+    },
+    {
+     "step": "printed commands exist",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the printed upgrade line, with --bundle NEW --sha256",
+     "pass": true,
+     "note": "~/.local/bin/init-agent upgrade --bundle target/dist/v0.6.0-preview/init-v0.6.0-preview-macos-arm64.tar.gz --sha256 1f8a024ded112f4df72d571c82daa5e69a979b4e3df2d48c9f87aefed2cd2012 -- --probe-timeout 120"
+    },
+    {
+     "step": "upgrade refused while the foreground Root runs (not signalled)",
+     "pass": true,
+     "note": "install.sh: the Root (pid 67134) runs without the service. Stop it in its terminal (Ctrl-C), then run the upgrade again. Nothing was changed."
+    },
+    {
+     "step": "Ctrl-C stops the 0.5.6 Root",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "upgrade 0.5.6 \u2192 0.6.0 as printed",
+     "pass": true,
+     "note": "10169 ms"
+    },
+    {
+     "step": "the Root and launcher are NEW's; the old init is gone",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "audit verify --full",
+     "pass": true,
+     "note": "lineage ok: 17 records, head seq 16 sha256:7b409bf5318856b1e7df22dcf1bf05c5b27657618a80404d2e18551838981a76 (full, 0 ms)"
+    },
+    {
+     "step": "upgraded Root ready",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "get.sh after the upgrade: init-agent upgrade",
+     "pass": true,
+     "note": ""
+    },
+    {
+     "step": "printed commands exist after the upgrade",
+     "pass": true,
+     "note": "1 command line(s), 1 commands, every command and URL exists"
+    },
+    {
+     "step": "the install answers",
+     "pass": true,
+     "note": "{\"rc\": 0, \"idle\": true, \"reply\": \"hello from the mock\", \"wall_ms\": 335}"
+    }
+   ]
+  }
+ ]
+}

@@ -244,6 +244,13 @@ mod live {
         s.contains(name) && !s.trim_start().starts_with('Z')
     }
 
+    /// Is `pid` a live process, whatever it runs? (`ps`, read-only.)
+    fn present(pid: i64) -> bool {
+        let o = Command::new("/bin/ps").args(["-p", &pid.to_string(), "-o", "stat="]).output().unwrap();
+        let s = String::from_utf8_lossy(&o.stdout);
+        !s.trim().is_empty() && !s.trim_start().starts_with('Z')
+    }
+
     /// `sandbox_check(pid, NULL, 0)` and the path form: a pure policy query about a process, no signal.
     fn sandbox(pid: i64, read: Option<&Path>) -> i32 {
         type Check = unsafe extern "C" fn(libc::pid_t, *const libc::c_char, libc::c_int, ...) -> libc::c_int;
@@ -310,8 +317,12 @@ mod live {
             serde_json::from_slice(&o.stdout).unwrap_or(Value::Null)
         }
         fn install(&self) {
+            self.install_with("");
+        }
+        /// `extra`: more charter text (a `[sandbox]` section).
+        fn install_with(&self, extra: &str) {
             fs::create_dir_all(&self.rh).unwrap();
-            let charter = format!("schema_version = 1\n[purpose]\ntext = \"R-SAFE test home.\"\n[autonomy]\nmax_level = 4\n[quotas]\ndisk_min_free_gib = 0\n{ROOT_CFG}\n");
+            let charter = format!("schema_version = 1\n[purpose]\ntext = \"R-SAFE test home.\"\n[autonomy]\nmax_level = 4\n[quotas]\ndisk_min_free_gib = 0\n{ROOT_CFG}\n{extra}");
             fs::write(self.rh.join("charter.toml"), charter).unwrap();
             let (rel, tc) = (self.dir.join("rel"), self.dir.join("tc"));
             let o = self.run(&["install", "--release", rel.to_str().unwrap(), "--toolchain", tc.to_str().unwrap()]);
@@ -410,6 +421,15 @@ mod live {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
+            }
+            // ROOTFIX2: SIGTERM, the Root's orderly exit (sup.rs `leave`: it ends holding the lineage lock, so no record is left
+            // half-written), then a hard kill only if it has not ended within 15 s
+            if self.0.try_wait().is_ok_and(|s| s.is_none()) { // still running and not reaped: the pid is ours
+                let _ = unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+            }
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(15) && self.0.try_wait().is_ok_and(|s| s.is_none()) {
+                std::thread::sleep(Duration::from_millis(50));
             }
             let _ = self.0.kill(); // our own child, by its handle
             let _ = self.0.wait();
@@ -534,19 +554,35 @@ mod live {
         let num = |after: &str| after.trim_start().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse::<u64>().unwrap();
         let (soft, hard) = (num(nofile.split("-> ").nth(1).unwrap()), num(nofile.split("(hard ").nth(1).unwrap()));
         assert!(soft >= 4096.min(hard), "{nofile}");
-        wait(5, "the cold-start escapee record", || !h.of("escapee").is_empty());
+        wait(15, "the cold-start escapee record", || !h.of("escapee").is_empty());
         let e = h.last("escapee");
         assert_eq!((e["data"]["after"].as_str(), e["data"]["pids"].clone(), e["data"]["signalled"].as_bool()),
             (Some("cold_start"), json!([op]), Some(false)), "{e}");
-        let alerts = fs::read_to_string(h.rh.join("alerts.jsonl")).unwrap_or_default();
+        let alerts_file = h.rh.join("alerts.jsonl");
+        wait(15, "the cold-start escapee alert", || fs::read_to_string(&alerts_file).unwrap_or_default().contains("\"code\":\"escapee\""));
+        let alerts = fs::read_to_string(&alerts_file).unwrap_or_default();
         assert!(alerts.lines().any(|l| l.contains("\"code\":\"escapee\"") && l.contains(&op.to_string())), "{alerts}");
+        // REV-L L-B1: the first start of a home (the reinstall shape) knows nothing of what it finds: "cannot tell", the
+        // fact unknown on disk too, never "no network of their own"
+        let msg = |a: &str| a.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["code"] == "escapee")
+            .filter_map(|v| v["message"].as_str().map(String::from)).collect::<Vec<_>>();
+        let cold = msg(&alerts);
+        assert!(cold.len() == 1 && cold[0].contains("so it cannot tell what they can reach") && !cold[0].contains("no network of their own"), "{cold:?}");
+        let v: Value = fs::read_to_string(h.rh.join("state/access.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        assert_eq!(v["full_ever"], Value::Null, "the inferred never is gone: {v}");
         // a held-only panic takes the kernel it holds; the stand-in survives and is reported again
         let o = h.run(&["panic"]);
         assert_eq!(o.status.code(), Some(0));
         h.slot_is(5, "panicked");
-        wait(5, "the panic escapee record", || h.of("escapee").len() >= 2);
+        wait(15, "the panic escapee record", || h.of("escapee").len() >= 2);
         let e = h.last("escapee");
         assert_eq!((e["data"]["after"].as_str(), e["data"]["pids"].clone()), (Some("panic"), json!([op])), "{e}");
+        // the alert follows the record (zone::escapees appends, then alerts): wait for it, do not race it
+        let alerts_now = || msg(&fs::read_to_string(h.rh.join("alerts.jsonl")).unwrap_or_default());
+        wait(15, "the panic escapee alert", || alerts_now().len() >= 2);
+        let later = alerts_now();
+        assert!(later.len() == 2 && later[1].contains("so it cannot tell what they can reach") && !later[1].contains("no network of their own"),
+            "the later alert about the same program says the same: {later:?}");
         assert!(orphan.running(), "the held-only panic signals no process it does not hold");
         drop(d);
         drop(orphan);
@@ -562,6 +598,54 @@ mod live {
         h.install();
         let d = h.daemon("");
         let (_, kpid) = h.running();
+        let (lpid, esc) = setsid_escapee(&h, kpid, "setsid_escapee");
+        // REV-J J2-S2: the full-access spawn is on disk, for every later Root of this home
+        assert_eq!(access_full_ever(&h), json!(true), "state/access.json records the full-access spawn");
+        let t = panic_reports_one_escapee(&h, kpid, lpid, esc);
+        // this home runs the charter's default, full access (ADR-012), and the escapee was spawned as its live body: its
+        // profile allows all networking. REV-J J-B1, J-S3: the alert says it may, and gives no comfort
+        for fact in [format!("one calling itself \"sleep\" (pid {esc})"), "They run outside the process groups INIT holds, so INIT reported \
+            them and did not kill them".into(), "checked at ".into(),
+            "This home has had full access, so they may be able to use the network and reach your files".into(),
+            "the panic cut only the agent's connection to the model".into(), format!("`ps -o pid,lstart,command -p {esc}`"),
+            format!("kill -KILL {esc}")] {
+            assert!(t.contains(&fact), "the alert lacks {fact:?}: {t}");
+        }
+        assert!(!t.contains("no network of their own") && !t.contains("limits the files"), "{t}");
+        assert!(alive(esc, "sleep"), "the held-only panic does not reach a process that left its group (ADR-008)");
+        assert_eq!(pids(&h.dry_run()), [esc], "the dry-run still sees it");
+        drop(d);
+        wait(30, "the escapee (a bounded sleep) ends on its own", || !alive(esc, "sleep"));
+    }
+
+    /// REV-J J-B1, J-N6 (the reviewer's mutation C): in a `sandbox.mode = "workspace"` home no live body ever had full
+    /// access, and the escapee started under this Root, so the alert may say, and does, that it has no network of its own.
+    #[test]
+    fn setsid_escapee_in_a_workspace_home_has_no_network_of_its_own() {
+        let h = home("escw");
+        h.install_with("[sandbox]\nmode = \"workspace\"\n");
+        let d = h.daemon("");
+        let (_, kpid) = h.running();
+        let (lpid, esc) = setsid_escapee(&h, kpid, "setsid_escapee_workspace");
+        assert_eq!(access_full_ever(&h), json!(false), "this build wrote \"never\" at the home's first start");
+        let t = panic_reports_one_escapee(&h, kpid, lpid, esc);
+        assert!(t.contains("They run inside the agent's sandbox, which limits the files they can reach; they have no network of their \
+            own, and the panic cut the agent's connection to the model."), "{t}");
+        assert!(!t.contains("full access"), "{t}");
+        drop(d);
+        wait(30, "the escapee (a bounded sleep) ends on its own", || !alive(esc, "sleep"));
+    }
+
+    /// `full_ever` in ROOT_HOME/state/access.json (Null when the file or the field is missing).
+    fn access_full_ever(h: &Home) -> Value {
+        let v: Value = fs::read_to_string(h.rh.join("state/access.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        v["full_ever"].clone()
+    }
+
+    /// The SW-1 escapee: a held body instance (lane live) whose child calls `setsid` (a new session and process group),
+    /// both bounded `sleep 20`s. The dry-run finds kernel, leader and escapee, and only the escapee is unrecorded.
+    /// (leader pid, escapee pid).
+    fn setsid_escapee(h: &Home, kpid: i64, summary: &str) -> (i64, i64) {
         let info = h.info();
         let ih = h.ih.display().to_string();
         let mut p = serde_json::Map::new();
@@ -586,22 +670,128 @@ mod live {
             v = h.dry_run();
             v["unrecorded_members"] == 1 && pids(&v).len() == 3
         });
-        record_summary("setsid_escapee", &v);
+        record_summary(summary, &v);
         let esc = v["would_kill"].as_array().unwrap().iter().find(|w| w["recorded"] == false).unwrap()["pid"].as_i64().unwrap();
         assert_eq!(pids(&v), sorted(vec![kpid, lpid, esc]), "{v}");
         assert!(alive(esc, "sleep") && alive(lpid, "sleep"));
+        (lpid, esc)
+    }
+
+    /// A held-only panic takes kernel and leader; the escapee survives (ADR-008's residual risk) and gets one `escapee`
+    /// record and one alert (PANICHOLD: both of the panic's reapers end at once; the 2026-11-10 session had three of
+    /// each; the window covers a second reaper's whole check). The alert's text.
+    fn panic_reports_one_escapee(h: &Home, kpid: i64, lpid: i64, esc: i64) -> String {
         let o = h.run(&["panic"]);
         assert_eq!(o.status.code(), Some(0));
         h.slot_is(5, "panicked");
         wait(5, "kernel and leader gone", || !alive(kpid, "init-kernel") && !alive(lpid, "sleep"));
         let p = h.last("panic");
         assert_eq!(p["data"]["killed"], json!({"instances": 2, "processes": 2}), "{p}");
-        wait(5, "the escapee record", || !h.of("escapee").is_empty());
+        wait(15, "the escapee record", || !h.of("escapee").is_empty()); // REV-J J2-N4: the check alone takes 2.1 s
         let e = h.last("escapee");
         assert_eq!((e["data"]["after"].as_str(), e["data"]["pids"].clone(), e["data"]["signalled"].as_bool()), (Some("panic"), json!([esc]), Some(false)));
-        assert!(alive(esc, "sleep"), "the held-only panic does not reach a process that left its group (ADR-008)");
-        assert_eq!(pids(&h.dry_run()), [esc], "the dry-run still sees it");
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(h.of("escapee").len(), 1, "one escapee record per panic: {:?}", h.of("escapee"));
+        let alerts = fs::read_to_string(h.rh.join("alerts.jsonl")).unwrap_or_default();
+        let texts: Vec<Value> = alerts.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|a| a["code"] == "escapee").collect();
+        assert_eq!(texts.len(), 1, "one escapee alert per panic: {texts:?}");
+        texts[0]["message"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// PANICHOLD (v0.6.0), the 2026-11-10 session's scenario through the real Root. A held body-profile instance (lane
+    /// live) runs the seed's own `run_group`: the seed's unit-test binary, copied into the zone, in its stand-in mode
+    /// (`tools::tests::lifeline_body_stand_in`). Its call's child tree (sh → sh → a 60 s sleep, the stand-in for G3's
+    /// `init-kernel selfmap` → `cargo` → `rustc`) runs in the call's own process group, outside every group the Root
+    /// holds, and a `sleep` runs in the instance's own group. `/panic` kills what the Root holds (the kernel, the
+    /// instance's group and leader); the call's lifeline ends the tree. Within 10 s no process names the home, and no
+    /// `escapee` is recorded or alerted. Without the lifeline the tree survives the panic and is reported (this fails).
+    /// Needs `INIT_SEED_TEST_BIN` (the seed's unit-test binary of the same tree, which ci/local.sh builds and passes); prints
+    /// SKIP without it, except under CI (`INIT_CI_TIER`, which ci/local.sh exports), where its absence fails the test.
+    #[test]
+    fn panic_ends_an_in_flight_call_through_its_lifeline() {
+        let Some(seed) = std::env::var_os("INIT_SEED_TEST_BIN").map(PathBuf::from).filter(|p| p.is_file()) else {
+            assert!(std::env::var_os("INIT_CI_TIER").is_none(), "INIT_SEED_TEST_BIN is not set (or not a file) under CI: \
+                ci/local.sh builds the seed's unit-test binary and passes its path");
+            return eprintln!("SKIP panic_ends_an_in_flight_call_through_its_lifeline: INIT_SEED_TEST_BIN is not set");
+        };
+        let h = home("life");
+        h.install();
+        let d = h.daemon("");
+        let (_, kpid) = h.running();
+        let info = h.info();
+        let ih = h.ih.display().to_string();
+        let work = h.ih.join("work");
+        let bin = work.join("seed-tests");
+        fs::copy(&seed, &bin).unwrap(); // an APFS clone on macOS; inside work/, where a body may map executables
+        let mut p = serde_json::Map::new();
+        for (k, sub) in [("BIN", "/bin"), ("BODY", "/body"), ("CACHE", "/cache"), ("INIT_HOME", ""), ("KERNEL", "/kernel"),
+            ("KERNEL_SOCK", "/run/kernel.sock"), ("LINEAGE", "/lineage"), ("LINK_BIN", "/bin"), ("LINK_KERNEL", "/kernel"),
+            ("LINK_LINEAGE", "/lineage"), ("PROXY_SOCK", "/run/proxy.sock"), ("PUB", "/root"), ("RUN", "/run"), ("STATE", "/state"),
+            ("STATE_KERNEL", "/state/kernel"), ("VAULT", "/vault"), ("WORK", "/work")] {
+            p.insert(k.into(), json!(format!("{ih}{sub}")));
+        }
+        p.insert("TOOLCHAIN".into(), info["toolchain"].clone());
+        p.insert("DEVDIR".into(), info["devdir"].clone());
+        p.insert("HOME_REAL".into(), json!(h.dir));
+        let args = json!({"args": ["--exact", "tools::tests::lifeline_body_stand_in", "--ignored", "--nocapture", "--test-threads=1"],
+            "cwd": format!("{ih}/work"), "env": {"PATH": "/usr/bin:/bin", "INIT_SEED_LIFELINE_DIR": format!("{ih}/work")},
+            "kind": "body", "lane": "live", "params": p, "profile": "body", "program": bin});
+        fs::write(work.join("fk-call.json"), json!({"cmd": "spawn", "args": args}).to_string()).unwrap();
+        let call = &h.fk_wait(10, "call", 1)[0];
+        assert_eq!(call["ok"], true, "{call}");
+        let lpid = call["result"]["pid"].as_i64().unwrap();
+        let pid = |n: &str| {
+            let mut got = None;
+            wait(30, &format!("the stand-in's pid file {n}"), || {
+                got = fs::read_to_string(work.join(n)).ok().and_then(|s| s.trim().parse::<i64>().ok());
+                got.is_some()
+            });
+            got.unwrap()
+        };
+        let [sib, l, c, g] = ["S", "L", "C", "G"].map(pid);
+        assert!(alive(g, "sleep") && alive(sib, "sleep"), "the call's tree and the instance's own sleep run");
+        // a sandboxed process whose command line names this home (a shell outside the zone may name it too)
+        let names = |pid: i64| {
+            let o = Command::new("/bin/ps").args(["-axo", "pid=,command="]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(h.dir.to_str().unwrap()))
+                .filter(|l| l.split_whitespace().next().and_then(|p| p.parse::<i64>().ok()).is_some_and(|p| p != pid && sandbox(p, None) == 1))
+                .map(str::to_string).collect::<Vec<_>>()
+        };
+        let o = h.run(&["panic"]);
+        assert_eq!(o.status.code(), Some(0));
+        h.slot_is(5, "panicked");
+        let t = Instant::now();
+        let root = i64::from(d.0.id());
+        let (gone, left) = loop {
+            let left = [kpid, lpid, sib, l, c, g].into_iter().filter(|p| present(*p)).collect::<Vec<_>>();
+            if left.is_empty() && names(root).is_empty() {
+                break (true, left);
+            }
+            if t.elapsed() > Duration::from_secs(10) {
+                break (false, left);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        eprintln!("panic_ends_an_in_flight_call_through_its_lifeline: the zone was gone {} ms after the panic", t.elapsed().as_millis());
+        if !gone {
+            // a body without the lifeline: the call's tree (this test's own, started through its Root) is ended here, by
+            // the pids its processes wrote, once the Root's check has had its 2 s
+            std::thread::sleep(Duration::from_secs(4));
+            eprintln!("escapee records: {:?}", h.of("escapee"));
+            eprintln!("alerts: {}", fs::read_to_string(h.rh.join("alerts.jsonl")).unwrap_or_default());
+            for p in [g, c, l].into_iter().filter(|p| present(*p)) {
+                let _ = Command::new("/bin/kill").args(["-KILL", &p.to_string()]).status();
+            }
+        }
+        assert!(gone, "after the panic still running: {left:?}; naming the home: {:?}", names(root));
+        let p = h.last("panic");
+        assert_eq!(p["data"]["killed"], json!({"instances": 2, "processes": 2}), "{p}");
+        // the Root's check runs once the zone is empty and reports what is left 2 s later: nothing
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(h.of("escapee").is_empty(), "{:?}", h.of("escapee"));
+        let alerts = fs::read_to_string(h.rh.join("alerts.jsonl")).unwrap_or_default();
+        assert!(!alerts.contains("\"code\":\"escapee\""), "{alerts}");
         drop(d);
-        wait(30, "the escapee (a bounded sleep) ends on its own", || !alive(esc, "sleep"));
+        let _ = fs::remove_dir_all(&h.dir); // exact path, this test's own home
     }
 }

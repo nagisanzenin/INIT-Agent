@@ -1,13 +1,14 @@
 {
- "body_sha256": "f6526e9eb2a99465a0cc9bb7cc235b56ad6bdb2ddc5b1f9ab9e87258019f4829",
- "bundle": "init-v0.4.0-preview-macos-arm64.tar.gz",
- "bundle_bytes": 54876274,
+ "body_sha256": "6d63873134f0d56a9d59e363f4ff03f5d18e983e048761d204913a15afef9662",
+ "bundle": "init-v0.6.0-preview-macos-arm64.tar.gz",
+ "bundle_bytes": 57581979,
  "checks": {
   "genesis_body_is_prebuilt": true,
   "install_plus_first_reply_le_90s": true,
   "key_only_in_the_test_keyfile": true,
   "live_request_metered": true,
   "no_toolchain_recorded": true,
+  "old_name_old_launcher_removed": true,
   "published_view_evolution": true,
   "reply_ok": true,
   "spend_below_cap": true,
@@ -17,13 +18,13 @@
  },
  "live": {
   "cap_musd": 10000,
-  "input_tokens": 5839,
+  "input_tokens": 6312,
   "key_files": 1,
-  "output_tokens": 72,
+  "output_tokens": 391,
   "requests": 1,
   "reserved_musd": 0,
-  "spent_musd": 371,
-  "turn_end": "tokens: in 5839 (cached 4992), out 72"
+  "spent_musd": 745,
+  "turn_end": "tokens: in 6312 (cached 5504), out 391"
  },
  "mock_requests": 0,
  "mode": "live",
@@ -31,10 +32,10 @@
  "reply": "ok",
  "rust": "none (--no-rust)",
  "times_ms": {
-  "drive_wall": 1887,
-  "get_sh_install": 13316,
-  "get_sh_to_first_reply": 17536,
-  "start_to_ready": 2029
+  "drive_wall": 3654,
+  "get_sh_install": 8996,
+  "get_sh_to_first_reply": 15792,
+  "start_to_ready": 2978
  },
  "toolchain": "None",
  "v": 1

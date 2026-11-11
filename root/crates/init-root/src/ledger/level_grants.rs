@@ -42,11 +42,15 @@ const GRANTS: &[Grant] = &[
 
 /// Level comparisons that grant nothing: (file, text of the line, why).
 const NOT_GRANTS: &[(&str, &str, &str)] = &[
+    ("grant.rs", "ch.autonomy.max_level < level", "the ladder: a grant that lowers max_level caps the level (INV-8 (iii), v0.6.0)"),
+    ("ledger.rs", "d[\"direction\"] == \"cap\" && to > l.level", "`ledger --verify`: a cap record never raises the level (INV-8, v0.6.0)"),
     ("ledger.rs", "self.level >= 1 =>", "the ladder: the harm-rate demotion trigger (§7.3)"),
     ("ledger.rs", "if self.level >= cap", "the ladder: no climb past the cap"),
     ("ledger.rs", "(self.level < cap)", "the ladder's view: the next level's criteria"),
     ("link.rs", "if l.ch.autonomy.max_level < level", "the charter's max_level caps the level (a limit, not a grant)"),
     ("egress.rs", "\"routable\": i64::from(md.min_level) <= eff", "`egress stats` display"),
+    ("models.rs", "else if min_level > 0", "`models.list` / `model.select`: only a level-0 model can be the owner's default (providers v2 §3.7; \
+        a limit, not a grant)"),
 ];
 
 fn src() -> PathBuf {

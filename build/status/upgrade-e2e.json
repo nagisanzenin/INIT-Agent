@@ -1,32 +1,32 @@
 {
  "audit_verify_full": "0 before, after the upgrade, after the sandbox check, after the rollback",
  "broken_bundle": "probe failed, rolled back to the old binaries and tuple; the old install answered",
- "bundle": "init-v0.5.6-preview-macos-arm64.tar.gz",
- "commit": "930e35438a60a562a8196e174e1d6db94312b9d9",
+ "bundle": "init-v0.6.0-preview-macos-arm64.tar.gz",
+ "commit": "81a897a1d61c2d71a3efc950875ecfdbb4754e3d",
  "drives": {
   "full": {
    "idle": true,
    "rc": 0,
    "reply": "sandbox check done",
-   "wall_ms": 1541
+   "wall_ms": 2030
   },
   "hello1": {
    "idle": true,
    "rc": 0,
    "reply": "hello from the mock",
-   "wall_ms": 716
+   "wall_ms": 2481
   },
   "hello2": {
    "idle": true,
    "rc": 0,
    "reply": "hello from the mock",
-   "wall_ms": 1104
+   "wall_ms": 1290
   },
   "ws": {
    "idle": true,
    "rc": 0,
    "reply": "sandbox check done",
-   "wall_ms": 2022
+   "wall_ms": 1909
   }
  },
  "incompatible_body": "refused (stdio-jsonl/1 vs stdio-jsonl/2); lineage, journal, binaries unchanged",
@@ -71,14 +71,14 @@
  },
  "test_bundle": null,
  "times_ms": {
-  "broken_upgrade_and_rollback": 19064,
-  "total": 113516,
-  "upgrade": 15681
+  "broken_upgrade_and_rollback": 20559,
+  "total": 83576,
+  "upgrade": 16124
  },
  "tuples": {
   "after_broken": {
-   "body": "b55ff06596c5d5fec1d220c1f3cfdfca068e0dbb1b1f892f231f06681aa6d560",
-   "current": "t223033285850",
+   "body": "08a883939e60c5a2ac9ac2c6a6a6721ec6f745ba06568baa43f166b630c8ff3a",
+   "current": "t4588631fec17",
    "ext": {
     "components": [
      {
@@ -92,49 +92,21 @@
     ],
     "set": "c6f0f0d4a745"
    },
-   "kernel": "8cc6e353420f01d6edb806aef6e51fcd83eb8c110533aa3fcd763741bdf2e8fc",
+   "kernel": "a8556a10aa814ea4a49ae7eed00158b0c325f223ec479ef4fae2c53e1df3aa8a",
    "kinds_tail": [
-    "zone_exit",
     "crash_loop",
     "rollback",
     "kernel_start",
     "zone_exit",
-    "stop"
+    "stop",
+    "rollback"
    ],
-   "lkg": "t223033285850",
-   "seq": 90
+   "lkg": "t4588631fec17",
+   "seq": 40
   },
   "before": {
-   "body": "b55ff06596c5d5fec1d220c1f3cfdfca068e0dbb1b1f892f231f06681aa6d560",
-   "current": "t6c69b53d8209",
-   "ext": {
-    "components": [
-     {
-      "name": "count-lines",
-      "sha256": "434626009ce5585af740fab72c7d924b9b5c41617b64d75216bf0807332327ed"
-     },
-     {
-      "name": "upgrade-probe",
-      "sha256": "47f158a3890743cf61ade4d63192efb1a36164fab3701911c87db1c844a17218"
-     }
-    ],
-    "set": "c6f0f0d4a745"
-   },
-   "kernel": "758ff9fa192a8185f66d1bcacfe36004c037476385055b50b21dcdfbd7fd1381",
-   "kinds_tail": [
-    "rollback",
-    "kernel_start",
-    "root_start",
-    "kernel_start",
-    "zone_start",
-    "access"
-   ],
-   "lkg": "t6c69b53d8209",
-   "seq": 67
-  },
-  "upgraded": {
-   "body": "b55ff06596c5d5fec1d220c1f3cfdfca068e0dbb1b1f892f231f06681aa6d560",
-   "current": "t223033285850",
+   "body": "08a883939e60c5a2ac9ac2c6a6a6721ec6f745ba06568baa43f166b630c8ff3a",
+   "current": "t944cd5889496",
    "ext": {
     "components": [
      {
@@ -149,6 +121,34 @@
     "set": "c6f0f0d4a745"
    },
    "kernel": "8cc6e353420f01d6edb806aef6e51fcd83eb8c110533aa3fcd763741bdf2e8fc",
+   "kinds_tail": [
+    "promotion",
+    "gate",
+    "gate",
+    "promotion",
+    "tuple",
+    "lkg"
+   ],
+   "lkg": "t944cd5889496",
+   "seq": 14
+  },
+  "upgraded": {
+   "body": "08a883939e60c5a2ac9ac2c6a6a6721ec6f745ba06568baa43f166b630c8ff3a",
+   "current": "t4588631fec17",
+   "ext": {
+    "components": [
+     {
+      "name": "count-lines",
+      "sha256": "434626009ce5585af740fab72c7d924b9b5c41617b64d75216bf0807332327ed"
+     },
+     {
+      "name": "upgrade-probe",
+      "sha256": "47f158a3890743cf61ade4d63192efb1a36164fab3701911c87db1c844a17218"
+     }
+    ],
+    "set": "c6f0f0d4a745"
+   },
+   "kernel": "a8556a10aa814ea4a49ae7eed00158b0c325f223ec479ef4fae2c53e1df3aa8a",
    "kinds_tail": [
     "kernel_start",
     "zone_start",
@@ -157,9 +157,9 @@
     "lkg",
     "audited"
    ],
-   "lkg": "t223033285850",
-   "seq": 75
+   "lkg": "t4588631fec17",
+   "seq": 22
   }
  },
- "version": "0.5.6-preview"
+ "version": "0.6.0-preview"
 }

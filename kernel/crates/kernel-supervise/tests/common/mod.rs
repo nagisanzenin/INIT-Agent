@@ -117,6 +117,8 @@ pub struct Opts {
     pub access: Option<Value>,
     /// ADR-011: the `hello` result's `extend` object (`{"mode":"free"}`); None: absent (gated).
     pub extend: Option<Value>,
+    /// v0.6.0: the `hello` result's `model` object (`{"effort": …}`); None: absent, as a Root that ignores no line.
+    pub model: Option<Value>,
     /// ADR-011: Root codes `change.open` answers with, in order, before it admits again
     /// (`extend.budget`, `extend.rollback_incompatible`, …).
     pub refuse_change_opens: Vec<String>,
@@ -531,6 +533,7 @@ impl Default for Opts {
             exited_first: false,
             access: None,
             extend: None,
+            model: None,
             refuse_change_opens: vec![],
             join_group: false,
         }
@@ -544,6 +547,9 @@ fn boot_block(o: &Opts) -> Value {
     }
     if let Some(x) = &o.extend {
         b["extend"] = x.clone();
+    }
+    if let Some(m) = &o.model {
+        b["model"] = m.clone();
     }
     b
 }

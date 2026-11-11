@@ -166,11 +166,17 @@ BIN_DIR="${INIT_BIN_DIR:-$HOME/.local/bin}"
 shq() { case "$1" in ''|*[!A-Za-z0-9/._+,:@%=-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;; *) printf '%s' "$1" ;; esac; }
 # rh_env: "INIT_ROOT_HOME=<ROOT_HOME> " when a new terminal would not find this ROOT_HOME (not ~/.init-root), else ""
 rh_env() { [ -n "$PW_HOME" ] && [ "$RH" = "$PW_HOME/.init-root" ] || printf 'INIT_ROOT_HOME=%s ' "$(shq "$RH")"; }
-# The uninstaller, as get.sh prints it (its UNINSTALL; tests/install checks they are the same): the current
-# uninstall.sh, downloaded and run from memory. v0.5.5 (review B of lane J): never this release's own copy, which
-# install.sh printed until v0.5.4: a fresh install's release folder (~/.local/share/init/<version>/) is the owner's, and
-# a full-access agent can change it. (An upgrade's copy, under ROOT_HOME/cache/upgrade/, is out of its reach.)
-uninstall_line() { printf '%s' "$(rh_env)"'/bin/bash -p -c '"'"'s="$(/usr/bin/curl -q -fsSL https://raw.githubusercontent.com/nagisanzenin/INIT-Agent/main/scripts/uninstall.sh)" && /bin/bash -p -c "$s" uninstall.sh'"'"; }
+# The uninstaller, as get.sh prints it (its uninstall_line; tests/install checks they are the same). v0.6.0: release
+# UNI_TAG's uninstall.sh asset, downloaded and run from memory only when its sha256 is UNI_SHA. From a bundle, that is the
+# bundle's own scripts/uninstall.sh, which get.sh checked against the release's signed SHA256SUMS before it ran this
+# script; from a source checkout, the uninstaller its get.sh pins (at a release's tag, that release's). It needs no
+# working INIT. Until v0.5.6 the line ran main's uninstall.sh, unsigned (REL-056 N2). Never a copy by its path, which
+# install.sh printed until v0.5.4: a fresh install's release folder (~/.local/share/init/<version>/), like a checkout, is
+# the owner's, and a full-access agent can change it.
+UNI_TAG=""; UNI_SHA="" # set below
+uninstall_line() {
+  printf '%s/bin/bash -p -c %s' "$(rh_env)" "'s=\"\$(/usr/bin/curl -q -fsSL https://github.com/nagisanzenin/INIT-Agent/releases/download/$UNI_TAG/uninstall.sh)\" && printf \"%s\\n\" \"\$s\" | /usr/bin/python3 -Ic \"import hashlib,sys;sys.exit(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()!=sys.argv[1] and sys.argv[2])\" $UNI_SHA \"the download is not the uninstall.sh of INIT $UNI_TAG: nothing ran\" && /bin/bash -p -c \"\$s\" uninstall.sh'"
+}
 rcmd() { printf '%s%s' "$(rh_env)" "$(shq "$RH/bin/init-root")"; [ $# = 0 ] || printf ' %s' "$*"; }
 # v0.5.3 (the post-release review of v0.5.2): `init-agent` is printed with its path too (get.sh's tilde and agent). A
 # bare `init-agent …` is "command not found" on a fresh Mac, whose PATH lacks ~/.local/bin. Under HOME the path is
@@ -241,38 +247,50 @@ path_line() { # the line that puts BIN_DIR LAST on PATH (v0.5.5; path_add says w
   else esc="$(printf '%s' "$d" | sed 's/[\\"$`]/\\&/g')"; fi
   printf 'export PATH="$PATH:%s"' "$esc"
 }
-path_old() { # the startup files whose INIT block is v0.5.4's for this BIN_DIR (BIN_DIR first on PATH), one per line
+path_old() { # v0.5.4's INIT blocks for this BIN_DIR (BIN_DIR first on PATH), one per line: <startup file> TAB <line
+  # number> TAB <that line> TAB <the line that adds BIN_DIR last instead>. The same scan as the launcher's doctor (v0.6.0).
   /usr/bin/python3 -I - "$PATH_BEGIN" "$BIN_DIR" "$HOME" "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/init-agent.fish" \
     "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile" <<'PY' 2>/dev/null || true
-import re, sys
+import os, re, sys
 begin, bindir, home, *files = sys.argv[1:]
 sh = lambda d: re.sub(r'([\\"$`])', r"\\\1", d)
 fq = lambda d: "'" + re.sub(r"([\\'])", r"\\\1", d) + "'"
 h = home.rstrip("/")
-old = {'export PATH="%s:$PATH"' % sh(bindir), "contains -- %s $PATH; or set -gx PATH %s $PATH" % (fq(bindir), fq(bindir))}
-if h and bindir.startswith(h + "/") and len(bindir) > len(h) + 1:
-    old.add('export PATH="$HOME/%s:$PATH"' % sh(bindir[len(h) + 1:]))
+ds = [sh(bindir)] + (["$HOME/" + sh(bindir[len(h) + 1:])] if h and bindir.startswith(h + "/") and len(bindir) > len(h) + 1 else [])
+old = {'export PATH="%s:$PATH"' % d: 'export PATH="$PATH:%s"' % d for d in ds}
+old["contains -- %s $PATH; or set -gx PATH %s $PATH" % (fq(bindir), fq(bindir))] = \
+    "contains -- %s $PATH; or set -gx PATH $PATH %s" % (fq(bindir), fq(bindir))
 for f in dict.fromkeys(files):
     try:
         with open(f, "rb") as fh:
             lines = fh.read().decode("utf-8", "surrogateescape").split("\n")
     except Exception:
         continue
-    if any(a == begin and b in old for a, b in zip(lines, lines[1:])):
-        print(f)
+    for i, (a, b) in enumerate(zip(lines, lines[1:])):
+        if a == begin and b in old:
+            sys.stdout.buffer.write(os.fsencode(f) + ("\t%d\t%s\t%s\n" % (i + 2, b, old[b])).encode())
 PY
 }
-path_old_note() { # a note for each v0.5.4 block (the upgrade never edits startup files, nor does a re-install); 1 if none
-  local f n=0 f_shell
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    n=1
-    case "$f" in *.fish) f_shell=fish ;; *) f_shell=sh ;; esac
-    say "  note: $(tilde "$f") puts $(tilde "$BIN_DIR") first on PATH (INIT's block from v0.5.4); INIT now adds it last, so a command you type is the system's, not a file an agent dropped there. To change it, make the block's middle line: $(SHELL="$f_shell" path_line)"
+PATH_OLD="" # 1: a v0.5.4 block is there; the install's last lines warn about it
+path_old_warn() { # v0.6.0 (the owner, 2 Nov): INIT never edits a startup file for this, so every install and upgrade
+  # ends with this warning while v0.5.4's block is there: the risk in one sentence, each file and line, and the line to
+  # put in its place. 1 when there is no such block.
+  local out f n line new
+  out="$(path_old)"
+  [ -n "$out" ] || return 1
+  say ""
+  say "WARNING: INIT's PATH block from v0.5.4 puts $(tilde "$BIN_DIR") before the system's folders on your PATH."
+  say "  With it first, a file INIT's agent puts in $(tilde "$BIN_DIR") (it can, with full access) runs instead of the system's command of the same name, such as sudo, git or bash."
+  while IFS="$(printf '\t')" read -r f n line new; do
+    say "  In $(tilde "$f"), line $n, change"
+    say "    $line"
+    say "  to"
+    say "    $new"
   done <<EOF
-$(path_old)
+$out
 EOF
-  [ $n = 1 ]
+  say "  INIT never edits your startup files, so this change is yours to make; then open a new terminal. Until then every"
+  say "  upgrade repeats this warning, and $(tilde "$BIN_DIR/init-agent") doctor checks for it at any time."
 }
 path_into() { # <file>: nothing when the block may go in it; `out` for a link out of HOME or not a regular file; else why
   # not, as words after the file's name. INIT's folders: ROOT_HOME, INIT_HOME, BIN_DIR, the defaults ~/.init-root and
@@ -343,10 +361,44 @@ if (link and h not in chain(os.path.dirname(real))) or (os.path.exists(f) and no
     print("out")
 PY
 }
+path_login_first() { # Linux, BIN_DIR not on PATH: the login file that puts BIN_DIR before $PATH from the next login, if any
+  # REV-D-EDGE D8: the stock ~/.profile of Ubuntu and Debian puts $HOME/.local/bin first `if [ -d … ]`. On an account
+  # that never had the folder it is not on PATH at install; the install creates it, and from the next login it is first
+  [ "$OS" = Linux ] || return 1
+  local h="${HOME%/}" forms f
+  forms="$(printf '%s' "$BIN_DIR" | sed 's/[][\\.*^$+?(){}|]/\\&/g')"
+  if [ -n "$h" ] && [[ "$BIN_DIR" == "$h"/?* ]]; then
+    local rel; rel="$(printf '%s' "${BIN_DIR#"$h"/}" | sed 's/[][\\.*^$+?(){}|]/\\&/g')"
+    forms="$forms|\\\$HOME/$rel|\\\$\\{HOME\\}/$rel|~/$rel"
+  fi
+  for f in "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bash_login"; do
+    [ -f "$f" ] && grep -qE "^[[:space:]]*(export[[:space:]]+)?PATH=[\"']?($forms):[\"']?\\\$\\{?PATH([^A-Za-z0-9_]|\$)" "$f" 2>/dev/null \
+      && { printf '%s' "$f"; return 0; }
+  done
+  return 1
+}
 path_step() { # step 6: the block, or why not; prints one line
   local f
-  path_old_note && return 0 # v0.5.5: a v0.5.4 block is there already: say so, and add no second one
-  case ":$PATH:" in *":$BIN_DIR:"*) return 0 ;; esac
+  # v0.5.5: a v0.5.4 block is there already: add no second one. v0.6.0: the install's last lines warn about it
+  local old o where=""; old="$(path_old)"
+  if [ -n "$old" ]; then
+    while IFS=$'\t' read -r o _; do case "$where" in *"$(tilde "$o")"*) ;; *) where="$where${where:+, }$(tilde "$o")" ;; esac; done <<<"$old"
+    PATH_OLD=1; say "  INIT's PATH block from v0.5.4 is in $where: no second block is added (see the WARNING at the end)"; return 0
+  fi
+  local p=":$PATH:"
+  case "$p" in *":$BIN_DIR:"*)
+    # the §4.3 review (S8): on PATH already, and before /usr/bin through another line (the stock ~/.profile of Ubuntu and
+    # Debian, pipx, uv): a command typed may be found there first. The doctor's warning, once, here (v0.5.5 listed it as
+    # a known limit; the install used to print nothing)
+    case "${p%%:"$BIN_DIR":*}:" in *":/usr/bin:"*) ;; *)
+      say "  WARNING: $(tilde "$BIN_DIR") comes before /usr/bin on this terminal's PATH. INIT's block adds it after the system's folders, so something else put it first (the stock ~/.profile of Ubuntu and Debian does whenever ~/.local/bin exists, and so do the installers of pipx and uv): look in your shell's startup files. $(tilde "$BIN_DIR/init-agent") doctor shows it again" ;;
+    esac
+    return 0 ;;
+  esac
+  local lf
+  if lf="$(path_login_first)"; then
+    say "  WARNING: $(tilde "$BIN_DIR") comes before /usr/bin on your PATH from your next login: $(tilde "$lf") puts it first once the folder exists (the stock ~/.profile of Ubuntu and Debian does), and this install creates it. INIT's block adds it after the system's folders, so look in $(tilde "$lf"). $(tilde "$BIN_DIR/init-agent") doctor shows it again"
+  fi
   if [ $NO_MODIFY_PATH = 1 ]; then say "  note: $BIN_DIR is not on your PATH (--no-modify-path: left as it is); add it: $(path_add "$BIN_DIR")"; return 0; fi
   f="$(path_file)" || { say "  note: $BIN_DIR is not on your PATH, and INIT does not edit the startup files of ${SHELL##*/}: add it yourself"; return 0; }
   # a link that leads out of HOME, or anything but a regular file: not written through (v0.5.4, the release review).
@@ -362,7 +414,9 @@ path_step() { # step 6: the block, or why not; prints one line
     *) say "  note: $BIN_DIR is not on your PATH, and $(tilde "$f") $why, so INIT does not write to it. Check it, then add this line to your shell's startup file yourself: $(path_line)"; return 0 ;;
   esac
   # this install's block only: another install's block names another directory (v0.5.4, the release review)
-  if [ -f "$f" ] && grep -qxF "$PATH_BEGIN" "$f" && grep -qxF "$(path_line)" "$f"; then say "  $(tilde "$f") already puts $BIN_DIR on PATH (INIT's block); open a new terminal, or run $(tilde "$BIN_DIR/init-agent") now"; return 0; fi
+  # v0.6.0 (user session us-new2: "added … to .zshrc", then "… is not on your PATH"): the closing hint then says what a new
+  # terminal has, not "not on your PATH"
+  if [ -f "$f" ] && grep -qxF "$PATH_BEGIN" "$f" && grep -qxF "$(path_line)" "$f"; then PATH_ADDED="$f"; say "  $(tilde "$f") already puts $BIN_DIR on PATH (INIT's block); open a new terminal, or run $(tilde "$BIN_DIR/init-agent") now"; return 0; fi
   mkdir -p "$(dirname "$f")" || { say "  note: cannot create $(dirname "$f"); add $BIN_DIR to PATH yourself: $(path_add "$BIN_DIR")"; return 0; }
   { if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo; fi; printf '%s\n%s\n%s\n' "$PATH_BEGIN" "$(path_line)" "$PATH_END"; } >>"$f" \
     || { say "  note: cannot write $(tilde "$f"); add $BIN_DIR to PATH yourself: $(path_add "$BIN_DIR")"; return 0; }
@@ -380,9 +434,18 @@ up_pipe() {
 if [ $BUNDLE = 1 ]; then # an unpacked release bundle: the release dir is this directory
   VERSION="$(sed -n 's/^ "version": "\(.*\)",*$/\1/p' "$REPO/MANIFEST.json" | head -1)"
   DIST="$REPO"
+  # v0.6.0: the release this bundle is (VERSION, as get.sh reads it: the tag without its v) and its uninstaller's sha256
+  UNI_TAG="$(head -n 1 "$REPO/VERSION" 2>/dev/null || true)"
+  case "$UNI_TAG" in ""|*[!0-9A-Za-z.-]*) UNI_TAG="" ;; *) UNI_TAG="v$UNI_TAG"
+    UNI_SHA="$(/usr/bin/python3 -I -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$REPO/scripts/uninstall.sh" 2>/dev/null || true)" ;;
+  esac
 else
   VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$REPO/root/Cargo.toml" | head -1)"
   DIST="$REPO/target/dist/v$VERSION"
+fi
+if [ -z "$UNI_TAG" ] || [ -z "$UNI_SHA" ]; then # a source checkout (or a bundle without them): what its get.sh pins
+  UNI_TAG="$(sed -n 's/^UNINSTALL_TAG=\([0-9A-Za-z.-]*\)$/\1/p' "$REPO/scripts/get.sh" 2>/dev/null || true)"
+  UNI_SHA="$(sed -n 's/^UNINSTALL_SHA256=\([0-9a-f]\{64\}\)$/\1/p' "$REPO/scripts/get.sh" 2>/dev/null || true)"
 fi
 
 # ---------------------------------------------------------------- 1. preflight
@@ -512,22 +575,12 @@ rustc_info() { # <rustc>: "<rustc -V>|<host>", or "" when it does not run
   [ -n "$i" ] && printf '%s|%s' "$(printf '%s\n' "$i" | sed -n 1p)" "$(printf '%s\n' "$i" | sed -n 's/^host: //p')"
   return 0
 }
-bundle_toolchain() {
-  local v="" h="" def="" alt="" c r i tcs tl dir name
-  TC=none; TCV="no Rust toolchain (self-evolution T0 only)"
-  if ! RUSTUP="$(command -v rustup)"; then
-    if RUSTC="$(command -v rustc)"; then # T1 and T2 build with rustup's toolchain: its wasm32-wasip2 target and clippy
-      v="$("$RUSTC" -V 2>/dev/null || true)"
-      TCV="${v:-a rustc} at $RUSTC, but no rustup (self-evolution T0 only: T1 and T2 build with rustup's Rust 1.97.1 and its wasm32-wasip2 target; the steps to add rustup are printed at the end)"
-    fi
-    return 0
-  fi
-  # v0.5.5 (the post-release review of v0.5.4): the toolchain RUST_ADD installs, by its folder, which is
-  # RUSTUP_HOME/toolchains/1.97.1-<host> (and only this host's is taken, below). It was
-  # "$(rustup run 1.97.1 rustc --print sysroot)", which fish before 3.4 cannot read (Ubuntu 22.04 ships fish 3.3.1).
-  RUST_FIX="$RUST_ADD"; RUST_SET='"$(rustup run 1.97.1 rustc --print sysroot)"'
-  [ -z "$HOST_TRIPLE" ] || RUST_SET="$(shq "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/1.97.1-$HOST_TRIPLE")"
-  RUSTC="$("$RUSTUP" which rustc 2>/dev/null || true)"
+rust197() { # rustup's Rust 1.97 for this host, into its caller's RUSTC, v (its rustc -V, else the default's, else ""),
+  # h (its host), def (the rustc -V of the toolchain rustup resolves: RUSTUP_TOOLCHAIN, else the default) and alt (1 when
+  # that toolchain is not the one taken). The toolchain rustup resolves when it is one; else (the default is another Rust,
+  # another host's, or none) an installed 1.97 toolchain for this host: 1.97.1, then the 1.97 channel, then any 1.97.N
+  local c r i tcs
+  RUSTC="$(RUSTUP_AUTO_INSTALL=0 "$RUSTUP" which rustc 2>/dev/null || true)" # asked only: never an install
   if [ -x "$RUSTC" ]; then i="$(rustc_info "$RUSTC")"; def="${i%%|*}"; v="$def"; h="${i#*|}"; fi
   case "$v" in rustc\ 1.97.*) [ -z "$HOST_TRIPLE" ] || [ "$h" = "$HOST_TRIPLE" ] || v="" ;; esac
   case "$v" in rustc\ 1.97.*) ;; *) # the default is another Rust (or another host's), or none: an installed 1.97 toolchain
@@ -544,6 +597,23 @@ bundle_toolchain() {
         RUSTC="$r"; v="${i%%|*}"; h="${i#*|}"; alt=1; break ;; esac
     done ;;
   esac
+}
+bundle_toolchain() {
+  local v="" h="" def="" alt="" r tl dir name
+  TC=none; TCV="no Rust toolchain (self-evolution T0 only)"
+  if ! RUSTUP="$(command -v rustup)"; then
+    if RUSTC="$(command -v rustc)"; then # T1 and T2 build with rustup's toolchain: its wasm32-wasip2 target and clippy
+      v="$("$RUSTC" -V 2>/dev/null || true)"
+      TCV="${v:-a rustc} at $RUSTC, but no rustup (self-evolution T0 only: T1 and T2 build with rustup's Rust 1.97.1 and its wasm32-wasip2 target; the steps to add rustup are printed at the end)"
+    fi
+    return 0
+  fi
+  # v0.5.5 (the post-release review of v0.5.4): the toolchain RUST_ADD installs, by its folder, which is
+  # RUSTUP_HOME/toolchains/1.97.1-<host> (and only this host's is taken, below). It was
+  # "$(rustup run 1.97.1 rustc --print sysroot)", which fish before 3.4 cannot read (Ubuntu 22.04 ships fish 3.3.1).
+  RUST_FIX="$RUST_ADD"; RUST_SET='"$(rustup run 1.97.1 rustc --print sysroot)"'
+  [ -z "$HOST_TRIPLE" ] || RUST_SET="$(shq "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/1.97.1-$HOST_TRIPLE")"
+  rust197
   case "$v" in
     rustc\ 1.97.*)
       dir="$(cd "$(dirname "$RUSTC")/.." 2>/dev/null && pwd -P)" || { TCV="the folder of $RUSTC cannot be read (self-evolution T0 only)"; return 0; }
@@ -568,6 +638,25 @@ bundle_toolchain() {
     *) TCV="$v is not 1.97.x, and rustup has no 1.97 toolchain (self-evolution T0 only until: $RUST_ADD, then the steps printed at the end)" ;;
   esac
 }
+checkout_toolchain() { # a source checkout: rustup's Rust 1.97 for this host (rust197), or the install stops
+  # v0.6.0: it was the toolchain `rustup which rustc` resolves, so a default of another version (`stable`, 1.99.1 since
+  # 3 Nov) was refused with 1.97.1 installed. release.sh builds with the one found (RUST_TC); the owner's default stays
+  # as it is, and nothing is installed.
+  local v="" h="" def="" alt="" w tl dir
+  command -v rustup >/dev/null || [ -x "$PW_HOME/.cargo/bin/rustup" ] || die "rustup not found: install Rust from https://rustup.rs (toolchain 1.97), or install a release bundle with scripts/get.sh, which installs Rust 1.97.1 for you"
+  RUSTUP="$(command -v rustup || echo "$PW_HOME/.cargo/bin/rustup")"
+  rust197
+  case "$v" in rustc\ 1.97.*) ;; *) w="${def:-no default toolchain}"
+    [ -z "$def" ] || [ -z "$HOST_TRIPLE" ] || [ "$h" = "$HOST_TRIPLE" ] || w="$w, built for $h"
+    die "need rustc 1.97.x, found: $w, and rustup has no 1.97 toolchain for this machine. Add it (your default toolchain stays as it is): $RUST_ADD" ;;
+  esac
+  dir="$(cd "$(dirname "$RUSTC")/.." && pwd -P)" || die "the folder of $RUSTC cannot be read"
+  RUST_TC="${dir##*/}"
+  [ -x "$(dirname "$RUSTC")/cargo-clippy" ] || die "rustup's toolchain $RUST_TC has no clippy, which the gate's G0 runs: rustup component add --toolchain $RUST_TC clippy"
+  tl="$("$RUSTUP" target list --installed --toolchain "$RUST_TC" 2>/dev/null || true)"
+  printf '%s\n' "$tl" | grep -qx wasm32-wasip2 || die "missing target: rustup target add --toolchain $RUST_TC wasm32-wasip2"
+  TC="$dir"; TCV="$v"; [ -z "$alt" ] || TCV="$v, rustup's toolchain $RUST_TC${def:+ (your default is $def)}"
+}
 if [ $UPGRADE = 1 ] && [ $BUNDLE = 1 ]; then
   # the upgrade keeps the toolchain install.json records (init-root toolchain --set changes it); a rustup found on
   # PATH would run as you, and the agent can write the directories it lives in
@@ -578,12 +667,7 @@ elif [ $BUNDLE = 1 ]; then
   # extension source).
   bundle_toolchain
 else
-  command -v rustup >/dev/null || [ -x "$PW_HOME/.cargo/bin/rustup" ] || die "rustup not found: install Rust from https://rustup.rs (toolchain 1.97), or install a release bundle with scripts/get.sh, which installs Rust 1.97.1 for you"
-  RUSTUP="$(command -v rustup || echo "$PW_HOME/.cargo/bin/rustup")"
-  RUSTC="$("$RUSTUP" which rustc 2>/dev/null)" || die "rustup has no default toolchain: rustup default 1.97.1"
-  case "$("$RUSTC" -V)" in rustc\ 1.97.*) ;; *) die "need rustc 1.97.x, found: $("$RUSTC" -V)" ;; esac
-  "$RUSTUP" target list --installed 2>/dev/null | grep -qx wasm32-wasip2 || die "missing target: rustup target add wasm32-wasip2"
-  TC="$(cd "$(dirname "$RUSTC")/.." && pwd -P)"; TCV="$("$RUSTC" -V)"
+  checkout_toolchain
 fi
 # The launcher bakes ROOT_HOME into a double-quoted bash line, and from v0.5.4 its upgrade trusts that value alone: a
 # character the shell would read there is refused, never written.
@@ -701,7 +785,8 @@ fi
 if [ $NO_SERVICE = 0 ] && [ $UPGRADE = 0 ] && [ "$HOME" != "$PW_HOME" ]; then
   die "HOME ($HOME) is not your passwd home ($PW_HOME); the service needs the real HOME (or pass --no-service)"
 fi
-say "$PLATFORM · $TCV · git $GITV · free $(( $(free_mb) / 1024 )) GiB"
+# v0.6.0 (user session v0.6.0-new): the toolchain INIT will use, named as that (get.sh's line says what its run installed)
+say "$PLATFORM · Rust for INIT: $TCV · git $GITV · free $(( $(free_mb) / 1024 )) GiB"
 [ $BUNDLE = 1 ] && say "release bundle $REPO"
 say "ROOT_HOME $RH"
 say "INIT_HOME $IH"
@@ -745,7 +830,8 @@ else
   [ $WITH_TESTS = 1 ] || ARGS+=(--skip-tests)
   [ $ALLOW_DIRTY = 1 ] && ARGS+=(--allow-dirty)
   say "building with scripts/release.sh ${ARGS[*]:-} (the first build takes about 10 minutes on an idle machine; later builds reuse cargo's cache)"
-  "$REPO/scripts/release.sh" ${ARGS[@]+"${ARGS[@]}"} || die "release build failed"
+  # with the toolchain checkout_toolchain found, through rustup's cargo and rustc (v0.6.0)
+  PATH="$(dirname "$RUSTUP"):$PATH" RUSTUP_TOOLCHAIN="$RUST_TC" "$REPO/scripts/release.sh" ${ARGS[@]+"${ARGS[@]}"} || die "release build failed"
 fi
 SEED_BUNDLE="$(ls "$DIST"/seed/seed-v*.bundle | head -1)"
 for f in init-root init-kernel initctl; do [ -x "$DIST/$f" ] || die "the release has no $f"; done
@@ -877,7 +963,7 @@ sys.exit(0)' "$RH/run/root.lock"
   set -e
   case $URC in
     0) ;;
-    4) svc_start; say ""; say "INIT already runs v$VERSION; nothing to do."; exit 0 ;;
+    4) svc_start; say ""; say "INIT already runs v$VERSION; nothing to do."; path_old_warn || true; exit 0 ;;
     3) svc_start; die "the upgrade was refused (above); nothing was changed" ;;
     *) svc_start; die "the upgrade failed (exit $URC, above); the old install was left as it was" ;;
   esac
@@ -892,7 +978,6 @@ sys.exit(0)' "$RH/run/root.lock"
       || die "the commit failed (above). $(left_stopped "$(rcmd upgrade --commit)" "to go back to the old version instead: $(rcmd upgrade --rollback)")"
     keep_get
     svc_start
-    path_old_note || true # v0.5.5: a v0.5.4 PATH block puts BIN_DIR first; the upgrade says so and edits nothing
     # v0.5.4 (review 6): named for what it measures, as the fresh install's line is; get.sh prints the whole run's total
     ELAPSED=$(( $(date +%s) - T_START ))
     cat <<EOF
@@ -903,6 +988,7 @@ it evolved: this release's new starting body (its prompts, skills and tools) is 
 to do; merging is planned.
 Open INIT: $(tilde "$BIN_DIR/init-agent")
 EOF
+    path_old_warn || true # v0.5.5: a v0.5.4 PATH block puts BIN_DIR first; the upgrade says so and edits nothing
     exit 0
   fi
   # the probe failed: back to the old binaries (this release's Root rolls back; an older Root that knows how is the fallback)
@@ -921,6 +1007,7 @@ EOF
   say ""
   say "The upgrade to v$VERSION failed its health probe and was rolled back: INIT runs its old version, unchanged."
   say "The probe's log: $RH/logs/upgrade-probe.log"
+  path_old_warn || true
   exit 1
 fi
 
@@ -997,7 +1084,7 @@ say "INIT installs with these settings (its charter, $RH/charter.toml):"
 say "  disk floor   keep $(val quotas.disk_min_free_gib) GiB free; INIT pauses new work below it                       (--disk-floor N)"
 say "  spending     shown against \$$(val money.day_usd) a day and \$$(val money.total_usd) in total; tracked, not a cap     (--day-usd X --total-usd X)"
 say "               the one dollar limit the Root enforces is a goal's budget (/goal ... usd=1.00); set a limit at your provider too"
-say "  autonomy     starts at L0 and may earn up to L$(val autonomy.max_level)                                       (--max-level N)"
+say "  autonomy     starts at L0; levels above L0 are not built yet (the charter allows up to L$(val autonomy.max_level))  (--max-level N)"
 if [ "$ACCESS_EFF" = workspace ]; then
   say "  access       workspace: reads your home except secrets, writes the folder init-agent starts in    (--access full|workspace)"
 else
@@ -1147,8 +1234,8 @@ fi
 
 ELAPSED=$(( $(date +%s) - T_START ))
 PATH_HINT="" # the README's bare `init-agent` needs BIN_DIR on PATH; a default macOS PATH lacks ~/.local/bin (REL-051)
-if [ -n "$PATH_ADDED" ]; then PATH_HINT="   (in a new terminal, init-agent alone: $(tilde "$PATH_ADDED") now puts $(tilde "$BIN_DIR") on PATH)"
-else case ":$PATH:" in *":$BIN_DIR:"*) ;; *) PATH_HINT="   ($BIN_DIR is not on your PATH; to type just init-agent, add: $(path_add "$BIN_DIR"))" ;; esac; fi
+if [ -n "$PATH_ADDED" ]; then PATH_HINT="   (in a new terminal, init-agent alone: $(tilde "$PATH_ADDED") puts $(tilde "$BIN_DIR") on PATH; this terminal does not have it yet)"
+elif [ -z "$PATH_OLD" ]; then case ":$PATH:" in *":$BIN_DIR:"*) ;; *) PATH_HINT="   ($BIN_DIR is not on your PATH; to type just init-agent, add: $(path_add "$BIN_DIR"))" ;; esac; fi
 cat <<EOF
 
 INIT v$VERSION is installed (install.sh took $(( ELAPSED / 60 )) min $(( ELAPSED % 60 )) s).
@@ -1163,8 +1250,8 @@ Your limits: $RH/charter.toml (edit, then: $(rcmd charter check --apply)).
 Logs:        $RH/logs/ (the Root), $IH/state/kernel/logs/ (the kernel and the body)
 Upgrade:     $(tilde "$BIN_DIR/init-agent") upgrade (keeps what INIT has become: its body, lineage, keys and charter)
 Uninstall:   $(uninstall_line)
-             (moves both homes to the Trash; it downloads the current uninstaller and runs it from memory, not the copy
-             in this release's folder, which a full-access agent can change)
+             (moves both homes to the Trash; it downloads the uninstaller of INIT $UNI_TAG from its release page and runs it
+             from memory, only when its SHA-256 is the one in the line, which that release signed; it needs no working INIT)
 EOF
 if [ "$ACCESS_EFF" = workspace ]; then
   cat <<EOF
@@ -1178,6 +1265,31 @@ Access:      FULL (default): the agent can read and write your files and use the
              (docs/adr/012-full-access-by-default.md).
 EOF
 fi
+# GATEWAIT (user session v0.6.0-new: the first self-change waited 31 min for this build, and nothing had said it would):
+# with a toolchain recorded, the kernel builds the dependency cache in the background (L5-3, `[supervise] deps_prewarm`)
+# when it has no entry for the running body's dependencies and the toolchain is there: 120 s after its gate environment
+# is ready, with 2 jobs. That is a fresh install, and an upgrade from v0.5.6 or older (v0.6.0's key scheme is new); a
+# later upgrade that keeps the dependency set, or a toolchain that is gone, builds nothing, so the line says "if"
+# (REV-I I2-N3). The band is the kernel's own first-run estimate for this platform (promote/wait.rs `PREWARM_PRIORS`:
+# 900-2,000 s on macOS, 1,250-2,750 s on Linux; the top on macOS is the one measured run, 33 min at load 50-67). With no
+# toolchain (--no-rust and no rustup Rust: T0) nothing is built and nothing is said. REV-I I-S5: an upgrade keeps
+# install.json's record; it is read here.
+bg_build_line() {
+  local band="about 15-33 min on a Mac"
+  [ "$OS" = Linux ] && band="about 21-46 min on Linux"
+  cat <<EOF
+Self-changes: if INIT needs to build its dependency cache (on a fresh install, and after an upgrade from v0.5.6 or
+             older), it does so in the background about 2 min after the Root starts
+             (2 compiler jobs, $band, a rough estimate). A self-change asked for while that build
+             runs waits for it, and the checks panel says so; one asked for before it starts builds the
+             dependencies itself.
+EOF
+}
+case "$TC" in
+  none) ;;
+  kept) if /usr/bin/python3 -I -c 'import json,sys; sys.exit(0 if isinstance(json.load(open(sys.argv[1])).get("toolchain"), str) else 1)' "$RH/install.json" 2>/dev/null; then bg_build_line; fi ;;
+  *) bg_build_line ;;
+esac
 if [ "$TC" = none ]; then
   # `init-root toolchain --set` needs the Root's lock, and `init-root stop` (/root stop) stops only the agent: stop the
   # Root itself, as the Root's own hint says (install.rs `evolution`, `stop_hint`, `start_hint`)
@@ -1199,3 +1311,5 @@ then$([ "$RUST_FIX" != "$RUST_ADD" ] || [ -z "$HOST_TRIPLE" ] || echo ", once ru
   $RSTART
 EOF
 fi
+# v0.6.0: the last lines, so that they are seen (get.sh prints only its total after them)
+[ -z "$PATH_OLD" ] || path_old_warn || true

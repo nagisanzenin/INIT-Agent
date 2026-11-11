@@ -1,0 +1,6 @@
+test: a type error in test code only (gate corpus K3)
+
+Why: the L5 control corpus needs a candidate that builds but fails `check --all-targets`.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

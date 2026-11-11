@@ -572,6 +572,13 @@ pub struct RootVersion {
     pub version: String,
 }
 
+/// `model` in the boot block (v0.6.0).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootModel {
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
 /// The `hello` result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BootBlock {
@@ -583,6 +590,10 @@ pub struct BootBlock {
     /// charter reload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extend: Option<Value>,
+    /// v0.6.0: `{effort}`, sent only when the Root ignores a `[model] effort` line the selected model does not take;
+    /// the kernel runs `effort` (null: none) instead of the line. Absent: the config as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<RootModel>,
     pub boot: BootInfo,
     pub charter_sha256: String,
     pub ladder: LadderInfo,

@@ -58,6 +58,16 @@ impl ProxyCtl for KernelProxy {
         });
     }
 
+    fn set_default_model(&self, provider: &str, model: &str) {
+        self.with(|h| h.set_default_model(provider, model));
+    }
+
+    fn set_body_pid(&self, scope: &str, pid: Option<i32>) {
+        self.with(|h| {
+            let _ = h.set_body_pid(scope, pid);
+        });
+    }
+
     fn shutdown(&self, grace: Duration) {
         self.with(|h| h.shutdown(grace));
     }
@@ -88,6 +98,17 @@ impl KernelGate {
     pub fn new(proxy: Arc<KernelProxy>, home: &Path, provider: &str, model: &str, sup: kernel_supervise::supervisor::Handle) -> KernelGate {
         KernelGate { proxy, home: home.to_path_buf(), provider: provider.into(), model: model.into(), sup }
     }
+
+    /// The live body's model (providers v2 §3.7: `model.json` may have changed it since start): the probes boot from
+    /// the live `boot.json`, so their lanes are labelled with its model.
+    fn live_model(&self) -> (String, String) {
+        std::fs::read(self.home.join(init_proto::files::paths::BOOT))
+            .ok()
+            .and_then(|b| init_proto::files::decode::<init_proto::files::BootFile>(&b).ok())
+            .map(|b| (b.model.provider, b.model.model))
+            .filter(|(p, m)| !p.is_empty() && !m.is_empty())
+            .unwrap_or_else(|| (self.provider.clone(), self.model.clone()))
+    }
 }
 
 impl GateProxy for KernelGate {
@@ -106,7 +127,7 @@ impl GateProxy for KernelGate {
             LaneKind::Run => ScopeKind::Run,
         };
         let level = self.sup.latest().map(|s| s.level).unwrap_or(0);
-        let label = Label { sha: sha.into(), boot_reason: reason.into(), model: self.model.clone(), level: Level::from_u8(level) };
+        let label = Label { sha: sha.into(), boot_reason: reason.into(), model: self.live_model().1, level: Level::from_u8(level) };
         h.open_scope(OpenScope { scope_id: id.into(), kind, job_id: Some(job.into()), visibility: if kernel_only { Visibility::Kernel } else { Visibility::Agent }, cap_musd: cap, label, socket: socket.into() })
             .map_err(|e| format!("{e:?}"))
     }
@@ -117,7 +138,8 @@ impl GateProxy for KernelGate {
         self.proxy.handle().and_then(|h| h.scope_summary(id).ok()).unwrap_or(Value::Null)
     }
     fn request_reservation_musd(&self) -> Option<u64> {
-        self.proxy.handle()?.request_reservation_musd(&self.provider, &self.model)
+        let (p, m) = self.live_model();
+        self.proxy.handle()?.request_reservation_musd(&p, &m)
     }
     fn money_enforced(&self) -> bool {
         self.proxy.handle().is_none_or(|h| h.money_enforced())
@@ -126,6 +148,11 @@ impl GateProxy for KernelGate {
         let h = self.proxy.handle().ok_or("the proxy is not running")?;
         let caps = kernel_proxy::RunCaps { max_turns: Some(c.max_turns), max_output_tokens: Some(c.max_output_tokens), max_input_tokens: Some(c.max_input_tokens) };
         h.set_run_caps(id, caps).map_err(|e| format!("{e:?}"))
+    }
+    fn set_body_pid(&self, scope_id: &str, pid: i32) {
+        if let Some(h) = self.proxy.handle() {
+            let _ = h.set_body_pid(scope_id, Some(pid));
+        }
     }
     fn request(&self, req_id: &str) -> Option<RequestView> {
         let family = if self.provider == "anthropic" { kernel_proxy::tap::Family::Anthropic } else { kernel_proxy::tap::Family::OpenAiChat };

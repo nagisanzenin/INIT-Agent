@@ -1,7 +1,8 @@
 //! Measurement cost (kernel/proxy.md §3.10.3) and reservations (§3.6): price windows, long-context
 //! tiers, multipliers. Integer pico-USD only.
 
-use crate::config::{ModelTable, Prices, Provider};
+use crate::config::{ModelTable, Prices, Provider, Schedule};
+use std::collections::BTreeMap;
 use crate::money::mul_div;
 use crate::tap::Usage;
 use crate::time::{civil_from_days, date_at_offset, weekday};
@@ -13,14 +14,26 @@ pub const PPM_ONE: u64 = 1_000_000;
 /// matching window (half-open `[from, to)` in the schedule's offset), else the default. No schedule:
 /// `standard`.
 pub fn window_at(p: &Provider, ms: u64) -> String {
-    let Some(s) = &p.schedule else {
+    window_in(p.schedule.as_ref(), ms)
+}
+
+/// The window of `m` at `ms`: the row's own schedule (a row from the Root's view), else the provider's.
+pub fn window_for(p: &Provider, m: &ModelTable, ms: u64) -> String {
+    match &m.schedule {
+        Some(own) => window_in(own.as_ref(), ms),
+        None => window_at(p, ms),
+    }
+}
+
+fn window_in(s: Option<&Schedule>, ms: u64) -> String {
+    let Some(s) = s else {
         return "standard".into();
     };
     if !s.default_dates.is_empty()
         && s.default_dates
             .contains(&date_at_offset(ms, s.dates_offset_min))
     {
-        return s.default.clone();
+        return s.holiday_window.clone();
     }
     let local = ms as i64 + s.offset_min * 60_000;
     let days = local.div_euclid(86_400_000);
@@ -120,13 +133,34 @@ pub fn neutral(v: &str) -> bool {
     )
 }
 
+/// The prompt tokens a long-context tier is measured by: all of them, or the uncached ones (`measure`).
+pub fn tier_tokens(m: &ModelTable, u: &Usage) -> u64 {
+    if m.tier_uncached { u.input_uncached } else { u.input_total() }
+}
+
+/// The multipliers that price `m`'s modifiers: the row's own (the Root's view), else the provider's.
+pub fn multipliers<'a>(p: &'a Provider, m: &'a ModelTable) -> &'a BTreeMap<String, u64> {
+    m.multipliers.as_ref().unwrap_or(&p.multipliers)
+}
+
+/// [`multiplier_ppm`] for a row, times its provider's account fee.
+pub fn multiplier_for(p: &Provider, m: &ModelTable, modifiers: &[String]) -> (u64, bool) {
+    let (f, unpriced) = multiplier_in(multipliers(p, m), modifiers);
+    let v = (f as u128) * (m.fee_ppm as u128) / (PPM_ONE as u128);
+    (u64::try_from(v).unwrap_or(u64::MAX), unpriced)
+}
+
 /// The multiplier for a set of `"<key>:<value>"` modifiers. Returns `(ppm, unpriced)`: a modifier
 /// without a configured multiplier is charged at the largest configured one and flagged.
 pub fn multiplier_ppm(p: &Provider, modifiers: &[String]) -> (u64, bool) {
+    multiplier_in(&p.multipliers, modifiers)
+}
+
+fn multiplier_in(table: &BTreeMap<String, u64>, modifiers: &[String]) -> (u64, bool) {
     let mut m: u128 = PPM_ONE as u128;
     let mut unpriced = false;
     for k in modifiers {
-        let f = match p.multipliers.get(k) {
+        let f = match table.get(k) {
             Some(f) => *f,
             None => {
                 let v = k.split_once(':').map(|x| x.1).unwrap_or("");
@@ -134,7 +168,7 @@ pub fn multiplier_ppm(p: &Provider, modifiers: &[String]) -> (u64, bool) {
                     continue;
                 }
                 unpriced = true;
-                p.multipliers
+                table
                     .values()
                     .copied()
                     .max()

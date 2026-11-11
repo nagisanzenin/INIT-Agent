@@ -1,7 +1,7 @@
 {
- "body_sha256": "08a883939e60c5a2ac9ac2c6a6a6721ec6f745ba06568baa43f166b630c8ff3a",
- "bundle": "init-v0.5.6-preview-macos-arm64.tar.gz",
- "bundle_bytes": 55407325,
+ "body_sha256": "6d63873134f0d56a9d59e363f4ff03f5d18e983e048761d204913a15afef9662",
+ "bundle": "init-v0.6.0-preview-macos-arm64.tar.gz",
+ "bundle_bytes": 57588855,
  "checks": {
   "gate_g0_to_g3_pass": true,
   "genesis_body_is_prebuilt": true,
@@ -18,32 +18,32 @@
  "promote": {
   "error": null,
   "job": "j-000001",
-  "sha": "05befe0ba4e5edc785ad9d0a9a615be13e5632ce",
+  "sha": "805318561a2e5251856e830eb0432edd3f0e278a",
   "stages": [
    {
     "pass": true,
     "stage": "G0",
-    "wall_ms": 1284445
+    "wall_ms": 401778
    },
    {
     "pass": true,
     "stage": "G1",
-    "wall_ms": 3330
+    "wall_ms": 1392
    },
    {
     "pass": true,
     "stage": "G2",
-    "wall_ms": 26911
+    "wall_ms": 26013
    },
    {
     "pass": true,
     "stage": "G3",
-    "wall_ms": 822352
+    "wall_ms": 293057
    },
    {
     "pass": true,
     "stage": "handoff",
-    "wall_ms": 5582
+    "wall_ms": 4349
    }
   ],
   "state": "succeeded"
@@ -51,11 +51,11 @@
  "reply": "hello from the mock",
  "rust": "installed by get.sh into the test home",
  "times_ms": {
-  "drive_wall": 824,
-  "get_sh_install": 106666,
-  "get_sh_to_first_reply": 111855,
-  "promote_wait": 2145910,
-  "start_to_ready": 3502
+  "drive_wall": 613,
+  "get_sh_install": 100371,
+  "get_sh_to_first_reply": 102949,
+  "promote_wait": 729442,
+  "start_to_ready": 1803
  },
  "toolchain": "/Users/quanduong/Documents/INIT Agent/target/test-homes/ub2/home/.rustup/toolchains/1.97.1-aarch64-apple-darwin",
  "v": 1

@@ -1,40 +1,51 @@
-# linux-x86_64: build the Linux x86_64 bundle and run the bundle e2e matrix on it (v0.5.0 L2; lane LINUX-PROV).
+# linux-x86_64: the one Linux x86_64 run of a release (docs/release-protocol.md §4 and §5, "Linux x86_64").
 #
-# DRAFT FOR THE OWNER'S REVIEW. It is not in .github/workflows/ and was never pushed: adding a workflow to the public
-# repository is the owner's decision. To enable it: pin each `uses:` to a commit SHA, copy this file to
-# .github/workflows/linux-x86_64.yml, commit, push. Hosted standard runners are free for a public repository; in a
-# private one each run bills about 120-180 minutes (docs/platforms.md §3.7.4).
+# v0.6.0-preview (lane CI-PREP, build/handoff-060/ci/CI-PREP.md). It lives only on the private repository's branch
+# ci/linux-x86_64 (the release candidate plus this file), and it runs once per release: 2,000 Actions minutes a month,
+# $0 overage. It runs at $0 on the mock model (init-mockllm) only: no secret, no key, no live provider, no credential.
 #
-# Why hosted: the owner's M2 cannot run x86_64 Linux. Its Docker Desktop has no amd64 emulation (`exec format error`;
-# build/status/LINUX-X64.md), and under emulation the zone's x86_64 seccomp filter would see the host's syscall
-# architecture anyway. A hosted ubuntu-24.04 runner is a real x86_64 kernel in a disposable VM.
-#
-# It runs at $0 on the mock model (init-mockllm) only: no secret, no key, no live provider. Two jobs:
-#   bundle  The same recipe as the linux-arm64 bundle of v0.4.1 (build/status/REL-041.md): a debian:bookworm-slim
-#           container (glibc 2.36, so the bundle runs on Debian 12+, Ubuntu 23.04+), bubblewrap 0.13.0 built from the
-#           sha256-checked upstream tarball, rustup 1.97.1 + wasm32-wasip2 + clippy, a normal user (the runner's uid).
-#           First the Linux zone qualification on x86_64 (the real seccomp filter with its x32 guard, bwrap, pidfd,
-#           memwatch: the step ci/local.sh runs on Linux), then scripts/bundle.sh: release.sh --from-head, the
-#           install-mode kernel builds the prebuilt body inside the Linux Build zone, G1, and the target-triple checks.
-#           The build container needs user namespaces, so this job turns off Ubuntu's AppArmor userns restriction on
-#           this disposable VM; the e2e job tests the documented fix instead.
-#   e2e     On the runner itself, as a user would: Ubuntu 24.04's own kernel, AppArmor with
-#           kernel.apparmor_restrict_unprivileged_userns=1, no Rust on PATH. bubblewrap 0.13.0 at /usr/bin/bwrap, then
-#           the AppArmor step docs/platforms.md §3.4.6 prints for Ubuntu 24.04 (its profile path is UNVERIFIED there:
-#           this records whether it works, and falls back to the sysctl, the documented weaker option, only to keep
-#           testing). Then scripts/bundle-e2e.sh on the bundle: hello (get.sh installs Rust into the test home), --pause,
-#           and --t2 (a no-op T2 promote through G0-G3 in the x86_64 Build zone). The same matrix as linux-arm64, plus T2.
+# Three jobs, cheapest and likeliest to fail first, each started only when the one before it passed:
+#   peer    (a, about 12 min) On the runner itself (Ubuntu 24.04, its kernel and AppArmor): the Root compiled on Linux,
+#           INIT's one-time AppArmor step (the install.sh --print-apparmor commands; the Root's zone then runs through
+#           the root-owned copies, as on a user's machine), and the Linux half of the peer checks that have never run on
+#           Linux, as ROOTFIX2.md lists them: the unit line (sys::tests::launched*: /proc, start times, namespace pid,
+#           REV-D-ROOT RD-B1; the egress refusal before the body, RD-N2), redteam's rt_peer and siwc's b1_ against a real test-fixtures
+#           Root with the fake kernel in the bwrap zone, and siwc with this tree's init-mockllm (--oauth: no SKIP).
+#           The tree is bind-mounted at /w: test-fixtures Roots refuse homes over 80 bytes (install.rs MAX_HOME), and
+#           the runner's workspace path makes root/target/test-homes/redteam/peerfx/rh 88 bytes long.
+#   bundle  (b1, about 27 min) The recipe of v0.5.6's run 41316784876: a debian:bookworm-slim container (glibc 2.36),
+#           bubblewrap 0.13.0 from the sha256-checked upstream tarball, rustup 1.97.1 + wasm32-wasip2 + clippy, the
+#           runner's uid; the Linux zone qualification (seccomp with the x32 guard, bwrap, pidfd, memwatch); then
+#           scripts/bundle.sh (release.sh --from-head, the prebuilt body built by the install-mode kernel inside the
+#           Linux Build zone, G1, the target-triple checks); then scripts/glibc-floor.py on the unpacked bundle, which
+#           must not exceed get.sh's GLIBC_MIN, and the bundle's uninstall.sh must be the one get.sh pins. The build
+#           container needs user namespaces, so this job turns off Ubuntu's AppArmor userns restriction on this
+#           disposable VM only; peer and e2e use INIT's own AppArmor step instead.
+#   e2e     (b2, about 37 min) On the runner, as a user meets it: AppArmor as shipped (the zone's namespaces fail), the
+#           installer's refusal with INIT's one-time commands, those commands, then scripts/bundle-e2e.sh on the bundle:
+#           hello (get.sh installs Rust 1.97.1 into the test home), --pause, the printed uninstall line (this tree's
+#           uninstall.sh in place of the download: refuses a changed copy under sh, bash, zsh and fish and runs
+#           nothing; refuses while the Root runs; then moves both homes and the launcher to the freedesktop Trash), and
+#           --t2 (a no-op T2 promote through G0-G3 in the x86_64 Build zone). Each of these four runs even when an
+#           earlier one failed, so one run gives every verdict.
 # Not covered: the systemd user service (every run uses --no-service), cgroup v2 delegation, a live provider.
-# Outputs (workflow artifacts): the bundle with its .sha256 and latest.json; the verdict JSON files; the logs.
-# Release: the owner downloads the bundle artifact, checks it against its .sha256 and MANIFEST.json, merges
-# `sha256_linux-x86_64`, `bytes_linux-x86_64` and `body_sha256_linux-x86_64` into the release's latest.json, and uploads
-# it with the other bundles (the REL lane's step). No credential ever enters this workflow.
+# Outputs (artifacts): the bundle with its .sha256 and latest.json; the logs and verdicts of every job, also on failure.
+# Release: the coordinator downloads the bundle artifact, checks it against its .sha256 and MANIFEST.json, merges
+# `sha256_linux-x86_64`, `bytes_linux-x86_64` and `body_sha256_linux-x86_64` into the release's latest.json, and it is
+# signed with the other assets on the maintainer's Mac (scripts/sign-release.sh). No credential ever enters this workflow.
 name: linux-x86_64
 
 on:
-  workflow_dispatch:
+  # v0.6.0: no `tags` trigger (v0.5.6 had `tags: ['v*']`): a tag pushed to the private repository must never start a
+  # second paid run. The run starts on the push of the CI branch, or by hand.
   push:
-    tags: ['v*']
+    branches: ['ci/linux-x86_64']
+  workflow_dispatch:
+    inputs:
+      peer_blocking:
+        description: "A failing peer check stops the run before the bundle (uncheck only for a rerun that must reach the bundle anyway)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -45,19 +56,196 @@ concurrency:
 
 defaults:
   run:
-    shell: bash  # -eo pipefail: a step piped into tee fails when its command fails
+    shell: bash  # bash --noprofile --norc -eo pipefail: a step piped into tee fails when its command fails
 
 env:
   RUST_VERSION: "1.97.1"
   BWRAP_VERSION: "0.13.0"
   BWRAP_SHA256: "4734237473c0e5d695e4e9034a34e43b2dbf5164655bd13fa59ae376b2b7a765"
+  CARGO_TERM_COLOR: never
 
 jobs:
-  bundle:
+  # ---------------------------------------------------------------------------------------------------- (a) peer
+  peer:
+    name: "(a) Root on Linux: build and the peer checks"
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: "1.97.1"
     steps:
-      - uses: actions/checkout@v4  # pin to a commit SHA before enabling
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: "The release's pins, read statically (seconds): version, uninstaller tag and sha256, release key, toolchain"
+        run: |
+          set -euo pipefail
+          V="$(sed -n 's/^version = "\(.*\)"$/\1/p' root/Cargo.toml | head -1)"
+          TAG="$(sed -n 's/^UNINSTALL_TAG=\([0-9A-Za-z.-]*\)$/\1/p' scripts/get.sh)"
+          PIN="$(sed -n 's/^UNINSTALL_SHA256=\([0-9a-f]\{64\}\)$/\1/p' scripts/get.sh)"
+          GOT="$(sha256sum scripts/uninstall.sh | cut -d' ' -f1)"
+          echo "version $V · UNINSTALL_TAG $TAG · UNINSTALL_SHA256 $PIN · scripts/uninstall.sh $GOT"
+          [ "$TAG" = "v$V-preview" ] || { echo "::error::get.sh pins the uninstaller of $TAG, not v$V-preview"; exit 1; }
+          [ "$PIN" = "$GOT" ] || { echo "::error::get.sh pins uninstall.sh $PIN, and this tree's is $GOT"; exit 1; }
+          grep -q "^RELEASE_KEYS='ssh-ed25519 " scripts/get.sh || { echo "::error::get.sh pins no release key"; exit 1; }
+          for ws in root kernel tui; do
+            grep -qx "channel = \"$RUST_VERSION\"" "$ws/rust-toolchain.toml" \
+              || { echo "::error::$ws/rust-toolchain.toml does not pin $RUST_VERSION (this workflow's RUST_VERSION)"; exit 1; }
+          done
+          git status --porcelain -- scripts | { ! grep .; } || { echo "::error::scripts/ is not clean"; exit 1; }
+
+      - name: Host facts; the tree at the short path /w (bind mount; test-fixtures homes must stay within 80 bytes)
+        run: |
+          set -euo pipefail
+          uname -a; nproc; free -g; df -h /
+          grep -E '^(NAME|VERSION)=' /etc/os-release; ldd --version | head -1
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo none)"
+          avail="$(df -BG --output=avail / | tail -1 | tr -dc 0-9)"
+          if [ "$avail" -lt 15 ]; then sudo rm -rf /usr/share/dotnet /opt/ghc; df -h /; fi
+          sudo mkdir -p /w
+          sudo mount --bind "$GITHUB_WORKSPACE" /w
+          test -f /w/root/Cargo.toml
+          mkdir -p "$GITHUB_WORKSPACE/peer-logs"
+          # ctest <min passed> <log> <command...>: the command's output to <log>; fails on its exit code, on a SKIP line
+          # (a test that could not run its real check), or when fewer than <min> tests passed (a filter matching nothing)
+          cat >/tmp/ctest.sh <<'EOF'
+          #!/bin/bash
+          set -uo pipefail
+          min="$1"; log="$2"; shift 2
+          "$@" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}
+          [ "$rc" = 0 ] || { echo "::error::exit $rc: $*"; exit 1; }
+          if grep -q 'SKIP ' "$log"; then echo "::error::a test printed SKIP: $(grep 'SKIP ' "$log" | head -3)"; exit 1; fi
+          n="$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" | awk '{s+=$1} END {print s+0}')"
+          [ "$n" -ge "$min" ] || { echo "::error::$n tests passed, at least $min expected (a filter matched nothing?): $*"; exit 1; }
+          echo "ok: $n passed: $*"
+          EOF
+          chmod 755 /tmp/ctest.sh
+
+      - name: Cache vendor/ (keyed on the lock files)
+        id: vendor-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: vendor
+          key: vendor-${{ hashFiles('kernel/Cargo.lock', 'root/Cargo.lock', 'seed/Cargo.lock', 'seed/ext/Cargo.lock', 'tui/Cargo.lock') }}
+
+      - name: Rust ${{ env.RUST_VERSION }} (+ clippy, as rust-toolchain.toml lists) on the runner's rustup
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update
+          rustc -vV
+
+      - name: Vendor the crates exactly as locked (crates.io only)
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
+        run: ci/vendor.sh --locked
+
+      - name: bubblewrap ${{ env.BWRAP_VERSION }} at /usr/bin/bwrap (Ubuntu 24.04 ships 0.9.0; INIT needs 0.13)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq meson ninja-build libcap-dev pkg-config >/dev/null
+          cd /tmp
+          curl -fsSLO "https://github.com/containers/bubblewrap/releases/download/v$BWRAP_VERSION/bubblewrap-$BWRAP_VERSION.tar.xz"
+          echo "$BWRAP_SHA256  bubblewrap-$BWRAP_VERSION.tar.xz" | sha256sum -c
+          tar -xf "bubblewrap-$BWRAP_VERSION.tar.xz"
+          meson setup build "bubblewrap-$BWRAP_VERSION" --prefix=/usr -Dman=disabled -Dtests=false >/dev/null
+          ninja -C build >/dev/null && sudo ninja -C build install >/dev/null
+          /usr/bin/bwrap --version
+
+      - name: "INIT's one-time AppArmor step, from this tree's install.sh --print-apparmor (the zone runs through the copies)"
+        run: |
+          set -euo pipefail
+          bash scripts/install.sh --print-apparmor >/tmp/apparmor-commands.sh
+          cat /tmp/apparmor-commands.sh
+          bash -e /tmp/apparmor-commands.sh
+          # the zone's nesting through the copies: bwrap inside unshare, as install.sh's preflight probes it
+          H=/usr/local/lib/init-agent
+          "$H/unshare" --user --map-root-user --net -- "$H/bwrap" --die-with-parent --new-session --unshare-user --unshare-pid \
+            --unshare-ipc --unshare-uts --disable-userns --cap-drop ALL --ro-bind / / --proc /proc --dev /dev /bin/true
+          echo "bwrap inside unshare through INIT's copies: ok"
+
+      - name: Build the Root (test-fixtures; init-root and the fake kernel) and this tree's init-mockllm
+        working-directory: /w
+        run: |
+          set -euo pipefail
+          source ci/env.sh; export CARGO_BUILD_JOBS=4
+          (cd root && cargo build --offline --locked -p init-root --features test-fixtures --bins) 2>&1 | tee "$GITHUB_WORKSPACE/peer-logs/build-root.log"
+          (cd kernel && cargo build --offline --locked -p init-testkit --bin init-mockllm) 2>&1 | tee "$GITHUB_WORKSPACE/peer-logs/build-mock.log"
+          /w/kernel/target/debug/init-mockllm --help 2>&1 | grep -q -- '--oauth' || { echo "::error::this tree's init-mockllm has no --oauth"; exit 1; }
+          (cd root && cargo test --offline --locked -p init-root --features test-fixtures --bin init-root --test redteam --test siwc --no-run) 2>&1 \
+            | tee "$GITHUB_WORKSPACE/peer-logs/build-tests.log"
+          df -h /
+
+      # ROOTFIX2 (REV-D-ROOT RD-B1, build/status/lanes-060/ROOTFIX2.md "The release's Linux job: the peer checks"): its
+      # unit line and its two integration lines, here on the runner instead of the bundle container. The zone composes
+      # its argv through init_sandbox_profiles::entry::zone_entry (root/sandbox-profiles/src/linux.rs:82), which takes the
+      # root-owned copies the AppArmor step above installed, so this job gives the Root what ROOTFIX2 lists (bwrap 0.13 at
+      # /usr/bin/bwrap and as the copy, util-linux unshare, user namespaces) on the path a user's Ubuntu 24.04 takes, and
+      # a failure stops the run before the 25-minute bundle job. The crate has no library target: unit tests take
+      # --bin init-root. ctest.sh fails on any "SKIP " line and on fewer passed tests than the names in the tree give.
+      - name: "Peer checks, unit (ROOTFIX2): sys::tests::launched*, egress::tests::a_refused_peer*, egress::tests::the_peer_is_checked*"
+        working-directory: /w/root
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && !inputs.peer_blocking }}
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          source ../ci/env.sh
+          L="$GITHUB_WORKSPACE/peer-logs"
+          # 5 tests: sys::tests::launched_matches_the_program_not_its_child, sys::tests::launched_on_linux_binds_the_peer_read_at_accept
+          # (the Linux rule's real test), egress::tests::a_refused_peer_is_refused_before_its_body (RD-N2),
+          # egress::tests::a_refused_peer_that_sends_nothing_is_closed_soon (RE-N3, added after CI-PREP) and
+          # egress::tests::the_peer_is_checked_on_every_request_of_a_connection (its body is macOS-only: it passes vacuously here)
+          /tmp/ctest.sh 5 "$L/unit-peer.log" cargo test --offline --locked -p init-root --bin init-root --features test-fixtures -- \
+            sys::tests::launched egress::tests::a_refused_peer egress::tests::the_peer_is_checked
+
+      - name: "Peer checks, integration (ROOTFIX2): redteam rt_peer and siwc b1_ (real Root, fake kernel in the bwrap zone)"
+        working-directory: /w/root
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && !inputs.peer_blocking }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          source ../ci/env.sh
+          L="$GITHUB_WORKSPACE/peer-logs"
+          # rt_peer: 2 tests, an in-test upstream (no mock). b1_: 1 test, this tree's init-mockllm with --oauth, else SKIP (a failure here)
+          /tmp/ctest.sh 2 "$L/redteam-rt_peer.log" cargo test --offline --locked -p init-root --features test-fixtures --test redteam \
+            -- --nocapture rt_peer
+          INIT_MOCKLLM_BIN=/w/kernel/target/debug/init-mockllm \
+            /tmp/ctest.sh 1 "$L/siwc-b1.log" cargo test --offline --locked -p init-root --features test-fixtures --test siwc \
+            -- --nocapture b1_
+
+      - name: "Informational (never fails the run): the Root's whole unit suite and the redteam and siwc files on Linux"
+        if: ${{ !cancelled() }}
+        working-directory: /w/root
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          INIT_MOCKLLM_BIN: /w/kernel/target/debug/init-mockllm
+        run: |
+          set -uo pipefail
+          source ../ci/env.sh
+          L="$GITHUB_WORKSPACE/peer-logs"
+          rc=0
+          cargo test --offline --locked -p init-root --features test-fixtures --bin init-root --no-fail-fast 2>&1 | tee "$L/info-unit.log" || rc=1
+          cargo test --offline --locked -p init-root --features test-fixtures --test redteam --test siwc --no-fail-fast 2>&1 | tee "$L/info-redteam-siwc.log" || rc=1
+          grep -h '^test result:\|^failures:\|^    [a-z_:0-9]*$' "$L"/info-*.log | tail -60
+          exit $rc
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always()
+        continue-on-error: true  # logs only: a refused log upload never fails a green job (the bundle upload does)
+        with:
+          name: linux-x86_64-peer-logs
+          path: peer-logs/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------------------------------- (b1) bundle
+  bundle:
+    name: "(b1) The Linux x86_64 bundle (Debian 12 container)"
+    needs: peer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
 
@@ -67,12 +255,12 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
-      - name: User namespaces for the build container (this disposable build VM only, for Docker; never an owner instruction; the e2e job runs INIT's own AppArmor step)
+      - name: User namespaces for the build container (this disposable build VM only, for Docker; never an owner instruction; peer and e2e run INIT's own AppArmor step)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Cache vendor/ (keyed on the lock files)
         id: vendor-cache
-        uses: actions/cache@v4  # pin to a commit SHA before enabling
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: vendor
           key: vendor-${{ hashFiles('kernel/Cargo.lock', 'root/Cargo.lock', 'seed/Cargo.lock', 'seed/ext/Cargo.lock', 'tui/Cargo.lock') }}
@@ -80,7 +268,7 @@ jobs:
       - name: Vendor the crates exactly as locked (crates.io only)
         if: steps.vendor-cache.outputs.cache-hit != 'true'
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
           RUSTUP_TOOLCHAIN="$RUST_VERSION" ci/vendor.sh --locked
 
       - name: Build container (debian:bookworm-slim, glibc 2.36; the build user has the runner's uid)
@@ -92,6 +280,9 @@ jobs:
               ca-certificates curl git python3 gcc libc6-dev make meson ninja-build pkg-config libcap-dev xz-utils \
               util-linux procps >/dev/null
             ldd --version | head -1
+            for b in /usr/bin/python3 /usr/bin/git /usr/bin/tar /usr/bin/curl /usr/bin/unshare /bin/bash; do
+              test -x "$b" || { echo "missing $b (the scripts name it by its full path)"; exit 1; }
+            done
             useradd -m -u '"$(id -u)"' -s /bin/bash dev'
 
       - name: bubblewrap ${{ env.BWRAP_VERSION }} from the upstream release (sha256 checked) at /usr/bin/bwrap
@@ -113,15 +304,17 @@ jobs:
             ~/.cargo/bin/rustc -vV'
 
       - name: Linux zone qualification on x86_64 (bwrap, seccomp with the x32 guard, pidfd, memwatch)
+        timeout-minutes: 15
         run: |
           docker exec -u dev -w /w/repo/root i5-x64-build bash -ec '
-            export PATH="$HOME/.cargo/bin:$PATH"; source ../ci/env.sh; export CARGO_BUILD_JOBS=4
+            export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=1.97.1; source ../ci/env.sh; export CARGO_BUILD_JOBS=4
             cargo build --offline --locked -p init-root --bin init-root --features test-fixtures
             cargo test --offline --locked -p init-root --bin init-root --features test-fixtures -- linux_seccomp
             INIT_TEST_ROOT_BIN="$PWD/target/debug/init-root" cargo test --offline --locked -p init-root --bin init-root \
               --features test-fixtures -- --ignored --test-threads=1 linux_' 2>&1 | tee zone-qualification.log
 
       - name: The bundle (scripts/bundle.sh; the body is built inside the Linux Build zone)
+        timeout-minutes: 55
         run: |
           docker exec -u dev -w /w/repo i5-x64-build bash -ec '
             export PATH="$HOME/.cargo/bin:$PATH"; source ci/env.sh; export CARGO_BUILD_JOBS=4
@@ -129,28 +322,52 @@ jobs:
             scripts/bundle.sh --label preview -- --jobs 4' 2>&1 | tee bundle.log
           ls -l target/dist/
 
-      - name: The bundle's facts
+      - name: The bundle's facts; its uninstall.sh and get.sh are the tree's (the sha256 get.sh pins)
         run: |
+          set -euo pipefail
           V="$(sed -n 's/^version = "\(.*\)"$/\1/p' root/Cargo.toml | head -1)"
-          D="target/dist/v$V-preview"
+          D="target/dist/v$V-preview"; N="init-v$V-preview-linux-x86_64"
           cat "$D/latest.json"
-          (cd "$D" && sha256sum -c "init-v$V-preview-linux-x86_64.tar.gz.sha256")
-          tar -xzf "$D/init-v$V-preview-linux-x86_64.tar.gz" -O "init-v$V-preview-linux-x86_64/MANIFEST.json" | grep -E '"(host|commit|rustc)"'
+          (cd "$D" && sha256sum -c "$N.tar.gz.sha256")
+          tar -xzf "$D/$N.tar.gz" -O "$N/MANIFEST.json" | grep -E '"(host|commit|rustc)"'
+          [ "$(tar -xzf "$D/$N.tar.gz" -O "$N/VERSION")" = "$V-preview" ]
+          PIN="$(sed -n 's/^UNINSTALL_SHA256=\([0-9a-f]\{64\}\)$/\1/p' scripts/get.sh)"
+          [ "$(tar -xzf "$D/$N.tar.gz" -O "$N/scripts/uninstall.sh" | sha256sum | cut -d' ' -f1)" = "$PIN" ] \
+            || { echo "::error::the bundle's scripts/uninstall.sh is not the one get.sh pins ($PIN)"; exit 1; }
+          tar -xzf "$D/$N.tar.gz" -O "$N/scripts/get.sh" | cmp - scripts/get.sh
           echo "BUNDLE_DIR=$D" >>"$GITHUB_ENV"
+          echo "BUNDLE_NAME=$N" >>"$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v4  # pin to a commit SHA before enabling
+      - name: "glibc floor (scripts/glibc-floor.py on the unpacked bundle; at most get.sh's GLIBC_MIN)"
+        run: |
+          set -euo pipefail
+          G=/tmp/glibc-floor; rm -rf "$G"; mkdir -p "$G"
+          tar -xzf "$BUNDLE_DIR/$BUNDLE_NAME.tar.gz" -C "$G"
+          python3 -I scripts/glibc-floor.py "$G/$BUNDLE_NAME" | tee glibc-floor.txt
+          FLOOR="$(head -1 glibc-floor.txt)"
+          MIN="$(sed -n 's/^ *GLIBC_MIN=\([0-9.]*\)$/\1/p' scripts/get.sh | head -1)"
+          echo "floor $FLOOR · get.sh GLIBC_MIN $MIN"
+          python3 -I -c 'import sys; f=lambda s: tuple(int(x) for x in s.split(".")); sys.exit(0 if f(sys.argv[1]) <= f(sys.argv[2]) else 1)' "$FLOOR" "$MIN" \
+            || { echo "::error::the bundle needs glibc $FLOOR, above get.sh's GLIBC_MIN $MIN"; exit 1; }
+          chmod -R u+w "$G" && rm -rf "$G"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: linux-x86_64-bundle
           path: ${{ env.BUNDLE_DIR }}/
+          retention-days: 30
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()
+        continue-on-error: true  # logs only: a refused log upload never fails a green job (the bundle upload does)
         with:
           name: linux-x86_64-build-logs
           path: |
             zone-qualification.log
             bundle.log
+            glibc-floor.txt
+          retention-days: 14
           if-no-files-found: ignore
 
       - name: Remove the build container and its image (exact names)
@@ -159,16 +376,18 @@ jobs:
           docker rm -f i5-x64-build || true
           docker image rm debian:bookworm-slim || true
 
+  # ---------------------------------------------------------------------------------------------------- (b2) e2e
   e2e:
+    name: "(b2) e2e on Ubuntu 24.04: AppArmor, hello, pause, the uninstall line, T2"
     needs: bundle
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 155
     steps:
-      - uses: actions/checkout@v4  # the harness scripts and root/Cargo.toml only; nothing is built from source here
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4  # pin to a commit SHA before enabling
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: linux-x86_64-bundle
           path: dist
@@ -180,6 +399,7 @@ jobs:
           if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin sh -c 'command -v cargo || command -v rustc || command -v rustup'; then
             echo "Rust on /usr/bin: the no-Rust install cannot be simulated" >&2; exit 1
           fi
+          ls -l dist/
 
       - name: bubblewrap ${{ env.BWRAP_VERSION }} at /usr/bin/bwrap (Ubuntu 24.04 ships 0.9.0; INIT needs 0.13)
         run: |
@@ -238,6 +458,7 @@ jobs:
           chmod -R u+w /tmp/o && rm -rf /tmp/o  # get.sh leaves the unpacked release read-only
 
       - name: "INIT's one-time AppArmor step, exactly as install.sh prints it"
+        id: aa
         run: |
           cat /tmp/apparmor-commands.sh
           bash -e /tmp/apparmor-commands.sh
@@ -257,25 +478,137 @@ jobs:
           git archive HEAD scripts root/Cargo.toml | tar -x -C /tmp/e
           cp dist/* /tmp/e/dist/
 
+      # Each mode keeps its test home (--keep) so its logs reach the artifact; every mode runs even if an earlier one
+      # failed (one run gives every verdict); the job fails if any of them failed.
       - name: bundle-e2e (hello; get.sh installs Rust 1.97.1 into the test home)
+        id: hello
+        if: ${{ !cancelled() && steps.aa.outcome == 'success' }}
+        timeout-minutes: 20
         working-directory: /tmp/e
-        run: scripts/bundle-e2e.sh "$(ls dist/init-v*-linux-x86_64.tar.gz)"
+        run: scripts/bundle-e2e.sh --keep "$(ls dist/init-v*-linux-x86_64.tar.gz)"
 
       - name: bundle-e2e --pause
+        id: pause
+        if: ${{ !cancelled() && steps.aa.outcome == 'success' }}
+        timeout-minutes: 15
         working-directory: /tmp/e
-        run: scripts/bundle-e2e.sh --pause "$(ls dist/init-v*-linux-x86_64.tar.gz)"
+        run: scripts/bundle-e2e.sh --keep --pause "$(ls dist/init-v*-linux-x86_64.tar.gz)"
+
+      # REV-D-EDGE N10: the uninstall line has never run on Linux. As scripts/install-matrix.sh does before a release is
+      # published (its uninstall.sh asset exists only after the publish): the line the install printed, with its curl
+      # replaced by a copy of this tree's uninstall.sh (the line's sha256 check passes) and by a changed copy (it must
+      # refuse and run nothing). On the --pause test home (a T0 install from the bundle, its Root stopped by the harness).
+      - name: "The printed uninstall line: refuses a changed copy (sh, bash, zsh, fish), refuses while the Root runs, then moves to the Trash"
+        id: uninstall
+        if: ${{ !cancelled() && steps.aa.outcome == 'success' && steps.pause.outcome != 'skipped' }}
+        timeout-minutes: 15
+        working-directory: /tmp/e
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zsh fish >/dev/null || echo "note: zsh/fish could not be installed; those shells are skipped"
+          D=/tmp/e/target/test-homes/ubp; H="$D/home"; RH="$D/r"; IH="$D/i"; W=/tmp/uni
+          PW_HOME="$(/usr/bin/python3 -I -c 'import os,pwd;print(pwd.getpwuid(os.getuid()).pw_dir)')"
+          V="$(sed -n 's/^version = "\(.*\)"$/\1/p' root/Cargo.toml | head -1)"
+          TAG="$(sed -n 's/^UNINSTALL_TAG=\([0-9A-Za-z.-]*\)$/\1/p' scripts/get.sh)"
+          PIN="$(sed -n 's/^UNINSTALL_SHA256=\([0-9a-f]\{64\}\)$/\1/p' scripts/get.sh)"
+          [ "$TAG" = "v$V-preview" ]
+          rm -rf "$W" && mkdir -p "$W"
+          cp scripts/uninstall.sh "$W/uninstall.sh"
+          [ "$(sha256sum "$W/uninstall.sh" | cut -d' ' -f1)" = "$PIN" ]
+          { cat "$W/uninstall.sh"; echo 'echo CHANGED'; } >"$W/uninstall-changed.sh"
+          TGZ="$(ls /tmp/e/dist/init-v*-linux-x86_64.tar.gz)"; NAME="$(basename "$TGZ" .tar.gz)"
+          tar -xzOf "$TGZ" "$NAME/scripts/uninstall.sh" | cmp - "$W/uninstall.sh"   # the bundle's copy is the tree's
+          # (it runs even when the pause turn failed: the harness keeps the home of a finished install, its Root stopped)
+          { [ -f "$D/get.log" ] && [ -d "$RH" ] && [ -d "$IH" ] && [ -x "$H/.local/bin/init-agent" ]; } \
+            || { echo "::error::no finished install in $D (the --pause harness stopped before or during get.sh)"; exit 1; }
+          LINE="$(sed -n 's/^Uninstall:   //p' "$D/get.log")"
+          [ "$(printf '%s\n' "$LINE" | grep -c .)" = 1 ] || { echo "::error::not exactly one Uninstall: line in the install's output"; exit 1; }
+          echo "printed: $LINE" | tee "$W/verdict.txt"
+          PAT="/usr/bin/curl -q -fsSL https://github.com/nagisanzenin/INIT-Agent/releases/download/$TAG/uninstall.sh"
+          case "$LINE" in *"$PAT"*) ;; *) echo "::error::the line does not download $TAG's uninstall.sh asset"; exit 1 ;; esac
+          case "$LINE" in *" $PIN "*) ;; *) echo "::error::the line does not pin $PIN"; exit 1 ;; esac
+          case "$LINE" in "INIT_ROOT_HOME=$RH /bin/bash -p -c '"*) ;; *) echo "::error::the line does not start with INIT_ROOT_HOME=$RH /bin/bash -p -c"; exit 1 ;; esac
+          WG="/bin/cat $W/uninstall.sh"; WB="/bin/cat $W/uninstall-changed.sh"
+          GOOD="${LINE//"$PAT"/"$WG"}"; BAD="${LINE//"$PAT"/"$WB"}"
+          [ "$GOOD" != "$LINE" ] && [ "$BAD" != "$LINE" ]
+          UENV=(env -i HOME="$H" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=C.UTF-8 TERM=dumb)
+          fail() { echo "::error::$*"; echo "FAIL $*" >>"$W/verdict.txt"; exit 1; }
+          # 1. a changed uninstaller: refused before anything runs, in each shell the line is written for
+          for sh in /bin/sh /bin/bash /usr/bin/zsh /usr/bin/fish; do
+            [ -x "$sh" ] || { echo "skip $sh (not installed)" | tee -a "$W/verdict.txt"; continue; }
+            log="$W/changed-$(basename "$sh").log"
+            set +e; printf 'uninstall\n' | "${UENV[@]}" "$sh" -c "$BAD" >"$log" 2>&1; rc=$?; set -e
+            cat "$log"
+            { [ "$rc" != 0 ] && grep -q ': nothing ran$' "$log" && ! grep -q 'Type uninstall' "$log" && ! grep -q CHANGED "$log" \
+              && [ -d "$RH" ] && [ -d "$IH" ]; } || fail "$sh: the line did not refuse the changed uninstall.sh (rc $rc)"
+            echo "changed-copy-refused($sh)=pass" | tee -a "$W/verdict.txt"
+          done
+          # 2. the genuine one while the Root runs (our own child, started as the harness starts it): refuses, moves nothing
+          RENV=(env -i HOME="$PW_HOME" INIT_ROOT_HOME="$RH" PATH=/usr/bin:/bin)
+          "${RENV[@]}" "$RH/bin/init-root" start --foreground >"$W/root.out" 2>&1 </dev/null &
+          ROOT_PID=$!
+          held() { ! /usr/bin/python3 -I -c 'import fcntl,os,sys
+          try: fd = os.open(sys.argv[1], os.O_RDONLY)
+          except FileNotFoundError: sys.exit(0)
+          try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+          except BlockingIOError: sys.exit(1)
+          sys.exit(0)' "$RH/run/root.lock" 2>/dev/null; }
+          for _ in $(seq 1 120); do [ -S "$RH/run/owner.sock" ] && held && break; sleep 0.5; done
+          { [ -S "$RH/run/owner.sock" ] && held; } || { cat "$W/root.out"; fail "the test Root did not start"; }
+          set +e; printf 'uninstall\n' | "${UENV[@]}" /bin/bash -c "$GOOD" >"$W/root-running.log" 2>&1; rc=$?; set -e
+          cat "$W/root-running.log"
+          { [ "$rc" != 0 ] && grep -q 'still running without the service' "$W/root-running.log" && [ -d "$RH" ] && [ -d "$IH" ]; } \
+            || { kill -INT "$ROOT_PID" 2>/dev/null || true; fail "the line did not refuse while the Root runs (rc $rc)"; }
+          echo "refused-while-the-Root-runs=pass" | tee -a "$W/verdict.txt"
+          kill -INT "$ROOT_PID" 2>/dev/null || true   # Ctrl-C to the foreground Root, as the owner does
+          for _ in $(seq 1 120); do kill -0 "$ROOT_PID" 2>/dev/null || break; sleep 0.25; done
+          if kill -0 "$ROOT_PID" 2>/dev/null; then kill -KILL "$ROOT_PID" 2>/dev/null || true; fi
+          wait "$ROOT_PID" 2>/dev/null || true
+          for _ in $(seq 1 60); do held || break; sleep 0.5; done
+          # 3. the genuine one with the Root stopped: everything goes to the freedesktop Trash; the AppArmor files stay
+          set +e; printf 'uninstall\n' | "${UENV[@]}" /bin/bash -c "$GOOD" >"$W/uninstall.log" 2>&1; rc=$?; set -e
+          cat "$W/uninstall.log"
+          [ "$rc" = 0 ] || fail "the uninstall line exited $rc"
+          grep -q 'INIT is uninstalled' "$W/uninstall.log" || fail "no 'INIT is uninstalled'"
+          [ ! -e "$RH" ] && [ ! -e "$IH" ] && [ ! -e "$H/.local/bin/init-agent" ] || fail "something was left in place"
+          T="$H/.local/share/Trash"
+          ls -la "$T/files" "$T/info"
+          for n in r i init-agent; do
+            compgen -G "$T/files/$n *" >/dev/null || fail "$n is not in $T/files"
+            compgen -G "$T/info/$n *.trashinfo" >/dev/null || fail "$n has no .trashinfo"
+          done
+          grep -qx '/usr/bin/sudo apparmor_parser -R /etc/apparmor.d/init-agent' "$W/uninstall.log" || fail "the AppArmor removal commands were not printed"
+          [ -e /etc/apparmor.d/init-agent ] && [ -x /usr/local/lib/init-agent/bwrap ] || fail "the AppArmor step's files were removed without --apparmor"
+          echo "uninstall-line=pass (moved to the Trash; AppArmor commands printed, not run)" | tee -a "$W/verdict.txt"
 
       - name: bundle-e2e --t2 (a no-op T2 promote through G0-G3 in the x86_64 Build zone)
+        id: t2
+        if: ${{ !cancelled() && steps.aa.outcome == 'success' }}
+        timeout-minutes: 95  # the harness waits up to 90 min for the promote job and then writes its verdict
         working-directory: /tmp/e
-        run: scripts/bundle-e2e.sh --t2 "$(ls dist/init-v*-linux-x86_64.tar.gz)"
+        run: scripts/bundle-e2e.sh --keep --t2 "$(ls dist/init-v*-linux-x86_64.tar.gz)"
 
-      - uses: actions/upload-artifact@v4  # pin to a commit SHA before enabling
+      - name: Collect the e2e logs (small text files only; never a key, the harness writes test keys only)
         if: always()
+        run: |
+          mkdir -p e2e-logs
+          cp apparmor.txt e2e-logs/ 2>/dev/null || true
+          cp /tmp/e/build/status/*.json e2e-logs/ 2>/dev/null || true
+          cp -r /tmp/uni e2e-logs/uninstall 2>/dev/null || true
+          rm -f e2e-logs/uninstall/uninstall.sh e2e-logs/uninstall/uninstall-changed.sh
+          if [ -d /tmp/e/target/test-homes ]; then
+            (cd /tmp/e/target/test-homes && find . \( -name target -o -name .rustup -o -name .cargo -o -name vendor -o -name .git \
+              -o -name keys -o -name Trash \) -prune -o -type f \( -name '*.log' -o -name '*.out' -o -name '*.stderr' -o -name '*.jsonl' \
+              -o -name 'status.json' -o -name 'lkg.json' -o -name 'install.json' \) -size -20M -print0 \
+              | xargs -0 -r cp --parents -t "$GITHUB_WORKSPACE/e2e-logs/") || true
+          fi
+          du -sh e2e-logs; df -h /
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always()
+        continue-on-error: true  # logs only: a refused log upload never fails a green job (the bundle upload does)
         with:
-          name: linux-x86_64-verdicts
-          path: |
-            apparmor.txt
-            /tmp/e/build/status/bundle-e2e.json
-            /tmp/e/build/status/bundle-pause.json
-            /tmp/e/build/status/bundle-e2e-t2.json
+          name: linux-x86_64-e2e
+          path: e2e-logs/
+          retention-days: 14
           if-no-files-found: ignore

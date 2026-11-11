@@ -1086,6 +1086,7 @@ impl Root {
         BootBlock {
             access: None,
             extend: Some(json!({"mode": self.charter.extend_mode})),
+            model: None,
             boot: BootInfo {
                 cause: None,
                 kstate: None,

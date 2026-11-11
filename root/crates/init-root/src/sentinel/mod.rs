@@ -237,6 +237,14 @@ fn load(root: &Root, cx: &Ctx) -> Engine {
     e
 }
 
+/// Test builds: drops the engine and its state file, so the next call re-folds it from the lineage alone (props/ptr_sm.rs
+/// writes the engine's records itself and lets the engine act on them).
+#[cfg(all(test, feature = "test-fixtures"))]
+pub fn reload(root: &Root) {
+    *lock(&root.sentinel.eng) = None;
+    let _ = std::fs::remove_file(root.p.r("state/sentinel.json")); // exact path, the engine's own
+}
+
 /// Re-folds the open groups, the outcomes, the re-admission history and the per-day counts from `change_open` and
 /// `change_close` records, keeping the saved window statistics of groups that are still open.
 pub fn fold(e: &mut Engine, recs: &[Value]) {
@@ -262,7 +270,7 @@ pub fn fold(e: &mut Engine, recs: &[Value]) {
             }
             Some("change_close") => {
                 let Some(seq) = d["group"].as_u64() else { continue };
-                open.remove(&seq);
+                let held: Vec<String> = open.remove(&seq).map(|g| g.changes.into_iter().map(|c| c.sha).collect()).unwrap_or_default();
                 let outcome = d["outcome"].as_str().unwrap_or("").to_string();
                 let status = d["attribution"].as_str().map(String::from).or_else(|| match outcome.as_str() {
                     "collateral" => Some("collateral".into()),
@@ -270,9 +278,11 @@ pub fn fold(e: &mut Engine, recs: &[Value]) {
                     _ => None,
                 });
                 for (sha, caps) in shas.get(&seq).into_iter().flatten() {
-                    if let Some(st) = &status {
-                        let readmitted = e.hist.get(sha).is_some_and(|h| h.readmitted) || recs.iter().any(|x| x["kind"] == "change_open" && x["data"]["sha"] == sha.as_str() && x["data"]["readmit"] == true);
-                        e.hist.insert(sha.clone(), engine::Hist { status: st.clone(), readmitted });
+                    // v0.6.0 (lane E2, hist-downgrade): as the live engine does, the changes the group held at its close
+                    // (not a version a join replaced), and a `direct` bar is never lifted
+                    if let Some(st) = status.as_ref().filter(|_| held.contains(sha)) {
+                        let readmitted = recs.iter().any(|x| x["kind"] == "change_open" && x["data"]["sha"] == sha.as_str() && x["data"]["readmit"] == true);
+                        engine::mark(&mut e.hist, sha, st, readmitted);
                     }
                     if status.as_deref() == Some("direct") {
                         caps.iter().for_each(|c| e.directs.entry(c.clone()).or_default().push(at));
@@ -394,7 +404,13 @@ fn rollback_line(root: &Root, arg: Option<&str>) {
             acts.push(Act::Restart { to: Some(to.clone()), reason: "rollback_system", cause: json!({"to": to, "trigger": "owner"}), restore: None });
             acts
         });
-        return root.notice("info", &format!("[root] rolling the whole system back to the {name} tuple"));
+        // v0.6.0 (user sessions v0.5.6: four ids for one version): which tuple, and its body, the id the TUI shows.
+        // REV-F-ROOT RF-N7: with no zone running the supervisor says what moved, or that nothing did and why (sup.rs)
+        if matches!(lock(&root.st).slot, crate::sup::Slot::Stopped | crate::sup::Slot::Halted { .. } | crate::sup::Slot::Panicked { .. }) {
+            return;
+        }
+        let body = crate::tuple::body12(&root.p.rh, &to).map(|b| format!(" (body {b})")).unwrap_or_default();
+        return root.notice("info", &format!("[root] rolling the whole system back to the {name} tuple {to}{body}"));
     }
     // v0.5.3 (lane H): on the gated path a kept change is LKG at once and opens no group, so plain `/rollback` undoes the
     // newest kept change: LKG moves back to the tuple it replaced (tuple::undo_kept), then the zone restarts there
@@ -414,8 +430,9 @@ fn rollback_line(root: &Root, arg: Option<&str>) {
                 restore: None });
             acts
         });
-        return root.notice("info", &format!("[root] /rollback: undoing the newest kept change {undone}: the whole system goes back to {to}, \
-            the last-known-good tuple before it, which is last-known-good again. A change still in its gate stops with it."));
+        let body = |id: &str| crate::tuple::body12(&root.p.rh, id).map(|b| format!(" (body {b})")).unwrap_or_default();
+        return root.notice("info", &format!("[root] /rollback: undoing the newest kept change {undone}{}: the whole system goes back to {to}{}, \
+            the last-known-good tuple before it, which is last-known-good again. A change still in its gate stops with it.", body(&undone), body(&to)));
     }
     go(root, |e, cx| {
         e.interrupt(cx);
@@ -435,7 +452,7 @@ pub fn record(root: &Root, rec: &Value) {
         "ceiling_hit" if d["demotes"] == true => go(root, |e, cx| e.scope(cx)),
         "kernel_upgrade" if d["stage"] == "probation_pass" => {
             if let Some(g) = d["group"].as_u64() {
-                go(root, |e, _| e.ksettle(g)); // X8: the kernel change passed probation
+                go(root, |e, cx| e.ksettle(cx, g)); // X8: the kernel change passed probation
             }
         }
         "escapee" => go(root, |e, cx| e.scope(cx)),
@@ -459,6 +476,12 @@ pub fn record(root: &Root, rec: &Value) {
         }
         _ => {}
     }
+}
+
+/// PV-08 (lane AUTH's design §5.2): an owner turn is open in the Root's own record. Only an owner line the Root relayed
+/// opens one; it closes at the body's idle, after 30 s with no request in flight, or at the 15-minute cap.
+pub fn owner_turn_open(root: &Root) -> bool {
+    lock(&root.sentinel.eng).as_ref().is_some_and(Engine::owner_turn)
 }
 
 /// `sup.rs` read loop: the kernel's `hb{busy}`.
@@ -659,6 +682,10 @@ pub fn change_open(root: &Arc<Root>, a: &Value) -> Result<Value, Err3> {
     if !plan.first {
         snapshot = with(root, |e, _| (e.groups.iter().find(|g| g.seq == plan.group).and_then(|g| g.snapshot.clone()), Vec::new())).map_or(Value::Null, Value::from);
     }
+    // v0.6.0 (lane E2, open-race): the hooks ran without the engine lock; a veto or a rollback meanwhile makes the plan stale
+    if with(root, |e, _| (e.era != plan.era, Vec::new())) {
+        return Err(no("extend.budget", "a change group rolled back while this change was admitted; nothing opened: send change.open again"));
+    }
     crate::tuple::save(&root.p.rh, &t).map_err(|e| no("root.internal", format!("tuple: {e}")))?;
     let n_open = with(root, |e, _| (e.groups.len(), Vec::new()));
     let level = lock(&root.st).level.level; // its own statement: `with` takes `st` too
@@ -681,7 +708,9 @@ pub fn change_open(root: &Arc<Root>, a: &Value) -> Result<Value, Err3> {
 // ------------------------------------------------------------------------------------------------ rollback
 
 /// `sup.rs` `start` with `Plan.target = "parent"`: §3.7.3 steps 2–3 to the tuple in `cause.to` (X4's R2 restore
-/// first when `cause.restore` names a snapshot and the zone holds nothing), else LKG's fallbacks.
+/// first when `cause.restore` names a snapshot and the zone holds nothing), else LKG's fallbacks. v0.6.0 (review §4.3 N1):
+/// a tuple the owner panicked from is refused as `cause.to` unless the owner chose it (`trigger: "owner"`, or an owner's
+/// reason as in tuple.rs `rollback`), so the start halts `panic_hold` as it does for LKG's order.
 pub fn rollback_to(root: &Root, cause: &Value, reason: &str) -> Result<(String, Value), String> {
     if let Some(snap) = cause["restore"].as_str() {
         let t = Instant::now();
@@ -697,7 +726,12 @@ pub fn rollback_to(root: &Root, cause: &Value, reason: &str) -> Result<(String, 
     }
     let from = lock(&root.sup.ptrs).current.clone();
     let id = cause["to"].as_str().unwrap_or("");
-    match crate::tuple::load(&root.p.rh, id).filter(|t| crate::tuple::verify(&root.p.rh, t)) {
+    // INV-10 (v0.6.0): never onto a kernel an owner upgrade replaced; LKG's fallbacks then
+    let current = |t: &Value| lock(&root.sup.ptrs).retired_by(&t["kernel"]).is_none();
+    match crate::tuple::load(&root.p.rh, id).filter(|t| crate::tuple::verify(&root.p.rh, t) && current(t)) {
+        Some(_) if cause["trigger"] != "owner" && !matches!(reason, "panic" | "panic_resume" | "owner_resume")
+            && lock(&root.sup.ptrs).panic_held(id) => Err(format!("{}the tuple {id} is the one the owner panicked from: the Root \
+            halts rather than roll forward to it; /resume runs it, as the owner's choice", crate::tuple::PANIC_HOLD)),
         Some(t) => {
             crate::tuple::install_kernel(&root.p, &t).map_err(|e| format!("install {id}: {e}"))?;
             Ok((id.to_string(), json!({"from": from, "reason": reason, "target": "parent", "to": id})))

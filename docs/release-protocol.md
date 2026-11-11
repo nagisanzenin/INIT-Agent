@@ -226,7 +226,9 @@ For each row:
      Trash, followed by a fresh install that answers.
 
 `--published` also checks that the public `get.sh` and the uninstaller at the URL the message prints are the bytes
-that were tested.
+that were tested. From v0.6.0 that URL is the release's own `uninstall.sh` asset, which exists only once the release is
+published: before it, the matrix runs the printed line with this tree's copy in place of the download (the line's
+sha256 check passes) and with a changed copy (it refuses and runs nothing).
 
 **Paste the whole block.** Paste every multi-line command block in README, the site and the release notes as one
 paste, in each state it addresses (fresh, and an existing install). A block that fails halfway must fail with a
@@ -325,17 +327,25 @@ The mechanics are in docs/release.md §4 and §4b. The owner's go is needed to p
   A private tag moved before the publish is recorded in REL-<version>.md.
 - **Sign the release** (docs/release-signing.md §9). Put every asset, exactly as it will be uploaded, in one
   directory: both bundles with their `.sha256` (the Linux one from the CI artifact, checked against its
-  `MANIFEST.json`), the merged `latest.json`, and the tagged commit's `get.sh`. Then:
+  `MANIFEST.json`), the merged `latest.json`, and the tagged commit's `get.sh` and (from v0.6.0) `uninstall.sh`. Then:
+  - (from v0.6.0) `scripts/sign-release.sh catalog --key <the release key> DIR`, done by the owner with the key
+    mounted: it signs the tag's `root/catalog/models.toml` in as `catalog-<version>.toml` and its `.sig`. It must come
+    before `sums`, which lists every file in DIR (`catalog` refuses once `SHA256SUMS` exists);
   - `scripts/sign-release.sh sums --version <V> DIR`;
   - the offline step, `scripts/sign-release.sh sign --key <the release key> DIR`, done by the owner;
   - `scripts/sign-release.sh check DIR`.
   A release whose get.sh pins no release key, or whose `SHA256SUMS.sig` does not verify under that key, is not
   published.
-- `scripts/publish-public.sh`: every scan must report 0. Commit with the noreply identity in **every** repository that
-  is shared or published, including the INIT Labs site.
+- `scripts/publish-public.sh`: every scan must report 0 (its `lane-record pointers` count is for review only). Commit
+  with the noreply identity in **every** repository that is shared or published, including the INIT Labs site.
 - Publish the GitHub release as a draft first, with **every** asset, `SHA256SUMS` and `SHA256SUMS.sig` included:
   nothing can be added once it is published. Check its asset names and sizes against the local files, then publish it
   as latest.
+- **The order: the release first, then the mirror's `main`, in the same minute.** README's and the guide's uninstall
+  line name `releases/download/v<V>/uninstall.sh`, which answers 404 until the release is published: pushed first,
+  the public README's line fails (closed: `curl -f` stops it and nothing runs) for as long as the gap lasts. So in the
+  mirror, commit and tag, push the tag alone (`git push origin v<V>`: the release needs it, and `main` does not move),
+  make and check the draft on that tag, publish it, and only then push `main`.
 - **The expiry calendar.** A release's `SHA256SUMS` is valid for 180 days from signing (its `# expires:` line). The
   next release, a patch if nothing else, ships before the newest one has 60 days left. Otherwise fresh installs refuse
   it from the day after it expires (docs/release-signing.md §5). Put the date in REL-<version>.md.

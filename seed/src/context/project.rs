@@ -55,6 +55,9 @@ pub struct View {
     pub epoch: u64,
     /// Path position of the epoch event (0 for the root).
     pub epoch_ppos: usize,
+    /// The assistant event whose open tool round the epoch closed (providers-v2 §3.3.12): the
+    /// projection renders that round flattened for the whole epoch.
+    pub round_closed: Option<u64>,
     /// Path length when built (positions of later appends continue from here).
     pub path_len: usize,
 }
@@ -192,12 +195,26 @@ pub fn build_view(
         push_loaded(&mut v, ev, pp, calib, profile, provider, model);
     }
     let m_pp = path.iter().rposition(|&p| ents[p].kind == Kind::Mask);
-    let e_pp = match (c_pp, m_pp) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
+    // Where reasoning binds to the prefix (the profiles that strip it at epochs), a reload that
+    // changed the head is an epoch too: the old blocks are bound to the old `system`.
+    let r_pp = if profile.strip_thinking_before_epoch {
+        v.window
+            .iter()
+            .rev()
+            .find(|l| matches!(&l.ev.body, EventBody::Reload(r) if r.prefix_changed))
+            .map(|l| l.ppos)
+    } else {
+        None
     };
+    let e_pp = [c_pp, m_pp, r_pp].into_iter().flatten().max();
     v.epoch_ppos = e_pp.unwrap_or(0);
     v.epoch = path.get(v.epoch_ppos).map(|&p| ents[p].id).unwrap_or(0);
+    let epoch_ev = match (e_pp, &v.summary) {
+        (Some(pp), Some(c)) if c.ppos == pp => Some(&c.ev),
+        (Some(pp), _) => v.window.iter().find(|l| l.ppos == pp).map(|l| &l.ev),
+        (None, _) => None,
+    };
+    v.round_closed = epoch_ev.and_then(round_closed_of);
     // A mask event comes after the events it masks, so the masked parts are known only now. Every
     // mask epoch rebuilds the view (engine `mask_epoch`), so this is the one place they are dropped.
     let View { window, masked, .. } = &mut v;
@@ -205,6 +222,17 @@ pub fn build_view(
         slim_masked(&mut l.ev, masked);
     }
     Ok(v)
+}
+
+/// The `round_closed` an epoch event records.
+fn round_closed_of(ev: &Event) -> Option<u64> {
+    match &ev.body {
+        EventBody::Mask(m) => m.round_closed.as_deref(),
+        EventBody::Compaction(c) => c.round_closed.as_deref(),
+        EventBody::Reload(r) => r.round_closed.as_deref(),
+        _ => None,
+    }
+    .and_then(parse_id)
 }
 
 /// Adds an event appended at the leaf (or loaded) to the window, collecting mask entries.
@@ -374,7 +402,58 @@ enum Item {
     User(Vec<Block>, u64),
     Assistant(Msg, Vec<String>),
     Result(ToolRes),
+    /// A result of the round the epoch closed: grouped into one user message (§3.3.12).
+    Closed(ToolRes),
     Note(String, u64),
+}
+
+/// Round-close (providers-v2 §3.3.12): the closed round's assistant message as text only, its own
+/// text then one line per call, `[called <name> <arguments>]`.
+fn flattened_calls(blocks: &[Block]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let text: String = blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !text.is_empty() {
+        lines.push(text);
+    }
+    for b in blocks {
+        if let Block::ToolUse { name, input, raw_arguments, .. } = b {
+            let args = match raw_arguments {
+                Some(r) if !r.is_empty() => r.clone(),
+                _ => icj::to_string(&Value::Object(input.clone())).unwrap_or_default(),
+            };
+            lines.push(format!("[called {name} {args}]"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// The closed round's results as one user message, in call order: `[result of <name> (<id>)]` then
+/// the result's content (its masking placeholder if masked).
+fn flattened_results(mut rs: Vec<ToolRes>, order: &[String]) -> Msg {
+    rs.sort_by_key(|r| order.iter().position(|c| *c == r.call_id).unwrap_or(usize::MAX));
+    let mut blocks = Vec::new();
+    let mut tokens = 0;
+    for r in rs {
+        tokens += r.tokens;
+        let tag = format!("[result of {} ({})]", r.name, r.call_id);
+        let mut content = r.content.into_iter();
+        match content.next() {
+            Some(Block::Text { text }) => blocks.push(Block::text(format!("{tag}\n{text}"))),
+            Some(other) => {
+                blocks.push(Block::text(tag));
+                blocks.push(other);
+            }
+            None => blocks.push(Block::text(tag)),
+        }
+        blocks.extend(content);
+    }
+    Msg::User { blocks, tokens }
 }
 
 /// `[init:masked] {desc} → ~{tokens} tokens, see event {id}` placeholder replay of masked outputs.
@@ -487,10 +566,44 @@ fn project_mode(v: &View, profile: &CacheProfile, calib: &Calib, light: bool) ->
             }
         }
     }
+    // The call ids of the round the epoch closed, once its assistant message is seen.
+    let mut closing: Vec<String> = Vec::new();
     for (i, l) in v.window.iter().enumerate() {
         let id = l.id();
         let bare = i < tail_from;
         match &l.ev.body {
+            EventBody::Message(m) if m.is_assistant() && v.round_closed == Some(id) => {
+                let order: Vec<String> = m.tool_uses().map(|(c, _, _)| c.to_string()).collect();
+                let blocks = if bare {
+                    Vec::new()
+                } else {
+                    vec![Block::text(flattened_calls(&assistant_blocks(v, id, m, true)))]
+                };
+                closing = order.clone();
+                let tokens = masked_tokens(v, l, calib);
+                items.push(Item::Assistant(
+                    Msg::Assistant {
+                        event: id,
+                        blocks,
+                        tokens,
+                    },
+                    order,
+                ));
+            }
+            EventBody::ToolResult(r) if closing.contains(&r.call_id) => {
+                let content = match bare {
+                    true => Vec::new(),
+                    false => masked_output(v, id, &r.output).unwrap_or_else(|| r.output.clone()),
+                };
+                items.push(Item::Closed(ToolRes {
+                    event: id,
+                    call_id: r.call_id.clone(),
+                    name: r.name.clone(),
+                    content,
+                    is_error: r.is_error,
+                    tokens: masked_tokens(v, l, calib),
+                }));
+            }
             EventBody::Message(m) if m.is_assistant() && bare => {
                 let order: Vec<String> = m.tool_uses().map(|(c, _, _)| c.to_string()).collect();
                 let tokens = masked_tokens(v, l, calib);
@@ -610,6 +723,7 @@ fn group(items: Vec<Item>, calib: &Calib) -> Vec<Msg> {
     let mut results: Vec<ToolRes> = Vec::new();
     let mut users: Vec<Msg> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    let mut closed: Vec<ToolRes> = Vec::new(); // results of the round the epoch closed
     let flush = |out: &mut Vec<Msg>,
                  order: &[String],
                  results: &mut Vec<ToolRes>,
@@ -635,6 +749,9 @@ fn group(items: Vec<Item>, calib: &Calib) -> Vec<Msg> {
         }
     };
     for it in items {
+        if !matches!(it, Item::Closed(_)) && !closed.is_empty() {
+            users.push(flattened_results(std::mem::take(&mut closed), &order));
+        }
         match it {
             Item::Assistant(m, o) => {
                 flush(&mut out, &order, &mut results, &mut users, &mut notes);
@@ -642,9 +759,13 @@ fn group(items: Vec<Item>, calib: &Calib) -> Vec<Msg> {
                 order = o;
             }
             Item::Result(r) => results.push(r),
+            Item::Closed(r) => closed.push(r),
             Item::User(blocks, tokens) => users.push(Msg::User { blocks, tokens }),
             Item::Note(t, _) => notes.push(t),
         }
+    }
+    if !closed.is_empty() {
+        users.push(flattened_results(closed, &order));
     }
     flush(&mut out, &order, &mut results, &mut users, &mut notes);
     out

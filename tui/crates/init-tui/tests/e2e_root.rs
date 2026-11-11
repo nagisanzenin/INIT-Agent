@@ -66,7 +66,8 @@ struct Home {
 impl Home {
     fn cmd(&self) -> Command {
         let mut c = Command::new(&self.root);
-        c.env_clear().env("HOME", &self.dir).env("INIT_ROOT_HOME", &self.rh).env("INIT_HOME", &self.ih).env("PATH", "/usr/bin:/bin");
+        c.env_clear().env("HOME", &self.dir).env("INIT_ROOT_HOME", &self.rh).env("INIT_HOME", &self.ih).env("PATH", "/usr/bin:/bin")
+            .env("INIT_TEST_EGRESS_PEER", "parent"); // the test Root's egress serves `chat` from this process (root.md §3.16)
         c
     }
     fn run(&self, args: &[&str]) -> Output {
@@ -291,6 +292,34 @@ fn tui_r_real_root_session() {
     t.ok(json!(["typing", "hello root", 0.02]));
     t.ok(json!(["type", "\r"]));
     t.ok(json!(["wait", "body: hello root", 15]));
+    // GATEWAIT (REV-I I-N9): a kernel's `gate_start`, `gate_wait` and stage notices, as owner.out frames through the real
+    // Root (the fake kernel relays a `!frame` line of its body), reach the TUI: G0 reads "not started", the wait says what
+    // had the slot, and the change ends as kept
+    let sha = "06be87a1234567890abcdef0123456789abcdef0";
+    let notice = |d: Value| format!("!frame {}\r", json!({"t": "notice", "level": "info", "text": "[kernel] gate", "data": d}));
+    let stage = |s: &str| json!({"kind": "gate", "gate_kind": "promote", "gate_id": "j-000001", "sha": sha, "stage": s, "pass": true, "reason": null,
+        "score": null, "spent_musd": 0, "wall_ms": 1000, "cache_permille": null});
+    t.ok(json!(["mark"]));
+    t.ok(json!(["type", notice(json!({"kind": "gate_start", "gate_id": "j-000001", "gate_kind": "promote", "sha": sha, "scope": "t1",
+        "steps": ["G0", "G1", "live"], "estimate": {"eta_s": {"p50": 600, "p90": 940}, "deps": "hit", "basis": "prior:macos", "cpus": 8,
+        "wait_s": {"p50": 300, "p90": 900}, "wait_for": "deps_prewarm", "wait_basis": "prior:macos"}}))]));
+    t.ok(json!(["wait", "start after INIT's dependency build", 15]));
+    t.ok(json!(["type", notice(json!({"kind": "gate_wait", "gate_id": "j-000001", "sha": sha, "state": "waiting", "for": "deps_prewarm", "same_key": true}))]));
+    t.ok(json!(["wait", "not started", 15]));
+    t.ok(json!(["wait", "INIT's dependency build was running when", 5]));
+    // one frame at a time: each is relayed (the observer saw the Root's notice) before the next is typed
+    let relayed = |sub: &str| {
+        let sub = sub.to_string();
+        let log = raw_log.clone();
+        wait(15, &format!("the Root relays {sub}"), move || fs::read_to_string(&log).is_ok_and(|l| l.lines().any(|x| x.contains("\"t\":\"notice\"") && x.contains(&sub))));
+    };
+    for (f, sub) in [(json!({"kind": "gate_wait", "gate_id": "j-000001", "sha": sha, "state": "done", "for": "deps_prewarm", "waited_ms": 2000}), "\"state\":\"done\""),
+                     (stage("G0"), "\"stage\":\"G0\""), (stage("G1"), "\"stage\":\"G1\""),
+                     (json!({"kind": "promoted", "sha": sha, "handoff": false}), "\"kind\":\"promoted\""), (json!({"kind": "lkg", "sha": sha}), "\"kind\":\"lkg\"")] {
+        t.ok(json!(["type", notice(f)]));
+        relayed(sub);
+    }
+    t.ok(json!(["wait", "2/2 gates", 15])); // the committed line `✓ kept 06be87a12345 · 2/2 gates · …`
     // TUI-R3 (2026-10-23 owner money policy: observe-only): an expensive call spends past the legacy $0.01 day
     // value, the status bar shows the live estimate, and the next call still goes through: no ceiling notice.
     t.ok(json!(["mark"]));
@@ -627,14 +656,26 @@ fn uxk_first_run_setup_key_model_then_chat() {
     t.ok(json!(["typing", "hello after setup", 0.01]));
     t.ok(json!(["type", "\r"]));
     t.ok(json!(["wait", "body: hello after setup", 20]));
-    // /model: the picker (the current model first), then a pick by number
+    // /model: the picker (the current model first), then a pick by number; v0.6.0: then its effort, from the Root's catalog
+    // row (low, medium, high, xhigh, max)
     t.ok(json!(["mark"]));
     t.ok(json!(["type", "/model\r"]));
     t.ok(json!(["wait", "deepseek/deepseek-flash", 10]));
     t.ok(json!(["mark"]));
     t.ok(json!(["type", "2"]));
-    t.ok(json!(["wait", "model deepseek/deepseek-flash", 10]));
+    t.ok(json!(["wait", "Reasoning effort for deepseek/deepseek-flash", 10]));
+    t.ok(json!(["wait", "default", 5])); // the model's default marked (high)
+    t.ok(json!(["mark"]));
+    t.ok(json!(["type", "5"])); // max
+    t.ok(json!(["wait", "model deepseek/deepseek-flash (effort max)", 10]));
     h.slot_is(30, "running");
+    // providers v2 (lane KT's PV-17, merged with lane U's effort in INT-B): the rows came from models.list, so the pick is
+    // model.select: the owner's default in ROOT_HOME/state/model.json (and its published copy), `[model]` untouched
+    let sel: serde_json::Value = serde_json::from_slice(&fs::read(h.rh.join("state/model.json")).unwrap()).unwrap();
+    assert_eq!((sel["provider"].as_str(), sel["model"].as_str(), sel["effort"].as_str()), (Some("deepseek"), Some("deepseek-flash"), Some("max")), "{sel}");
+    assert_eq!(fs::read(h.ih.join("root/model.json")).unwrap(), fs::read(h.rh.join("state/model.json")).unwrap());
+    let kcfg = fs::read_to_string(h.ih.join("kernel/config.toml")).unwrap();
+    assert!(kcfg.contains("[model]\nprovider = \"deepseek\"\nid = \"deepseek-v4-pro\""), "{kcfg}");
     // /clear is /new: the kernel receives "/new"
     t.ok(json!(["mark"]));
     t.ok(json!(["type", "/clear\r"]));

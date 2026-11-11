@@ -187,7 +187,15 @@ pub fn run() -> Result<u8, BootError> {
     let env = env::validate(&vars)?;
     let proc_facts = env::process_facts(&env)?;
     let boot = env::read_boot_json(&env)?;
-    let info = env::check_model(&boot)?;
+    // `INIT_TEST_API` (providers-v2 PV-19): the surface among the row's apis, test mode only.
+    let (info, model_warnings) = env::check_model(&boot, &env.home, vars.test_api())?;
+    // PV-19: a cap on every request's output field, and one deliberately bad request (test mode only).
+    if let Some(n) = vars.test_count("INIT_TEST_MAX_TOKENS").map_err(|e| BootError::config("INIT_TEST_MAX_TOKENS", e))? {
+        crate::provider::models::set_test_max_tokens(n);
+    }
+    if let Some(n) = vars.test_count("INIT_TEST_BAD_REQUEST").map_err(|e| BootError::config("INIT_TEST_BAD_REQUEST", e))? {
+        crate::provider::badreq::arm(n);
+    }
     let effort = boot.effort.unwrap_or(info.default_effort);
     faults.hit("boot.after_env");
 
@@ -200,6 +208,7 @@ pub fn run() -> Result<u8, BootError> {
     let git_sync = gitsync::sync(&env.home.join("body"), git_mode, &gitsync::GitEnv::production());
     let hk = housekeep::housekeep(&env.home, &env.session, SystemTime::now());
     let mut warnings = proc_facts.warnings.clone();
+    warnings.extend(model_warnings);
     warnings.extend(hk.warnings.iter().cloned());
 
     // 6: the extension host (not awaited). Mode `check` loads no extension: it only proves the state boots.
@@ -251,6 +260,13 @@ pub fn run() -> Result<u8, BootError> {
         lock_wait,
         probe_timeout: Duration::from_secs(2),
     })?;
+    let mut rh = rh;
+    // providers-v2 PV-19 L5: a mask epoch forced at the n-th request, test mode only.
+    if vars.test_mode()
+        && let Some(n) = vars.get("INIT_TEST_FORCE_EPOCH").and_then(|s| s.trim().parse().ok())
+    {
+        rh.ctx.force_mask_at(n);
+    }
     let session = rh.ctx.log.sid().to_string();
     if let Ok(mut cx) = summary_cx.lock() {
         cx.session = session.clone();

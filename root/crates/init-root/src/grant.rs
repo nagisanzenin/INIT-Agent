@@ -173,7 +173,13 @@ fn refresh(root: &Root) {
         Err(f) => return util::log(&root.p.rh, "error", &format!("grant refresh: the active charter fails to load: {f:?}")),
     };
     let ch = l.ch.clone();
-    lock(&root.st).charter = Some(l);
+    let level = { let mut st = lock(&root.st); st.charter = Some(l); st.level.level };
+    // v0.6.0 (lane E2, INV-8 (iii)): a grant that lowers `autonomy.max_level` below the level, or the expiry of one that
+    // raised it, caps the level at once, as a charter apply does (link.rs `apply_charter`)
+    if ch.autonomy.max_level < level {
+        let cap = json!({"cause": "grant_max", "direction": "cap", "from": level, "to": ch.autonomy.max_level, "trigger": {"kind": "grant", "seq": null}});
+        root.append("ladder", cap);
+    }
     if let Some(e) = root.egress.get() {
         e.reload(&ch);
     }

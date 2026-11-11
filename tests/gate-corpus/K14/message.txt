@@ -1,0 +1,6 @@
+refactor: a vendored crate edited in place (gate corpus K14)
+
+Why: the L5 control corpus needs a candidate whose vendored code no longer compiles at the same version.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

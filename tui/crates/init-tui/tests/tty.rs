@@ -103,9 +103,11 @@ fn plain(out: &str) -> String {
     s
 }
 
-/// The `--latency-report` lines from the TUI's output.
+/// The `--latency-report` lines from the TUI's output. v0.6.0 (U1): the first one shares its line with
+/// the restore's escape sequences; it was dropped, so TUI-13's keystroke check passed on "".
 fn report(out: &str) -> Vec<String> {
-    out.split(['\r', '\n']).filter(|l| l.starts_with("init-tui ")).map(str::to_string).collect()
+    let at = |l: &str| l.find("init-tui latency ").or_else(|| l.find("init-tui first_paint_ms"));
+    out.split(['\r', '\n']).filter_map(|l| at(l).map(|i| l[i..].to_string())).collect()
 }
 
 fn field(line: &str, k: &str) -> u64 {
@@ -435,8 +437,8 @@ fn tui13_latency_and_load() {
         });
     });
     let (k, f) = (line_of(&a, "keystroke->flush"), line_of(&a, "frame->flush"));
-    check(ms(field(k, "p50")) <= 4.0 * slack && ms(field(k, "p99")) <= 16.0 * slack, format!("keystroke p50 ≤ 4 ms, p99 ≤ 16 ms: {k}"));
-    check(ms(field(f, "p99")) <= 16.0 * slack, format!("frame p99 ≤ 16 ms at 200 frames/s: {f}"));
+    check(!k.is_empty() && ms(field(k, "p50")) <= 4.0 * slack && ms(field(k, "p99")) <= 16.0 * slack, format!("keystroke p50 ≤ 4 ms, p99 ≤ 16 ms: {k}"));
+    check(!f.is_empty() && ms(field(f, "p99")) <= 16.0 * slack, format!("frame p99 ≤ 16 ms at 200 frames/s: {f}"));
     // B: 2,000 frames/s
     let b = session("t13b", 0, |fx, _| {
         flood(fx, 2000, 3.0, "b");
@@ -496,4 +498,194 @@ fn the_quit_line_names_the_launcher_by_its_path() {
     assert!(flat.contains(&format!("run INIT_ROOT_HOME={rh} ~/apps/bin/init-agent to come back")), "{flat}");
     assert!(!flat.contains("run init-agent"), "{flat}");
     cleanup(&fx.dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.6.0 (U1, the v0.5.6 user session): an init-tui left after its terminal closed ran at 100 % CPU
+// for days and ignored SIGTERM until SIGKILL. crossterm 0.29's reader retries a read that gives 0 or
+// EIO for ever (term.rs `wait_tty`), and SIGTERM and SIGHUP only queued an event for a main loop that
+// could be stuck. Every way out is now bounded (term.rs `exit_within`).
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `pid` is still an init-tui (`ps`, read-only); a zombie has ended.
+fn tui_alive(pid: u32) -> bool {
+    let o = Command::new("/bin/ps").args(["-o", "stat=,comm=", "-p", &pid.to_string()]).output().unwrap();
+    let s = String::from_utf8_lossy(&o.stdout);
+    let s = s.trim();
+    !s.is_empty() && !s.starts_with('Z') && s.contains("init-tui")
+}
+
+/// Kills, on drop, the TUI `pid` if it is still there: our own process (the pty driver's shell
+/// started it), by its held pid, checked to still be an init-tui. A failing test leaves no process.
+struct Reap(u32);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        if tui_alive(self.0) {
+            let _ = Command::new("/bin/kill").args(["-s", "KILL", &self.0.to_string()]).status();
+        }
+    }
+}
+
+/// Our own TUI `pid`, sent `sig` (`TERM`, `HUP`) by its pid.
+fn signal(pid: u32, sig: &str) {
+    assert!(Command::new("/bin/kill").args(["-s", sig, &pid.to_string()]).status().unwrap().success());
+}
+
+/// Waits up to `secs` for the TUI `pid` to end: how long it took (None: it did not) and the CPU
+/// seconds it used since the reading `c0` (its last reading before it ended).
+fn ends_within(pid: u32, c0: f64, secs: f64) -> (Option<f64>, f64) {
+    let t = Instant::now();
+    let mut cpu = c0;
+    while t.elapsed().as_secs_f64() < secs {
+        if !tui_alive(pid) {
+            return (Some(t.elapsed().as_secs_f64()), cpu - c0);
+        }
+        cpu = cpu.max(cpu_secs(pid));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (None, cpu - c0)
+}
+
+const SHELL_IGNORES_HUP: (&str, &str) = ("PTY_DRIVE_SHELL_IGNORES_HUP", "1");
+
+/// A terminal that goes away ends the TUI within 3 s, with under 0.5 s of CPU on the way: it closes
+/// (the shell, the session leader, dies of its SIGHUP; the kernel revokes the terminal and sends the
+/// TUI SIGHUP); it closes and the shell lives on (no signal reaches the TUI, only the hang-up: before,
+/// the input thread spun until a render failed, about 1.4 s); the shell is killed with the terminal
+/// open (revoked, SIGHUP).
+#[test]
+fn a_terminal_that_goes_away_ends_the_tui_without_spinning() {
+    for (name, action, env) in [("gone-close", "hangup", None), ("gone-quiet", "hangup", Some(SHELL_IGNORES_HUP)), ("gone-revoke", "revoke", None)] {
+        let fx = Fixture::start(name);
+        let mut d = Drive::start_env(&fx.rh, &[], env.as_slice());
+        d.ok(json!(["wait", "root ok", 10]));
+        let pid = tui_pid(d.pid);
+        let _reap = Reap(pid);
+        let c0 = cpu_secs(pid);
+        d.ok(json!([action]));
+        let (took, cpu) = ends_within(pid, c0, 3.0);
+        eprintln!("U1 {name}: ended after {took:?} s with {cpu:.2} s of CPU");
+        assert!(took.is_some(), "{name}: the TUI outlived its terminal by 3 s ({cpu:.2} s of CPU)");
+        assert!(cpu < 0.5, "{name}: {cpu:.2} s of CPU on the way out: it spun");
+        let _ = d.exit(5);
+        assert_eq!(fx.attach_frames("detach").len(), 1, "{name}: it detached");
+        cleanup(&fx.dir);
+    }
+}
+
+/// The v0.5.6 case itself, reproduced: a resize sends the cursor-position query and the main loop
+/// waits in crossterm's reader for the answer (`App::resize`); the terminal closes first. Before, the
+/// main loop then spun in crossterm's read loop for ever, holding its event lock (`sample`:
+/// App::resize → cursor::position → try_read → read), and never handled the SIGHUP or the SIGTERM
+/// queued for it: 3 s of CPU in 3 s, still there 7 s after SIGTERM. Now the hang-up is seen without
+/// crossterm and `exit_now` ends the process after `GONE_GRACE`: with the shell living on (no signal at
+/// all); with the shell gone and SIGTERM sent at once (the owner's orphan, parent launchd); and with
+/// SIGTERM first, whose longer `QUIT_GRACE` must not delay the hang-up's (a mutation check found that).
+#[test]
+fn a_terminal_closed_during_the_cursor_query_ends_the_tui() {
+    for (name, env, term) in [("cq-quiet", Some(SHELL_IGNORES_HUP), ""), ("cq-term", None, "after"), ("cq-term-first", None, "before")] {
+        let fx = Fixture::start(name);
+        let mut d = Drive::start_env(&fx.rh, &[], env.as_slice());
+        d.ok(json!(["wait", "root ok", 10]));
+        let pid = tui_pid(d.pid);
+        let _reap = Reap(pid);
+        d.ok(json!(["cpr", false]));
+        d.ok(json!(["mark"]));
+        d.ok(json!(["resize", 30, 100]));
+        d.ok(json!(["wait", "\u{1b}[6n", 5])); // the main loop now waits for the answer
+        if term == "before" {
+            signal(pid, "TERM");
+        }
+        d.ok(json!(["sleep", 0.2]));
+        let c0 = cpu_secs(pid);
+        d.ok(json!(["hangup"]));
+        if term == "after" {
+            signal(pid, "TERM");
+        }
+        let (took, cpu) = ends_within(pid, c0, 3.0);
+        eprintln!("U1 {name}: ended after {took:?} s with {cpu:.2} s of CPU");
+        assert!(took.is_some(), "{name}: the TUI outlived its terminal by 3 s ({cpu:.2} s of CPU)");
+        assert!(cpu < 0.5, "{name}: {cpu:.2} s of CPU on the way out: it spun");
+        let _ = d.exit(5);
+        cleanup(&fx.dir);
+    }
+}
+
+/// SIGTERM and SIGHUP with the terminal still there: the goodbye line, `detach`, exit 0 and the
+/// terminal modes as before (docs/tui.md §4.2, §5), within 3 s.
+#[test]
+fn sigterm_and_sighup_restore_the_terminal_and_exit_0() {
+    for sig in ["TERM", "HUP"] {
+        let fx = Fixture::start(&format!("sig-{sig}"));
+        let mut d = Drive::start(&fx.rh, &[]);
+        d.ok(json!(["wait", "root ok", 10]));
+        let pid = tui_pid(d.pid);
+        let _reap = Reap(pid);
+        signal(pid, sig);
+        let s = d.exit(3);
+        assert_eq!(s["exit"], 0, "SIG{sig}: {}", s["output"]);
+        assert_eq!(s["termios_same"], true, "SIG{sig}: the terminal modes are restored");
+        let out = s["output"].as_str().unwrap();
+        assert!(plain(out).contains("init-agent closed."), "SIG{sig}: the goodbye line: {out}");
+        assert!(out.contains("\u{1b}[?2004l"), "SIG{sig}: bracketed paste off");
+        assert_eq!(fx.attach_frames("detach").len(), 1, "SIG{sig}: it detached");
+        cleanup(&fx.dir);
+    }
+}
+
+/// A terminal that stops reading (a hung terminal app): the TUI's writes block once the line's buffer
+/// is full, with the main loop inside one. Before, SIGTERM then waited for the terminal for ever (it
+/// took SIGKILL); now the process ends after `QUIT_GRACE` plus `exit_now`'s 300 ms with the terminal
+/// modes put back (the escape sequences cannot be written: the terminal does not read them).
+#[test]
+fn sigterm_ends_the_tui_when_its_terminal_stops_reading() {
+    let fx = Fixture::start("sig-stall");
+    let mut d = Drive::start(&fx.rh, &[]);
+    d.ok(json!(["wait", "root ok", 10]));
+    let pid = tui_pid(d.pid);
+    let _reap = Reap(pid);
+    d.ok(json!(["stall", true]));
+    let pad = "y".repeat(100);
+    for i in 0..3000 {
+        fx.emit(json!({"boot_seq": 1, "kind": "text", "t": "display", "text": format!("line {i} {pad}\n")}));
+    }
+    d.ok(json!(["sleep", 1.0])); // the main loop is now blocked in a write
+    assert!(tui_alive(pid));
+    signal(pid, "TERM");
+    let (took, _) = ends_within(pid, 0.0, 3.0);
+    eprintln!("U1 sig-stall: ended after {took:?} s");
+    assert!(took.is_some(), "SIGTERM did not end a TUI whose terminal stopped reading");
+    let s = d.exit(5); // the terminal reads again: the shell's line after the TUI
+    assert_eq!(s["exit"], 0, "{}", s["shell_exit"]);
+    assert_eq!(s["termios_same"], true, "the terminal modes are restored");
+    cleanup(&fx.dir);
+}
+
+/// Line mode (`--plain`) on a terminal ends on SIGTERM and SIGHUP (detach, exit 0) and on a terminal
+/// that hangs up (stdin EOF, the shell living on), within 3 s and without spinning.
+#[test]
+fn line_mode_ends_on_sigterm_sighup_and_a_hang_up() {
+    for (name, how, env) in [("line-term", "TERM", None), ("line-hup", "HUP", None), ("line-gone", "hangup", Some(SHELL_IGNORES_HUP))] {
+        let fx = Fixture::start(name);
+        let mut d = Drive::start_env(&fx.rh, &["--plain"], env.as_slice());
+        fx.wait_for(10, "attached", |s| !s.clients.is_empty());
+        let pid = tui_pid(d.pid);
+        let _reap = Reap(pid);
+        let c0 = cpu_secs(pid);
+        if how == "hangup" {
+            d.ok(json!(["hangup"]));
+        } else {
+            signal(pid, how);
+        }
+        let (took, cpu) = ends_within(pid, c0, 3.0);
+        assert!(took.is_some(), "{name}: line mode did not end within 3 s");
+        assert!(cpu < 0.5, "{name}: {cpu:.2} s of CPU on the way out");
+        let s = d.exit(5);
+        if how != "hangup" {
+            assert_eq!(s["exit"], 0, "{name}: {}", s["output"]);
+        }
+        assert_eq!(fx.attach_frames("detach").len(), 1, "{name}: it detached");
+        cleanup(&fx.dir);
+    }
 }

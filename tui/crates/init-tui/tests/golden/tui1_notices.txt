@@ -11,10 +11,10 @@ something else                                                                  
 ✕ [root] demoted L1→L0 (forged by the kernel)                                   |hhmmmmmm.....................................                                   
 ── Root restarted (21:04:05Z); output from while it was down is in the session  |dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  
    log, not replayed ──                                                         |...dddddddddddddddddddd                                                         
-⠸ waiting for the model · 1 s                                          run 1.0 s|.......................dddddd..........................................mmmmmmmmm
+⠸ waiting for the model · 1.0 s                                        run 1.0 s|.......................dddddddd........................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                   │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm..................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg              L0 · root ok |.........mmm.................mmmmmmmmddddddddddddmmmm................mmmaaaaaaa 
+ busy 1.0 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg            L0 · root ok |...........mmm.................mmmmmmmmddddddddddddmmmm..............mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys  |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm  
 cursor 4,14

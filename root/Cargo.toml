@@ -6,7 +6,7 @@ resolver = "3"
 members = ["crates/init-root", "sandbox-profiles"]
 
 [workspace.package]
-version = "0.5.6"
+version = "0.6.0"
 edition = "2024"
 publish = false
 
@@ -25,6 +25,18 @@ seccompiler = "=0.5.0"                # Linux only (root/root.md §3.4)
 # egress (root/egress.md §6): blocking HTTPS client, rustls with the `ring` provider; no tokio/hyper
 ureq = { version = "=3.4.2", default-features = false, features = ["rustls"] }
 httparse = "=1.10.1"
+# providers v2 (PV-07, §3.8): RS256 for Google service-account JWTs and (PV-08) the ID token's JWKS check. Already in
+# the build through rustls with the same version, so no new crate is vendored; `ring` is the one direct dependency §3.8 allows
+ring = "=0.17.14"
+# v0.6.0 lane E2 (foundations.md §5, §10): the Root's property harnesses. Dev-dependencies only, of init-root and
+# init-sandbox-profiles: no release or debug build of either binary links them (`cargo build --release -p init-root`
+# resolves none of them; build/status/lanes-060/E2.md compares the release binary built with and without them).
+# Exact versions released at least two weeks before they were added (2026-11-02). proptest-state-machine turns on
+# proptest's default features (fork, timeout, bit-set) itself, so they are stated.
+proptest = "=1.12.0"                  # 2026-10-10
+proptest-state-machine = "=0.9.0"     # 2026-10-10
+bolero = "=0.13.4"                    # 2025-07-03 (0.13.5-0.13.7 pull bolero-generator-derive 0.13.5, which pins
+                                      # indexmap =2.11.2 against toml's ^2.13); its fuzzing engines are cfg(fuzzing_*) only
 
 # FIX4: the tuple hashing (tuple.rs: blob verify, store put, kernel_part; util::sha256_hex) runs sha2 over
 # the 154 MB debug kernel at every debug-Root start and install. At opt-level 0 sha2 hashes about 13 MB/s

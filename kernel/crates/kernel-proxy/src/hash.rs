@@ -89,12 +89,34 @@ pub fn head_object(provider: &str, family: Family, body: &Value) -> Value {
                 &["prompt_cache_options", "reasoning", "text", "tool_choice"],
             )
         }
+        // Providers v2: the body's generateContent row (seed context/hash.rs, lane BODY's PV-13): the params are
+        // `generationConfig.thinkingConfig` and `toolConfig` (never `maxOutputTokens`), the system instruction, the
+        // tools; the body names no model (it is in the path), so `model` is null. Built below.
+        Family::Gemini => (body.get("systemInstruction").cloned().unwrap_or(Value::Null), &[]),
+        // Provisional until the body's Interactions codec (PV-14) defines its row.
+        Family::GeminiInteractions => (
+            body.get("system_instruction").cloned().unwrap_or(Value::Null),
+            &["generation_config"],
+        ),
+    };
+    let params = match family {
+        Family::Gemini => {
+            let mut m = Map::new();
+            if let Some(t) = body.get("generationConfig").and_then(|g| g.get("thinkingConfig")) {
+                m.insert("thinkingConfig".into(), t.clone());
+            }
+            if let Some(t) = body.get("toolConfig") {
+                m.insert("toolConfig".into(), t.clone());
+            }
+            Value::Object(m)
+        }
+        _ => params(body, keys),
     };
     json!({
         "v": 1,
         "provider": provider,
         "model": body.get("model").cloned().unwrap_or(Value::Null),
-        "params": params(body, keys),
+        "params": params,
         "system": strip_cache_markers(&system),
         "tools": strip_cache_markers(body.get("tools").unwrap_or(&Value::Null)),
     })
@@ -182,7 +204,12 @@ pub fn normalize_tool(family: Family, t: &Value) -> Value {
             s(t.get("description")),
             schema(t.get("input_schema")),
         ),
-        Family::OpenAiResponses => {
+        Family::Gemini => (
+            s(t.get("name")),
+            s(t.get("description")),
+            schema(t.get("parametersJsonSchema").or_else(|| t.get("parameters"))),
+        ),
+        Family::OpenAiResponses | Family::GeminiInteractions => {
             if t.get("type").and_then(Value::as_str) == Some("custom") {
                 let fmt = t.get("format").cloned().unwrap_or(Value::Null);
                 (
@@ -204,10 +231,15 @@ pub fn normalize_tool(family: Family, t: &Value) -> Value {
 
 /// `(tools_sha256, [(name, schema_sha256)] in request order)` for a request's `tools` value.
 pub fn tools_sha256(family: Family, tools: Option<&Value>) -> (String, Vec<(String, String)>) {
-    let list: Vec<Value> = tools
-        .and_then(Value::as_array)
-        .map(|a| a.iter().map(|t| normalize_tool(family, t)).collect())
-        .unwrap_or_default();
+    // Gemini groups its functions: `tools[].functionDeclarations[]`.
+    let flat: Vec<&Value> = match family {
+        Family::Gemini => tools
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|t| t.get("functionDeclarations").and_then(Value::as_array)).flatten().collect())
+            .unwrap_or_default(),
+        _ => tools.and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default(),
+    };
+    let list: Vec<Value> = flat.into_iter().map(|t| normalize_tool(family, t)).collect();
     let per: Vec<(String, String)> = list
         .iter()
         .map(|t| {
@@ -232,6 +264,29 @@ pub fn tools_sha256(family: Family, tools: Option<&Value>) -> (String, Vec<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lane BODY's generateContent head object (log-context.md §3.10.4, seed context/hash.rs): `model` null, the
+    /// thinking and tool config only (not `maxOutputTokens`), the system instruction and tools without cache markers.
+    #[test]
+    fn gemini_head_object_is_the_body_s() {
+        let body = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"maxOutputTokens": 1000, "thinkingConfig": {"thinkingLevel": "high"}},
+            "systemInstruction": {"parts": [{"text": "S", "cache_control": {"type": "ephemeral"}}]},
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+            "tools": [{"functionDeclarations": [{"name": "bash", "parametersJsonSchema": {"type": "object"}}]}]});
+        let want = json!({"model": null, "params": {"thinkingConfig": {"thinkingLevel": "high"}, "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}},
+            "provider": "google", "system": {"parts": [{"text": "S"}]}, "tools": body["tools"], "v": 1});
+        assert_eq!(head_object("google", Family::Gemini, &body), want);
+        assert_eq!(prefix_hash("google", Family::Gemini, &body), tagged(&serde_json::to_vec(&want).unwrap()));
+        let mut bare = body.clone();
+        bare.as_object_mut().unwrap().remove("toolConfig");
+        bare["generationConfig"] = json!({"maxOutputTokens": 5});
+        assert_eq!(head_object("google", Family::Gemini, &bare)["params"], json!({}), "maxOutputTokens is never a head param");
+        // The proxy's one-pass parse of a templated request gives the same hash (the path's model stays out of it).
+        let buf = serde_json::to_vec(&body).unwrap();
+        let p = crate::request::parse_with("google", Family::Gemini, &buf, Some("gemini-4-argon")).unwrap();
+        assert_eq!((p.prefix_hash, p.model.as_deref()), (prefix_hash("google", Family::Gemini, &body), Some("gemini-4-argon")));
+    }
 
     #[test]
     fn sha256_vectors() {

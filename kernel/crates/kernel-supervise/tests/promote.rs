@@ -118,6 +118,8 @@ const MSG_OK: &str = "Why: the WP8b test needs a candidate.\nPredicts: pass_rate
 struct TestProxy {
     h: ProxyHandle,
     home: PathBuf,
+    /// What the proxy metered on each closed gate (pico-USD), every lane of the job.
+    closed: Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl GateProxy for TestProxy {
@@ -125,7 +127,9 @@ impl GateProxy for TestProxy {
         self.h.open_gate(job, if kind == "quick" { GateKind::Quick } else { GateKind::Promote }, cap).map_err(|e| format!("{e:?}"))
     }
     fn close_gate(&self, job: &str) -> u64 {
-        self.h.close_gate(job).map(|s| s.spent_pusd / 1_000_000).unwrap_or(0)
+        let s = self.h.close_gate(job).map(|s| s.spent_pusd).unwrap_or(0);
+        self.closed.lock().unwrap().insert(job.into(), s);
+        s / 1_000_000
     }
     fn open_scope(&self, id: &str, kind: LaneKind, job: &str, kernel_only: bool, cap: u64, sha: &str, reason: &str, socket: &Path) -> Result<(), String> {
         let kind = match kind {
@@ -187,6 +191,7 @@ struct World {
     jobs: Arc<MemJobs>,
     lineage: Arc<Lineage>,
     proxy: ProxyHandle,
+    gate_proxy: Arc<TestProxy>,
     _mock: MockServer,
     _root: Arc<fakeroot::Root>,
     n: Mutex<u32>,
@@ -243,11 +248,14 @@ impl World {
             "[model]\nprovider = \"deepseek\"\nid = \"deepseek-flash\"\n\n[proxy]\ntest_mode = true\n\n[sandbox]\ntoolchain = {tc:?}\n\n\
              [supervise]\ngit = \"/usr/bin/git\"\nready_timeout_s = 30\nsettle_s = 1\nbackoff_initial_ms = 50\nbackoff_max_ms = 400\nexit_grace_s = 5\nprobation_s = 2\nmax_concurrent_probes = 32\n\n\
              [supervise.disk]\nmin_free_build_mib = 64\nmin_free_run_mib = 64\n\n\
-             [gate]\nquiet_ms = 600\n[gate.g2]\nwindow_s = 1\nparent_retry_s = 1\nready_timeout_s = 30\n[gate.g3]\nmode = \"scripted\"\nagent_timeout_s = 120\ninner_timeout_s = 300\n\
+             [gate]\nquiet_ms = 600\noverlap = {overlap}\n[gate.g2]\nwindow_s = 1\nparent_retry_s = 1\nready_timeout_s = 30\n[gate.g3]\nmode = \"scripted\"\nagent_timeout_s = 120\ninner_timeout_s = 300\n\
              [gate.g4]\npool_k = 2\nmin_pool = 2\nholdout_h = {holdout}\nmin_holdout = 1\ncanaries = 1\nmin_canaries = 1\nrepeats = 2\nrepeats_max = 2\nmargin_max = 0.2\nbootstrap_b = 2000\nnoise_b = 500\nparallel = 4\nct_include_wall = false\ntask_wall_s = 60\n\n\
              [evolution]\ng4_escalate_repeats = 2\n",
             tc = tc.to_string_lossy(),
-            holdout = o.holdout
+            holdout = o.holdout,
+            // v0.6.0 L5-4: the worlds turn overlap on (the product default is off in this build, L.md §10.10);
+            // the world named `s` runs every stage in turn (one letter: probe lane sockets must fit 103 bytes).
+            overlap = c != "s"
         );
         std::fs::write(home.join("kernel/config.toml"), &cfg).unwrap();
         let wrapper = format!("#!/bin/sh\n[ \"$1\" = selfmap ] && shift\nexec {:?} \"$@\"\n", selfmap_bin().to_string_lossy());
@@ -338,13 +346,14 @@ impl World {
         let sv = h.services().expect("services");
         let lineage = Arc::new(Lineage { inner: sv.outbox.clone(), down: AtomicBool::new(false) });
         let jobs = Arc::new(MemJobs::default());
+        let gate_proxy = Arc::new(TestProxy { h: proxy.clone(), home: home.clone(), closed: Mutex::default() });
         let env = Arc::new(Env {
             home: home.clone(),
             cfg: sv.cfg.clone(),
             gate: GateCfg::parse(&cfg).unwrap(),
             spawner: sv.spawner.clone(),
             g0: Arc::new(kernel_gate::g0::DirectSpawner),
-            proxy: Arc::new(TestProxy { h: proxy.clone(), home: home.clone() }),
+            proxy: gate_proxy.clone(),
             lineage: lineage.clone(),
             sup: Arc::new(h.clone()),
             jobs: jobs.clone(),
@@ -361,7 +370,7 @@ impl World {
             sealed: None,
             extend: None,
         });
-        World { home, x, fr, h, code, env, jobs, lineage, proxy, _mock: mock, _root: root, n: Mutex::new(0) }
+        World { home, x, fr, h, code, env, jobs, lineage, proxy, gate_proxy, _mock: mock, _root: root, n: Mutex::new(0) }
     }
 
     /// A candidate on `evo/<id>` in the agent's repo: `plan` (None: X's), the edit, selfmap, commit.
@@ -486,6 +495,23 @@ fn ok_plan() -> Value {
     json!({"system": "You are INIT, a test agent body."})
 }
 
+/// The promote record's `spent_musd` is the sum of its stages and covers everything the proxy metered on
+/// the gate (every lane of the job: G2's two arms, G3's probe and G3's inner G2), to within the rounding
+/// down of each of those 5 lanes' figures. User sessions v0.5.5 and v0.5.6: G3's inner G2 was left out
+/// (12,469 µUSD recorded of 17,965 at the kernel's prices, priced from the ledger's token counts).
+fn assert_gate_spend(w: &World, job: &str) {
+    let full: Vec<Value> = common::jsonl(&w.home.join("vault/lineage.jsonl")).into_iter().filter(|l| l["kind"] == "gate").map(|l| l["data"].clone()).collect();
+    let pr = full.iter().find(|r| r["gate_id"] == job).expect("the promote record");
+    let spent = pr["spent_musd"].as_u64().unwrap();
+    let stages: u64 = pr["stages"].as_object().unwrap().values().filter_map(|s| s["spent_musd"].as_u64()).sum();
+    assert_eq!(spent, stages, "{pr}");
+    let metered = w.gate_proxy.closed.lock().unwrap()[job] / 1_000_000;
+    assert!(pr["stages"]["G2"]["spent_musd"].as_u64() > Some(0) && pr["stages"]["G3"]["spent_musd"].as_u64() > Some(0), "{pr}");
+    assert!(spent <= metered && metered - spent < 5, "the record has {spent} µUSD of the gate's {metered}: {pr}");
+    let sub = w.root_gates().into_iter().find(|g| g["gate_id"] == job).expect("the Root's subset");
+    assert_eq!(sub["spent_musd"], spent);
+}
+
 // ---- G-31 / A3: the full T2 path to LKG ------------------------------------------------------
 
 /// G-31 (A3): promote → G0–G3 → handoff → provisional → asynchronous G4 (fixture pool) → gate
@@ -535,6 +561,11 @@ fn g31_a3_full_t2_path_to_lkg() {
     assert_eq!(pr["stages"]["G2"]["continuity"], "pass", "{}", pr["stages"]["G2"]);
     assert_eq!(pr["stages"]["G2"]["prefix_hash"], pr["stages"]["G2"]["parent_prefix_hash"]);
     assert!(pr["stages"]["G3"]["commit"].as_str().is_some_and(|c| c.len() == 40));
+    // L5-4: the inner gate's build and G0 ran on the kernel's own C3 while the agent built, and the agent's C3
+    // had exactly that tree.
+    assert_eq!(pr["stages"]["G3"]["spec"], "hit", "{}", pr["stages"]["G3"]);
+    // v0.6.0: each slot export's time is in the G0 record (git.rs EXPORT_TIMEOUT).
+    assert!(pr["stages"]["G0"]["export_ms"].is_u64(), "{}", pr["stages"]["G0"]);
     assert_eq!(pr["stages"]["G1"]["tools_sha256"], pr["stages"]["G2"]["tools_sha256"]);
     // The notes: quick, promote, g4 on the candidate, redacted.
     let notes = w.notes(&y);
@@ -573,6 +604,157 @@ fn rel_g0_prefix_change_candidate_passes_g3() {
     let pr = full.iter().find(|r| r["gate_kind"] == "promote").expect("promote record");
     assert_eq!(pr["stages"]["G2"]["continuity"], "waived", "{}", pr["stages"]["G2"]);
     assert_ne!(pr["stages"]["G2"]["prefix_hash"], pr["stages"]["G2"]["parent_prefix_hash"]);
+    w.stop();
+}
+
+/// v0.6.0 L5-4: G2 and G3's agent phase start beside G0's tests; a test that fails is still the result
+/// (`gate.g0.test`), nothing later is reported, and G3's probe is stopped and deleted.
+#[test]
+fn l54_a_g0_failure_beside_g2_and_g3_is_the_result() {
+    let _wd = init_testkit::watchdog::arm("l54_a_g0_failure_beside_g2_and_g3_is_the_result", Duration::from_secs(450));
+    let w = World::new("o", WorldOpts { lkg_plan: ok_plan(), leaky_canary: false, pool: 2, holdout: 1 });
+    w.converse();
+    let fail = "#[cfg(test)]\nmod l54 {\n    #[test]\n    fn fails() {\n        assert_eq!(std::env::args().count(), 0, \"L5-4: a failing test\");\n    }\n}\n";
+    w.candidate("o1", Some(ok_plan()), |b| std::fs::write(b.join("src/main.rs"), main_rs(fail)).unwrap(), "refactor(loop): a failing test", true);
+    let (r, j) = w.promote("o1");
+    assert!(r.is_ok(), "{r:?}");
+    let e = job_err(&j);
+    assert_eq!(reason_of(&e), "gate.g0.test", "{e:?}");
+    let stages: Vec<String> = j.stages().iter().map(|s| format!("{}:{}", s.stage, s.pass)).collect();
+    assert_eq!(stages, ["G0:false"], "only G0 is reported");
+    assert_eq!(w.main(), w.x, "nothing ran");
+    assert!(std::fs::read_dir(w.home.join("probe")).unwrap().next().is_none(), "every probe root deleted");
+    w.stop();
+}
+
+/// v0.6.0 L5-3: the background dependency build publishes the running body's cache entry, refuses while a
+/// gate runs, and the first self-change that keeps the dependencies then hits the cache.
+#[test]
+fn l53_prewarm_builds_the_cache_and_the_first_promote_hits() {
+    let _wd = init_testkit::watchdog::arm("l53_prewarm_builds_the_cache_and_the_first_promote_hits", Duration::from_secs(450));
+    let w = World::new("w", WorldOpts { lkg_plan: ok_plan(), leaky_canary: false, pool: 2, holdout: 1 });
+    w.converse();
+    w.env.pipeline_busy.store(true, Ordering::SeqCst);
+    assert_eq!(promote::stages::prewarm(&w.env)["skipped"], "a gate is running");
+    w.env.pipeline_busy.store(false, Ordering::SeqCst);
+    let r = promote::stages::prewarm(&w.env);
+    assert_eq!(r["published"], true, "{r}");
+    assert_eq!(promote::stages::prewarm(&w.env)["skipped"], "cached", "built once");
+    w.candidate("w1", Some(ok_plan()), |b| std::fs::write(b.join("src/main.rs"), main_rs("// w1\n")).unwrap(), "refactor(loop): w1", true);
+    let (res, j) = w.promote("w1");
+    assert!(res.is_ok(), "{res:?}");
+    j.wait(T * 4).expect("promote ended").expect("promote ok");
+    let full: Vec<Value> = common::jsonl(&w.home.join("vault/lineage.jsonl")).into_iter().filter(|l| l["kind"] == "gate").map(|l| l["data"].clone()).collect();
+    let pr = full.iter().find(|r| r["gate_kind"] == "promote").expect("promote record");
+    assert_eq!((pr["stages"]["G0"]["deps"]["mode"].as_str(), pr["stages"]["G0"]["deps"]["key"].as_str()), (Some("hit"), r["key"].as_str()), "{}", pr["stages"]["G0"]);
+    w.stop();
+}
+
+/// GATEWAIT (user session v0.6.0-new: the first self-change waited 31 min before G0 for L5-3's background dependency
+/// build, with nothing on screen saying why, and its "about 20–24 min" never changed): a promote that starts while the
+/// background build holds the build slot tells the owner what it waits for (`gate_wait`: `deps_prewarm`, a fresh
+/// install's, since when, that build's own estimate); its `gate_start` estimate includes what is left of that build
+/// (`wait_s`) and counts on its key (`deps: hit`); when the build ends it says how long it waited, with a new estimate of
+/// the rest; each passed stage says what is left (`eta_left_s`). The gate itself is unchanged: G0 clones the entry the
+/// background build published, and the record keeps the wait apart (`wait_ms`), so the next estimate does not count it.
+#[test]
+fn gatewait_a_promote_during_the_prewarm_says_what_it_waits_for() {
+    let _wd = init_testkit::watchdog::arm("gatewait_a_promote_during_the_prewarm_says_what_it_waits_for", Duration::from_secs(450));
+    let w = World::new("gw", WorldOpts { lkg_plan: ok_plan(), leaky_canary: false, pool: 2, holdout: 1 });
+    w.converse();
+    w.candidate("gw1", Some(ok_plan()), |b| std::fs::write(b.join("src/main.rs"), main_rs("// gw1\n")).unwrap(), "refactor(loop): gw1", true);
+    let notices = |kind: &str| -> Vec<(String, Value)> {
+        w.fr.owner_out().into_iter().filter(|f| f["t"] == "notice" && f["data"]["kind"] == kind).map(|f| (f["text"].as_str().unwrap_or("").to_string(), f["data"].clone())).collect()
+    };
+    let job: Mutex<Option<Arc<MemJob>>> = Mutex::new(None);
+    let before = kernel_supervise::clock::now_ms();
+    let asked = std::sync::atomic::AtomicI64::new(0);
+    // the background build holds the slot; the promote starts then, and the build goes on once the gate says it waits
+    let r = promote::stages::prewarm_then(&w.env, &|| {
+        asked.store(kernel_supervise::clock::now_ms(), Ordering::SeqCst);
+        let (res, j) = w.promote("gw1");
+        assert!(res.is_ok(), "{res:?}");
+        *job.lock().unwrap() = Some(j);
+        w.wait("the gate's gate_wait", T, || notices("gate_wait").into_iter().find(|(_, d)| d["state"] == "waiting"));
+        std::thread::sleep(Duration::from_millis(1_500)); // a measurable wait
+    });
+    assert_eq!(r["published"], true, "{r}");
+    let j = job.lock().unwrap().take().expect("the promote started");
+    j.wait(T * 4).expect("promote ended").expect("promote ok");
+    let platform = promote::estimate::platform();
+    let st = ["G0", "G1", "G2", "G3"];
+    let prior_hit = promote::estimate::from_history(platform, "hit", &st, &[], None)["eta_s"].clone();
+    // gate_start: the estimate includes what is left of the background build (its prior here: none finished before)
+    let (_, start) = notices("gate_start").pop().expect("gate_start");
+    let e = &start["estimate"];
+    let (wp50, wp90) = (e["wait_s"]["p50"].as_u64().expect("wait_s"), e["wait_s"]["p90"].as_u64().unwrap());
+    let (_, pp50, pp90) = promote::wait::PREWARM_PRIORS.iter().copied().find(|p| p.0 == platform).unwrap();
+    assert!(wp50 <= pp50 && pp50 - wp50 == pp90 - wp90, "the build's prior less the seconds it has run: {e}");
+    assert_eq!((e["deps"].as_str(), e["wait_for"].as_str(), e["wait_basis"].as_str()), (Some("hit"), Some("deps_prewarm"), Some(format!("prior:{platform}").as_str())), "{e}");
+    assert_eq!(e["cpus"].as_u64(), kernel_supervise::sys::cpus().map(u64::from), "the machine's cores, unclamped: {e}");
+    assert_eq!((e["eta_s"]["p50"].as_u64(), e["eta_s"]["p90"].as_u64()), (Some(prior_hit["p50"].as_u64().unwrap() + wp50), Some(prior_hit["p90"].as_u64().unwrap() + wp90)), "{e}");
+    // gate_wait: waiting (what, since when, that build's own estimate), then done (how long, a new estimate of the rest)
+    let waits = notices("gate_wait");
+    assert_eq!(waits.len(), 2, "{waits:?}");
+    let (text, wt) = &waits[0];
+    assert_eq!((wt["state"].as_str(), wt["for"].as_str(), wt["first"].as_bool(), wt["gate_id"].as_str()), (Some("waiting"), Some("deps_prewarm"), Some(true), Some(j.id.as_str())), "{wt}");
+    assert_eq!((wt["eta_s"]["p50"].as_u64(), wt["eta_s"]["p90"].as_u64(), wt["basis"].as_str()), (Some(pp50), Some(pp90), Some(format!("prior:{platform}").as_str())), "{wt}");
+    // `since` is when the background build took the slot: after this test started, before the promote was asked for
+    let since = wt["since"].as_str().and_then(kernel_supervise::clock::parse_rfc3339).expect("since");
+    assert!(before <= since && since <= asked.load(Ordering::SeqCst), "{wt}");
+    assert_eq!((wt["same_key"].as_bool(), wt["cpus"].as_u64()), (Some(true), kernel_supervise::sys::cpus().map(u64::from)), "{wt}");
+    let at = format!("(since {} UTC)", &kernel_supervise::clock::format_ms(since)[11..16]);
+    assert!(text.contains("which INIT's background dependency build had when it began to wait") && text.contains(&at)
+        && text.ends_with("that build makes what it needs, and its checks start after it"), "{text}");
+    let (_, done) = &waits[1];
+    assert_eq!((done["state"].as_str(), done["for"].as_str()), (Some("done"), Some("deps_prewarm")), "{done}");
+    let waited = done["waited_ms"].as_u64().unwrap();
+    assert!(waited >= 1_500, "{done}");
+    assert_eq!((&done["estimate"]["eta_s"], &done["estimate"]["wait_s"], done["estimate"]["deps"].as_str()), (&prior_hit, &Value::Null, Some("hit")), "{done}");
+    // in order: the start, the wait, its end, then G0
+    let kinds: Vec<String> = w.fr.owner_out().into_iter().filter(|f| f["t"] == "notice").filter_map(|f| f["data"]["kind"].as_str().map(str::to_string))
+        .filter(|k| k.starts_with("gate")).collect();
+    assert_eq!(&kinds[..4], ["gate_start", "gate_wait", "gate_wait", "gate"], "{kinds:?}");
+    // each passed stage: what is left of the gate (the prior less its work so far, here), and the load
+    let stages: Vec<Value> = notices("gate").into_iter().map(|(_, d)| d).filter(|d| d["pass"] == true).collect();
+    assert_eq!(stages.iter().map(|d| d["stage"].as_str().unwrap()).collect::<Vec<_>>(), ["G0", "G1", "G2", "G3"]);
+    let mut last = u64::MAX;
+    for d in &stages {
+        let p90 = d["eta_left_s"]["p90"].as_u64().unwrap_or_else(|| panic!("eta_left_s: {d}"));
+        assert!(p90 <= last && d["eta_left_s"]["p50"].as_u64().unwrap() <= p90 && d["cpus"].as_u64().is_some(), "{d}");
+        last = p90;
+    }
+    // the gate is the same: a cache hit on the background build's entry; the record keeps the wait apart
+    let full: Vec<Value> = common::jsonl(&w.home.join("vault/lineage.jsonl")).into_iter().filter(|l| l["kind"] == "gate").map(|l| l["data"].clone()).collect();
+    let pr = full.iter().find(|r| r["gate_kind"] == "promote").expect("promote record");
+    assert_eq!((pr["stages"]["G0"]["deps"]["mode"].as_str(), pr["stages"]["G0"]["deps"]["key"].as_str()), (Some("hit"), r["key"].as_str()), "{}", pr["stages"]["G0"]);
+    assert_eq!((pr["wait_ms"].as_u64(), pr["wait_for"].as_str()), (Some(waited), Some("deps_prewarm")));
+    let res: Value = serde_json::from_slice(&std::fs::read(w.home.join(format!("vault/gate/jobs/{}/result.json", j.id))).unwrap()).unwrap();
+    let past = promote::estimate::past(&res).expect("a passed gate");
+    let total = (kernel_supervise::clock::parse_rfc3339(res["finished"].as_str().unwrap()).unwrap() - kernel_supervise::clock::parse_rfc3339(res["started"].as_str().unwrap()).unwrap()) as f64 / 1000.0;
+    assert!((past.total_s - (total - waited as f64 / 1000.0)).abs() < 0.01, "the history's time is the gate's own work: {past:?}");
+    // the background build's own time, for the next estimate of a wait for it
+    let pw: Value = serde_json::from_slice(&std::fs::read(w.home.join(promote::wait::PREWARM_LOG)).unwrap()).unwrap();
+    assert_eq!((pw["runs"].as_array().map(Vec::len), pw["runs"][0]["ms"].as_u64()), (Some(1), r["ms"].as_u64()), "{pw}");
+    assert!(promote::wait::holder(&w.env).is_none(), "nothing holds the slot");
+    w.stop();
+}
+
+/// v0.6.0 L5-4: with `gate.overlap = false` every stage runs in turn, as before v0.6.0: the same stages pass
+/// and G3's record has no `spec`.
+#[test]
+fn l54_sequential_gate_without_overlap() {
+    let _wd = init_testkit::watchdog::arm("l54_sequential_gate_without_overlap", Duration::from_secs(450));
+    let w = World::new("s", WorldOpts { lkg_plan: ok_plan(), leaky_canary: false, pool: 2, holdout: 1 });
+    w.converse();
+    let y = w.candidate("s1", Some(ok_plan()), |b| std::fs::write(b.join("src/main.rs"), main_rs("// s1\n")).unwrap(), "refactor(loop): s1", true);
+    let jq = w.job();
+    promote::gate_quick(w.env.clone(), &w.home.join("body"), "evo/s1", false, jq.clone() as Arc<dyn Job>).unwrap();
+    let q = jq.wait(T * 3).expect("quick result").expect("quick ok");
+    assert_eq!(q["pass"], true, "{q}");
+    let full: Vec<Value> = common::jsonl(&w.home.join("vault/lineage.jsonl")).into_iter().filter(|l| l["kind"] == "gate").map(|l| l["data"].clone()).collect();
+    let qr = full.iter().find(|r| r["gate_kind"] == "quick" && r["candidate"]["sha"] == y.as_str()).expect("quick record");
+    assert!(qr["stages"]["G3"]["pass"] == true && qr["stages"]["G3"].get("spec").is_none(), "{}", qr["stages"]["G3"]);
     w.stop();
 }
 
@@ -802,7 +984,7 @@ fn f7_f11_f13_f14_g4_branches() {
 fn sv26_t1_data_only_promotion_without_a_handoff() {
     let _wd = init_testkit::watchdog::arm("sv26_t1_data_only_promotion_without_a_handoff", WD);
     // As G-31: the LKG fails every task; the candidate's ext/agent-plan.json fixes that.
-    let w = World::new("t1", WorldOpts { lkg_plan: json!({"system": "You are INIT, a test agent body.", "task_broken": true}), leaky_canary: false, pool: 2, holdout: GAIN_MIN_HOLDOUT });
+    let w = World::new("t", WorldOpts { lkg_plan: json!({"system": "You are INIT, a test agent body.", "task_broken": true}), leaky_canary: false, pool: 2, holdout: GAIN_MIN_HOLDOUT });
     w.converse();
     let before = w.h.snapshot().unwrap();
     let y = w.candidate(
@@ -823,6 +1005,7 @@ fn sv26_t1_data_only_promotion_without_a_handoff() {
     assert!(!j.boundary.load(Ordering::SeqCst), "no pause: a data-only promotion has no step boundary to wait for");
     let stages: Vec<String> = j.stages().iter().filter(|s| s.pass).map(|s| s.stage.to_string()).collect();
     assert_eq!(stages, ["G0", "G1", "G2", "G3"], "no handoff stage");
+    assert_gate_spend(&w, &j.id);
     assert_eq!(w.main(), y, "main moved without a handoff");
     assert_eq!(w.lkg(), w.x);
     let s = w.h.snapshot().unwrap();

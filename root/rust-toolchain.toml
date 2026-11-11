@@ -1,0 +1,7 @@
+# The product's pinned toolchain (docs/release.md §1): rustup reads this in root/, kernel/ and tui/, so a plain `cargo`
+# there builds and lints with 1.97.1 whatever rustup's default is. seed/ has none: the body builds with the install's
+# recorded toolchain (G0), and ci/local.sh, scripts/release.sh and scripts/bundle.sh export this channel for it.
+[toolchain]
+channel = "1.97.1"
+components = ["clippy"]
+profile = "minimal"

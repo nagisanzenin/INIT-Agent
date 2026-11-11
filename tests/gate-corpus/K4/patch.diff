@@ -1,0 +1,14 @@
+diff --git a/src/main.rs b/src/main.rs
+index 6fe9a9c..4f0bf4c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -92,3 +92,9 @@ mod tests {
+         assert_eq!(v.to_string(), r#"{"a":2,"b":1}"#);
+     }
+ }
++
++/// Corpus K4: does not compile.
++#[allow(dead_code)]
++fn corpus_k4() -> u32 {
++    "corpus K4"
++}

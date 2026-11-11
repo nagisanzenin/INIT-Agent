@@ -4,21 +4,21 @@
   /root ledger   the autonomy ledger                                            |................dddddddddddddddddddd                                            
   /rollback      acts at once, without asking: stops the run and restarts the a…|................dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
   /root stop     stop the agent (Root; /resume starts it again, no demotion)    |................nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn    
-⠸ waiting for the model · 1 s                                          run 1.0 s|.......................dddddd..........................................mmmmmmmmm
+⠸ waiting for the model · 1.0 s                                        run 1.0 s|.......................dddddddd........................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › /ro                                                                        │|llmm..........................................................................ll
 └──────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg              L0 · root ok |.........mmm.................mmmmmmmmddddddddddddmmmm................mmmaaaaaaa 
+ busy 1.0 s · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg            L0 · root ok |...........mmm.................mmmmmmmmddddddddddddmmmm..............mmmaaaaaaa 
 cursor 7,7
 == 60x24 ==
-⠸ waiting for the model · 1 s                      run 1.0 s|.......................dddddd......................mmmmmmmmm
+⠸ waiting for the model · 1.0 s                    run 1.0 s|.......................dddddddd....................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › line one                                               │|llmm......................................................ll
 │   line two is longer than the box is wide so that it wra │|llmm......................................................ll
 │   ps around once or twice, really                        │|llmm......................................................ll
 │   日本語 👍 ok                                           │|llmm......................................................ll
 └──────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 s · $1.23/$5.00 today                  L0 · root ok |.........mmm.....................................mmmaaaaaaa 
+ busy 1.0 s · $1.23/$5.00 today                L0 · root ok |...........mmm...................................mmmaaaaaaa 
 cursor 16,5
 == 18x4 ==
 terminal too small|dddddddddddddddddd

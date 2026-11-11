@@ -1,0 +1,30 @@
+# The `--server <kind>` fakes' default answers (PV-18; byte-checked by tests/mockllm_v2.rs). Field sets follow
+# `source` and lane D's D-facts.md (W-B-43…47); values (model ids, sizes, digests) are the mock's own, `created`
+# and times are 0.
+
+["ollama/v1-models.json"]
+source = "https://github.com/ollama/ollama/blob/main/docs/openai.md"
+status = "doc-derived"
+unverified = ["owned_by \"library\" for library models"]
+
+["ollama/api-show.json"]
+source = "https://github.com/ollama/ollama/blob/main/docs/api.md"
+status = "doc-derived"
+unverified = ["the `parameters` line layout (padding between key and value)"]
+
+["ollama/api-tags.json"]
+source = "https://github.com/ollama/ollama/blob/main/docs/api.md"
+status = "doc-derived"
+
+["llama-server/v1-models.json"]
+source = "https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md"
+status = "doc-derived"
+unverified = ["the top-level `models` array newer builds add beside `data` (left out)"]
+
+["llama-server/props.json"]
+source = "https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md"
+status = "doc-derived"
+
+["vllm/v1-models.json"]
+source = "https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html"
+status = "doc-derived"

@@ -1,22 +1,22 @@
 -- waiting for the first token, 3 s
 == 100x12 ==
 › what is this project?                                                                             |dd.....................                                                                             
-⠸ waiting for the model · 3 s                                                              run 3.0 s|.......................dddddd..............................................................mmmmmmmmm
+⠸ waiting for the model · 3.0 s                                                            run 3.0 s|.......................dddddddd............................................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 3 s · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg           L0 · root ok |.........mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm.............mmmaaaaaaa 
+ busy 3.0 s · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg         L0 · root ok |...........mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm...........mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys                      |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                      
 cursor 4,3
 -- thinking
 == 100x12 ==
 › what is this project?                                                                             |dd.....................                                                                             
 · thinking… 1.5 s                                                                                   |ddddddddddddddddd                                                                                   
-⠸ thinking · 1 s                                                                           run 5.0 s|..........dddddd...........................................................................mmmmmmmmm
+⠸ thinking · 1.5 s                                                                         run 5.0 s|..........dddddddd.........................................................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 5 s · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg           L0 · root ok |.........mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm.............mmmaaaaaaa 
+ busy 5.0 s · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg         L0 · root ok |...........mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm...........mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys                      |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                      
 cursor 4,4
 -- writing
@@ -28,7 +28,7 @@ A small Rust CLI that prints the time in s                                      
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 7 s · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg           L0 · root ok |.........mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm.............mmmaaaaaaa 
+ busy 7.0 s · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg         L0 · root ok |...........mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm...........mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys                      |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                      
 cursor 4,5
 -- the stream went quiet for 9 s
@@ -36,7 +36,7 @@ cursor 4,5
 › what is this project?                                                                             |dd.....................                                                                             
 · thought for 2.5 s                                                                                 |ddddddddddddddddddd                                                                                 
 A small Rust CLI that prints the time in s                                                          |..........................................                                                          
-⠸ writing · no new text for 9 s                                                             run 15 s|.........dddddddddddddddddddddd.............................................................mmmmmmmm
+⠸ writing · no new text for 9.0 s                                                           run 15 s|.........dddddddddddddddddddddddd...........................................................mmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
@@ -64,32 +64,32 @@ cursor 4,7
 A small Rust CLI that prints the time in s                                                          |..........................................                                                          
 ◇ waiting for the model…                                   1 tool call · 0 running · 0 failed · 44 s|wwdddddddddddddddddddddd...................................ddddddddddddddddddddddddddddddddddddddddd
   ◇ bash   cargo test                                                       ✓ exit 0, 3 lines · 42 s|..mm........................................................................dddddddddddddddddddddddd
-⠸ waiting for the model · 2 s                                                          run 1 min 0 s|.......................dddddd..........................................................mmmmmmmmmmmmm
+⠸ waiting for the model · 2.0 s                                                        run 1 min 0 s|.......................dddddddd........................................................mmmmmmmmmmmmm
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interrupts                                       │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm......................................ll
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 min · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg         L0 · root ok |...........mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm...........mmmaaaaaaa 
+ busy 1 min 0 s · +$0.000 since attach · $1.23/$5.00 today · body 3f9c0a1b2c4d lkg     L0 · root ok |...............mmmddddddddddddddddddddmmm.................mmmmmmmmddddddddddddmmmm.......mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl-O details · ? keys                      |mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm                      
 cursor 4,7
 -- waiting for the first token, 3 s
 == 60x12 ==
 › what is this project?                                     |dd.....................                                     
-⠸ waiting for the model · 3 s                      run 3.0 s|.......................dddddd......................mmmmmmmmm
+⠸ waiting for the model · 3.0 s                    run 3.0 s|.......................dddddddd....................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interru… │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmdll
 └──────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 3 s · $1.23/$5.00 today                  L0 · root ok |.........mmm.....................................mmmaaaaaaa 
+ busy 3.0 s · $1.23/$5.00 today                L0 · root ok |...........mmm...................................mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl…|mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmd
 cursor 4,3
 -- thinking
 == 60x12 ==
 › what is this project?                                     |dd.....................                                     
 · thinking… 1.5 s                                           |ddddddddddddddddd                                           
-⠸ thinking · 1 s                                   run 5.0 s|..........dddddd...................................mmmmmmmmm
+⠸ thinking · 1.5 s                                 run 5.0 s|..........dddddddd.................................mmmmmmmmm
 ┌──────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interru… │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmdll
 └──────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 5 s · $1.23/$5.00 today                  L0 · root ok |.........mmm.....................................mmmaaaaaaa 
+ busy 5.0 s · $1.23/$5.00 today                L0 · root ok |...........mmm...................................mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl…|mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmd
 cursor 4,4
 -- writing
@@ -101,7 +101,7 @@ A small Rust CLI that prints the time in s                  |...................
 ┌──────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interru… │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmdll
 └──────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 7 s · $1.23/$5.00 today                  L0 · root ok |.........mmm.....................................mmmaaaaaaa 
+ busy 7.0 s · $1.23/$5.00 today                L0 · root ok |...........mmm...................................mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl…|mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmd
 cursor 4,5
 -- the stream went quiet for 9 s
@@ -109,7 +109,7 @@ cursor 4,5
 › what is this project?                                     |dd.....................                                     
 · thought for 2.5 s                                         |ddddddddddddddddddd                                         
 A small Rust CLI that prints the time in s                  |..........................................                  
-⠸ writing · no new text for 9 s                     run 15 s|.........dddddddddddddddddddddd.....................mmmmmmmm
+⠸ writing · no new text for 9.0 s                   run 15 s|.........dddddddddddddddddddddddd...................mmmmmmmm
 ┌──────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interru… │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmdll
 └──────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
@@ -137,10 +137,10 @@ cursor 4,7
 A small Rust CLI that prints the time in s                  |..........................................                  
 ◇ waiting for the model…                       1 call · 44 s|wwdddddddddddddddddddddd.......................ddddddddddddd
   ◇ bash   cargo test               ✓ exit 0, 3 lines · 42 s|..mm................................dddddddddddddddddddddddd
-⠸ waiting for the model · 2 s                  run 1 min 0 s|.......................dddddd..................mmmmmmmmmmmmm
+⠸ waiting for the model · 2.0 s                run 1 min 0 s|.......................dddddddd................mmmmmmmmmmmmm
 ┌──────────────────────────────────────────────────────────┐|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 │ › Enter steers · Tab queues the next task · Esc interru… │|llmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmdll
 └──────────────────────────────────────────────────────────┘|llllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
- busy 1 min · $1.23/$5.00 today                L0 · root ok |...........mmm...................................mmmaaaaaaa 
+ busy 1 min 0 s · $1.23/$5.00 today            L0 · root ok |...............mmm...............................mmmaaaaaaa 
  Enter send · Shift-Enter newline · Ctrl-C interrupt · Ctrl…|mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmd
 cursor 4,7

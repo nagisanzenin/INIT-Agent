@@ -1,0 +1,7 @@
+test: a dev-only dependency whose build script fails (gate corpus K15)
+
+Why: the control corpus needs a candidate whose body builds but whose other targets fail with a cargo error
+no rustc JSON message carries: v0.5.6 check blocked it, and review §4.3 S7 found v0.6.0 clippy did not.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

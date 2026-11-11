@@ -71,7 +71,10 @@ impl Record {
         self.v["stages"][name] = r;
     }
 
-    /// Set the verdict (`accept|reject|inconclusive|error`) and its reason.
+    /// Set the verdict (`accept|reject|inconclusive|error`) and its reason. `spent_musd` is the sum of
+    /// the stages' `spent_musd`: the kernel proxy's measurement of the gate's own lanes at the kernel's
+    /// window prices (G0 and G1 make no model request). It is not the Root's charge for the gate, which
+    /// is the ledger's `scope: gate` spend at the Root's price (gate.md §3.13, root/egress.md §3.4).
     pub fn verdict(&mut self, verdict: &str, reason: &str) {
         self.v["verdict"] = json!(verdict);
         self.v["reason"] = json!(reason);
@@ -134,10 +137,22 @@ impl Record {
 
     /// The stage notice to the body.
     pub fn notice(&self, env: &Env, stage: &str, pass: Option<bool>, reason: Option<&str>, score: Option<i64>) {
+        self.notice_more(env, stage, pass, reason, score, Value::Null);
+    }
+
+    /// [`Record::notice`] with `more` fields on the owner's copy only (GATEWAIT: what is left of the gate after a
+    /// passed stage, `eta_left_s`, and the machine's load). An older TUI ignores fields it does not know.
+    pub fn notice_more(&self, env: &Env, stage: &str, pass: Option<bool>, reason: Option<&str>, score: Option<i64>, more: Value) {
         let st = &self.v["stages"][stage];
         let data = rec::stage_notice(&self.gate_id(), &self.sha(), stage, pass, reason, score, st["spent_musd"].as_u64().unwrap_or(0), st["wall_ms"].as_u64().unwrap_or(0), st["cache_permille"].as_u64());
         // TUI-OBSERVE: the owner's copy also says which gate and scope (the body's stays as it was).
-        env.sup.notice_owner("gate", data, self.owner_extra(stage));
+        let mut extra = self.owner_extra(stage);
+        if let Some(o) = more.as_object() {
+            for (k, v) in o {
+                extra[k] = v.clone();
+            }
+        }
+        env.sup.notice_owner("gate", data, extra);
     }
 
     /// The owner-only fields of a stage notice: the gate's kind and scope, and (v0.5.2, R-TUI) for G0

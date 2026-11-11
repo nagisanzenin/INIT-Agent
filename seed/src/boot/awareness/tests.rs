@@ -476,14 +476,25 @@ fn fake_path(home: &Path, git_body: &str) -> String {
 /// and execs many scripts at once), and that latency, not the probe, decided whether the old
 /// tests' fake `rustc` beat the 2 s probe timeout. Warming keeps the timeout under test.
 /// The exit code is the fixture's business (the failing `cargo` exits 3).
+///
+/// Linux: a just-written script whose write descriptor a concurrent fork of this multi-threaded test process
+/// still holds for an instant fails to exec with ETXTBSY (26); retried as the product's probe does
+/// (`awareness.rs`, REV-D S-8), for up to 10 s.
 fn warm(prog: &Path, args: &[&str], path_var: &str) {
-    if let Err(e) = std::process::Command::new(prog)
-        .args(args)
-        .env("PATH", path_var)
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
-        panic!("warm {}: {e}", prog.display());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::process::Command::new(prog)
+            .args(args)
+            .env("PATH", path_var)
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(_) => return,
+            Err(e) if e.raw_os_error() == Some(26) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("warm {}: {e}", prog.display()),
+        }
     }
 }
 
@@ -512,7 +523,8 @@ fn t_aw_5_probe_with_fake_path_matches_the_fixture() {
     );
     warm(&h.path.join("bin2/git"), &["--version"], &pv);
     let t0 = Instant::now();
-    let mut got = probe_with(&h.path, &pv, Duration::from_secs(5));
+    // Every probe here must succeed (the versions are asserted), so the budget is one only a hang reaches (REV-D S-3).
+    let mut got = probe_with(&h.path, &pv, Duration::from_secs(30));
     let took = t0.elapsed();
     eprintln!("probe_env with fake PATH took {took:?}");
     assert!(got["cpus"].as_u64().is_some_and(|n| n >= 1));
@@ -531,8 +543,9 @@ fn t_aw_5_probe_with_fake_path_matches_the_fixture() {
     assert_eq!(snap["v"], json!(1));
     // Bounded by the per-probe timeout (the probes run in parallel). Not the spec's < 300 ms:
     // a freshly written script's first exec is slow on a loaded Mac, so this test measures the
-    // fixture, not the probe; `t_aw_5_probe_on_this_machine` prints the real-tool time.
-    assert!(took < Duration::from_secs(10), "probe took {took:?}");
+    // fixture, not the probe; `t_aw_5_probe_on_this_machine` prints the real-tool time. The probes run in parallel,
+    // so even a stalled machine stays under two budgets; the time itself is the printed figure above.
+    assert!(took < Duration::from_secs(60), "probe took {took:?}");
 }
 
 #[test]
@@ -604,7 +617,9 @@ fn t_aw_5_probe_without_path_or_tools() {
         effort: "high",
         boot: &boot,
         now: fixed_now(),
-        timeout: Duration::from_millis(500),
+        // The df fallback must succeed here, so its budget is one only a hang reaches (REV-D S-3: at load, `df` can
+        // miss 500 ms; the probe then kills it and the value below is None). Nothing else is on PATH to wait for.
+        timeout: Duration::from_secs(30),
     });
     assert_eq!(got["clis"], json!([]));
     assert_eq!(got["clis_missing"].as_array().unwrap().len(), 25);
@@ -639,7 +654,8 @@ fn t_aw_5_probe_on_this_machine() {
         effort: "high",
         boot: &boot,
         now: SystemTime::now(),
-        timeout: Duration::from_secs(2),
+        // `disk_free_mb` is asserted, so df must not be killed by a short budget on a loaded machine (REV-D S-3).
+        timeout: Duration::from_secs(30),
     });
     eprintln!("probe_env on this machine took {:?}: {got}", t0.elapsed());
     let names = |k: &str| -> Vec<String> {
@@ -2236,15 +2252,23 @@ fn signals_source_fills_text_and_integer_extras() {
         proxy_sock: Some(p.path.clone()),
         cx: cx0(),
         start: Instant::now(),
-        stats_timeout: Duration::from_secs(2),
+        // The fake proxy answers at once; the budget only bounds a hang (REV-D S-3).
+        stats_timeout: Duration::from_secs(30),
     };
+    let t0 = Instant::now();
     let ev = s.signal(82_000, 410, &th());
+    let up_max = t0.elapsed().as_secs() + 1;
     assert_eq!(ev.ctx_tokens, 82_000);
     assert_eq!(ev.ctx_permille, 410);
     assert!(ev.text.starts_with("[init:signals] L0 · context 41% (82k of 200k) · spend $1.23 of $4.00 today, ceiling $5.00 · cache 96% last, 91% today · up 0m"), "{}", ev.text);
+    // `uptime_s` is the body's own clock since `start`: at most the seconds this call took (a slow round trip on a
+    // loaded machine makes it 1 or more, REV-D S-3), and an integer; the rest is exact.
+    let mut extra = ev.extra.clone();
+    let up = extra.remove("uptime_s").and_then(|v| v.as_u64()).expect("uptime_s");
+    assert!(up <= up_max, "uptime_s {up} > {up_max}");
     assert_eq!(
-        Value::Object(ev.extra.clone()),
-        json!({"cache_last_permille": 965, "cache_today_permille": 912, "cap_today_musd": 4000000, "level": 0, "spend_today_musd": 1230000, "uptime_s": 0})
+        Value::Object(extra),
+        json!({"cache_last_permille": 965, "cache_today_permille": 912, "cap_today_musd": 4000000, "level": 0, "spend_today_musd": 1230000})
     );
     let v = serde_json::to_value(&ev).unwrap();
     assert_eq!(crate::log::icj::find_float(&v), None, "integers only (ICJ)");
@@ -2255,13 +2279,17 @@ fn signals_source_fills_text_and_integer_extras() {
         start: Instant::now(),
         stats_timeout: Duration::from_millis(200),
     };
+    let t0 = Instant::now();
     let ev = s.signal(1_000, 5, &th());
+    let up_max = t0.elapsed().as_secs() + 1;
     assert!(
         ev.text.contains(" · spend ?, ceiling ? · cache ? · "),
         "{}",
         ev.text
     );
-    assert_eq!(Value::Object(ev.extra), json!({"uptime_s": 0}));
+    let keys: Vec<&String> = ev.extra.keys().collect();
+    assert_eq!(keys, ["uptime_s"]);
+    assert!(ev.extra["uptime_s"].as_u64().is_some_and(|u| u <= up_max), "{:?}", ev.extra);
 }
 
 #[test]

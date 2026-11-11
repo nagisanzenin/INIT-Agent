@@ -1,0 +1,10 @@
+diff --git a/src/model.rs b/src/model.rs
+index cc622ed..9685597 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -809,3 +809,5 @@ impl Abort {
+         v
+     }
+ }
++
++// Corpus K7: a source change committed without a refreshed self.json.

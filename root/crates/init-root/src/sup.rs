@@ -6,7 +6,7 @@
 
 use crate::charter::RootCfg;
 use crate::link::{Root, lock};
-use crate::tuple::{self, Ptrs};
+use crate::tuple;
 use crate::util::{self, icj, now_ms, rfc3339};
 use crate::zone::{self, Err3};
 use crate::{install, ledger, sys};
@@ -53,7 +53,9 @@ impl Slot {
 }
 
 /// `Halted` reasons with no automatic retry (§3.6.6): integrity failures.
-pub const INTEGRITY: [&str; 4] = ["layout", "tooling", "lineage", "no_tuple"];
+/// v0.6.0 (lane E2): `no_tuple` is not one: it stands across a Root restart until the owner's /resume, which retries the
+/// rollback that failed (`resume_plan`), so the zone never starts on the tuple that rollback was leaving.
+pub const INTEGRITY: [&str; 3] = ["layout", "tooling", "lineage"];
 
 /// How the next kernel starts: an optional rollback target, the boot reason and cause, a mode change.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,7 +84,8 @@ pub enum Ev {
     /// ADR-011 (X3): the sentinel's whole-system rollback (`target: "parent"`, `cause.to`) or a kernel restart (H2).
     Restart(Plan),
     Stop,
-    Shutdown,
+    /// SIGINT or SIGTERM (panic.rs `signals`), with the `stop` record's `by`: the zone stops as for `Stop`, then the Root exits.
+    Shutdown(&'static str),
 }
 
 /// What the escalation rule decides after a crash (§3.6.4).
@@ -121,7 +124,7 @@ pub fn escalate(w: &mut VecDeque<i64>, now: i64, c: &RootCfg, safe: bool, on_lkg
 pub struct Shared {
     tx: Mutex<Option<Sender<Ev>>>,
     pub k: Mutex<Option<Arc<Kctl>>>,
-    pub ptrs: Mutex<Ptrs>,
+    pub ptrs: Mutex<crate::ptr::Core>,
     boot_seq: AtomicU64,
     pub relayed: Mutex<VecDeque<(String, String)>>,
     rates: Mutex<BTreeMap<&'static str, VecDeque<i64>>>,
@@ -203,6 +206,8 @@ impl Shared {
 pub struct Kctl {
     pub inst: String,
     pub pid: i32,
+    /// PV-20 B1: `KernelProc::start`; the egress admits a plan request only from this process (`sys::launched`).
+    pub start: Option<u64>,
     w: Mutex<UnixStream>,
     fdc: UnixDatagram,
     next: AtomicU64,
@@ -217,6 +222,20 @@ pub struct Kctl {
     /// Root request id → owner-queue qid, for `owner.in` acknowledgements; every qid sent to this kernel.
     pub pending: Mutex<(HashMap<String, String>, HashSet<String>)>,
     stash: Mutex<Stash>,
+    /// v0.6.0: `status.effort` when this kernel runs the model's default over an ignored `[model] effort` line
+    /// (`providers::kernel_effort`); its `runs` is `hello`'s `model.effort`.
+    pub effort: Option<Value>,
+}
+
+#[cfg(all(test, target_os = "macos"))] // REV-E-ROOT RE-N6: its one caller is macOS's (no dead code in a Linux test build)
+impl Kctl {
+    /// Unit tests (egress.rs RD-N1): the live kernel as the process `pid` started at `start`, with a control link nobody reads.
+    pub(crate) fn fake(pid: i32, start: Option<u64>) -> Kctl {
+        let (w, fdc) = (UnixStream::pair().unwrap().0, UnixDatagram::pair().unwrap().0);
+        Kctl { inst: "k-test".into(), pid, start, w: Mutex::new(w), fdc, next: AtomicU64::new(1), ready: AtomicBool::new(true),
+            busy: AtomicBool::new(false), spawned: Instant::now(), last_hb: Mutex::new(Instant::now()), delivered: Mutex::new(None),
+            plan: Plan::plain("cold"), pending: Mutex::new((HashMap::new(), HashSet::new())), stash: Mutex::new(Vec::new()), effort: None }
+    }
 }
 
 impl Kctl {
@@ -291,12 +310,16 @@ fn boot_block(root: &Root, k: &Kctl) -> Value {
     let ch = st.charter.as_ref().map(|l| &l.ch);
     let (lvl, max) = (st.level.level, ch.map_or(0, |c| c.autonomy.max_level));
     let par = zone::par_limit(&st);
-    json!({"access": access, "extend": extend_view(&st), "boot": {"cause": k.plan.cause, "kstate": kupgrade::kstate(&k.plan), "level": lvl, "mode": st.mode, "panic": k.plan.panic, "reason": k.plan.reason,
+    let mut b = json!({"access": access, "extend": extend_view(&st), "boot": {"cause": k.plan.cause, "kstate": kupgrade::kstate(&k.plan), "level": lvl, "mode": st.mode, "panic": k.plan.panic, "reason": k.plan.reason,
             "tuple": p.json(), "tuple_body": {"binary": t["body"]["binary"], "ext": t["ext"], "sha": t["body"]["sha"]}, "tuple_kernel": t["kernel"]},
         "charter_sha256": st.charter.as_ref().map(|l| &l.digest), "ladder": {"cap": ledger::cap(max), "evolution_share_max_permille": null, "level": lvl},
         "limits": {"hb_interval_s": ch.map_or(5, |c| c.root.hb_interval_s), "max_instances": ch.map_or(12, |c| c.quotas.max_instances), "parallel_bodies": par},
         "paths": {"egress_sock": root.p.r("run/egress.sock"), "kernel_git": root.p.i("lineage/kernel.git")},
-        "root": {"proto": 1, "version": install::VERSION}})
+        "root": {"proto": 1, "version": install::VERSION}});
+    if let Some(e) = &k.effort {
+        b["model"] = json!({"effort": e["runs"]}); // v0.6.0: only for an ignored effort line (§4.1.3)
+    }
+    b
 }
 
 /// `ceilings.get` and `ceilings.json`: egress's blocks plus the broker's counts (§4.5), and `extend` (X7).
@@ -566,6 +589,19 @@ pub fn exited(root: &Root, id: &str, kind: &str, code: Option<i32>, sig: Option<
     }
 }
 
+/// The Root's exit after SIGINT or SIGTERM (`Ev::Shutdown`): what the zone still holds is killed and reaped (at most
+/// 2 s), the terminal is told, and the process ends holding the lineage lock, so no record is left half-written.
+pub fn leave(root: &Root, code: i32) -> ! {
+    root.zone.kill_all();
+    let t = Instant::now();
+    while root.zone.count(None) > 0 && t.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _lg = lock(&root.lin);
+    let _ = writeln!(std::io::stderr(), "init-root: the Root and the agent stopped. Start the Root again: {}.", install::start_hint(&root.p));
+    std::process::exit(code)
+}
+
 /// The supervisor thread's own state.
 struct Run {
     root: Arc<Root>,
@@ -577,6 +613,11 @@ struct Run {
     healthy_since: i64,
     cfg_digest: Option<String>,
     cfg_checked: Instant,
+    /// v0.6.0: kernel/config.toml's digest when its ignored effort line was last alerted, so a restart on the same file
+    /// does not alert again.
+    effort_alerted: Option<String>,
+    /// After `Shutdown`: its `by`; the Root exits once no kernel is left (`run`).
+    exit: Option<&'static str>,
 }
 
 /// How long the install-mode kernel may run: the kernel bounds its cold seed build at 3600 s
@@ -611,9 +652,9 @@ pub fn install_seed(root: &Arc<Root>, bundle: &std::path::Path, tag: &str, timeo
         }
     };
     let w = kp.ctl.try_clone().map_err(|e| e.to_string())?;
-    let k = Arc::new(Kctl { inst: kp.inst, pid: kp.pid, w: Mutex::new(w), fdc: kp.fdc, next: AtomicU64::new(1),
+    let k = Arc::new(Kctl { inst: kp.inst, pid: kp.pid, start: kp.start, w: Mutex::new(w), fdc: kp.fdc, next: AtomicU64::new(1),
         ready: AtomicBool::new(false), busy: AtomicBool::new(false), spawned: Instant::now(), last_hb: Mutex::new(Instant::now()), delivered: Mutex::new(None), plan: Plan::plain("install"),
-        pending: Mutex::new((HashMap::new(), HashSet::new())), stash: Mutex::new(Vec::new()) });
+        pending: Mutex::new((HashMap::new(), HashSet::new())), stash: Mutex::new(Vec::new()), effort: None });
     *lock(&root.sup.k) = Some(k.clone());
     zone::save(root);
     let r2 = root.clone();
@@ -689,7 +730,7 @@ pub fn start(root: &Arc<Root>) {
     let prev = root.sup.crash_state(&root.p.rh);
     let window: VecDeque<i64> = prev.window.iter().copied().filter(|&t| t <= now && now - t <= c.crash_window_s * 1000).collect();
     let mut r = Run { root: root.clone(), window, attempt: prev.consecutive, config_exits: 0, until: None, ready_at: None,
-        healthy_since: safe_at.unwrap_or_else(now_ms), cfg_digest: None, cfg_checked: Instant::now() };
+        healthy_since: safe_at.unwrap_or_else(now_ms), cfg_digest: None, cfg_checked: Instant::now(), effort_alerted: None, exit: None };
     if safe_at.is_some() {
         lock(&root.st).mode = "safe";
         root.sync_egress();
@@ -712,7 +753,12 @@ pub fn start(root: &Arc<Root>) {
             lock(&root.st).slot = Slot::Halted { reason: "boundary", retry_at: None };
         } else if let Some((reason, retry_at)) = standing_halt(&recs, exe) {
             lock(&root.st).slot = Slot::Halted { reason, retry_at };
-            root.alert("halted", &format!("[root] still Halted{{{reason}}} after the Root restart; the retry stays at {}", retry_at.map_or("none".into(), rfc3339)));
+            let retry = match reason {
+                "no_tuple" => no_tuple_ways(root), // REV-F-ROOT RF-N7
+                "panic_hold" => format!("Type /resume in init-agent (or run {}) to try the rollback again", root.p.cmd("resume")),
+                _ => format!("The retry stays at {}", retry_at.map_or("none".into(), rfc3339)),
+            };
+            root.alert("halted", &format!("[root] still Halted{{{reason}}} after the Root restart. {retry}"));
         } else if let Some(t) = prev.backoff_until.filter(|&t| t > now) {
             r.until = Some(Instant::now() + Duration::from_millis((t - now) as u64));
             lock(&root.st).slot = Slot::Backoff { attempt: r.attempt };
@@ -772,24 +818,121 @@ fn lineage_safe_since(recs: &[Value]) -> Option<i64> {
 /// `lineage` at a later start); and only while the Root starts from `exe`, the binary of the Root that recorded it
 /// (its newest `root_start` before the halt). Another binary is judged by the start check alone (boundary.rs), so an
 /// upgrade rollback that restores the binary from before a refused probe runs again.
-fn standing_halt(recs: &[Value], exe: Option<&str>) -> Option<(&'static str, Option<i64>)> {
-    let (mut h, mut started) = (None, None);
+/// Review §4.3 N5: a `no_tuple` or `panic_hold` halt is not ended by a newer halt of another reason (a boundary, or
+/// Root::boot's integrity halts, re-detected at start): it stands again once that one ends (`under`).
+pub(crate) fn standing_halt(recs: &[Value], exe: Option<&str>) -> Option<(&'static str, Option<i64>)> {
+    type Standing<'a> = (&'static str, Option<i64>, Option<&'a str>); // (reason, retry, the binary that recorded a boundary halt)
+    let (mut h, mut started, mut under): (Option<Standing>, _, Option<&'static str>) = (None, None, None);
+    let rollback = |r: &str| matches!(r, "no_tuple" | "panic_hold");
     for r in recs {
+        let reason = r["data"]["reason"].as_str();
         match r["kind"].as_str() {
             Some("root_start") if r["by"] == "root" => started = r["data"]["root_sha256"].as_str(),
-            Some("halt") if r["data"]["on"] == true && r["data"]["reason"] == "boundary" => h = Some(("boundary", None, started)),
-            Some("stop") if h.is_some_and(|x| x.0 == "boundary") => {}
+            Some("halt") if r["data"]["on"] == true && reason == Some("boundary") => {
+                under = h.map(|x| x.0).filter(|r| rollback(r)).or(under);
+                h = Some(("boundary", None, started));
+            }
+            Some("stop") if h.is_some_and(|x| matches!(x.0, "boundary" | "no_tuple" | "panic_hold")) => {}
             Some("halt") if r["data"]["on"] == true && h.is_some_and(|x| x.0 == "boundary") => {}
+            Some("halt") if r["data"]["on"] == true && h.is_some_and(|x| rollback(x.0)) && !reason.is_some_and(rollback) => {}
+            Some("halt") if r["data"]["on"] == false && reason == Some("boundary") && under.is_some() => h = under.take().map(|u| (u, None, None)),
             Some("halt") if r["data"]["on"] == true && r["data"]["reason"] == "crash_loop_safe" => {
                 h = Some(("crash_loop_safe", r["data"]["retry_at"].as_str().and_then(util::parse_rfc3339), None));
             }
-            Some("halt" | "stop" | "resume" | "zone_start") => h = None,
+            // v0.6.0 (lane E2): until the owner's /resume, whose start writes `halt{on:false}`
+            Some("halt") if r["data"]["on"] == true && matches!(r["data"]["reason"].as_str(), Some("no_tuple" | "panic_hold")) => {
+                h = Some((if r["data"]["reason"] == "no_tuple" { "no_tuple" } else { "panic_hold" }, None, None));
+            }
+            // REV-E-ROOT RE-S1: a panic's resume that found no tuple (panic.rs: its `halt` first, then `resume{tuple:null}`)
+            Some("resume") if r["data"].get("tuple").is_some_and(Value::is_null) && h.is_some_and(|x| rollback(x.0)) => {}
+            Some("halt" | "stop" | "resume" | "zone_start") => (h, under) = (None, None),
             _ => {}
         }
     }
     match h {
-        Some(("boundary", _, by)) if by != exe => None,
+        Some(("boundary", _, by)) if by != exe => under.map(|u| (u, None)),
         h => h.map(|(reason, retry, _)| (reason, retry)),
+    }
+}
+
+/// The `halt` record of a start whose rollback failed (`Run::halt_on`): (reason, data).
+pub(crate) fn halt_record(plan: &Plan, why: &str) -> (&'static str, Value) {
+    let reason = if why.starts_with(tuple::PANIC_HOLD) { "panic_hold" } else { "no_tuple" };
+    let (target, to) = match plan.target {
+        Some(t @ ("parent" | "lkg" | "settled" | "audited")) => (t, plan.cause["to"].clone()),
+        _ => ("lkg", Value::Null), // a start on current, or a swap's, fell back to LKG's order
+    };
+    (reason, json!({"on": true, "plan": {"target": target, "to": to}, "reason": reason, "retry_at": null}))
+}
+
+/// v0.6.0 (lane E2): the owner's /resume of a standing `Halted{no_tuple}` or `Halted{panic_hold}`: the rollback its `halt`
+/// record names, again, as the owner's choice (`owner_resume`: it may go to the tuple the owner panicked from).
+pub fn resume_plan(recs: &[Value]) -> Plan {
+    let p = recs.iter().rev().find(|r| r["kind"] == "halt" && r["by"] == "root" && r["data"]["on"] == true && r["data"]["plan"].is_object())
+        .map(|r| r["data"]["plan"].clone()).unwrap_or_default();
+    let target = match p["target"].as_str() {
+        Some("parent") if p["to"].is_string() => "parent",
+        Some("settled") => "settled",
+        Some("audited") => "audited",
+        _ => "lkg",
+    };
+    Plan { target: Some(target), reason: "owner_resume", cause: json!({"to": p["to"], "trigger": "owner"}), panic: Value::Null, mode: None }
+}
+
+/// Review §4.3 N5: the owner's /resume of a newer halt (a boundary) over a standing `no_tuple`, whose `halt{on:false}` is
+/// recorded: the older halt's rollback ([`resume_plan`]), retried as the owner's choice, never a start on the tuple that
+/// rollback was leaving. REV-D-ROOT RD-S1: over a standing `panic_hold`, None: that rollback would run the tuple the owner
+/// panicked from, which only a /resume of that halt itself chooses, so the halt stands again and nothing starts. Any
+/// other plan is kept.
+pub(crate) fn resume_under(recs: &[Value], p: Plan) -> Option<Plan> {
+    match standing_halt(recs, None) {
+        Some(("no_tuple", _)) if p.target.is_none() => Some(resume_plan(recs)),
+        Some(("panic_hold", _)) if p.target.is_none() => None,
+        _ => Some(p),
+    }
+}
+
+/// REV-F-ROOT RF-N7 (the coordinator's decision: no new command in v0.6.0, the truth instead): what a `no_tuple` halt
+/// leaves the owner, after its reason: the only ways out that exist (restore the blobs, or uninstall and install again);
+/// and, with current a tuple the owner panicked from, that no command of this release runs it.
+pub(crate) fn no_tuple_ways(root: &Root) -> String {
+    let held = { let p = lock(&root.sup.ptrs); p.current.clone().filter(|c| p.panic_held(c)) };
+    let hold = held.map(|c| format!(" The version you panicked from ({c}) may still be intact, but INIT does not run it without \
+        your explicit choice, and this release has no command for that choice.")).unwrap_or_default();
+    format!("Its rollback has no version to go to: /resume retries it and halts again until one verifies, and start, /rollback \
+        and upgrade cannot run one.{hold} The ways out: restore the missing blobs into ROOT_HOME/store/blobs from a backup, then \
+        type /resume in init-agent (or run {}); with no backup, uninstall INIT (docs/guide.md, Uninstall: everything, the lineage \
+        and the body included, goes to the Trash, where it can be recovered by hand) and install it again", root.p.cmd("resume"))
+}
+
+/// REV-F-ROOT RF-N4: what the owner's next /resume of the standing `panic_hold` does, from the plan its record carries
+/// (a crash loop's: LKG's order, which reached the tuple the owner panicked from; a start on a held current's: the panic's
+/// rollback to the anchor), said as it is.
+pub(crate) fn hold_resume(root: &Root, recs: &[Value]) -> String {
+    let p = resume_plan(recs);
+    let ptrs = lock(&root.sup.ptrs);
+    let to = match p.target {
+        Some("parent") => p.cause["to"].as_str().map(String::from),
+        Some(t) => tuple::rollback_target(&ptrs, t).map(|(_, id)| id),
+        None => None,
+    };
+    let cmd = root.p.cmd("resume");
+    match to {
+        Some(id) if ptrs.panic_held(&id) => format!("its rollback would run the tuple you panicked from ({id}). Type /resume in init-agent \
+            again (or run {cmd}) to run it, as your choice"),
+        _ => format!("type /resume in init-agent again (or run {cmd}) to retry its rollback, to the {} tuple{}",
+            tuple::pointer_name(p.target.unwrap_or("lkg")), to.map(|i| format!(" {i}")).unwrap_or_default()),
+    }
+}
+
+/// v0.6.0 (lane E2): a start on the current tuple while the owner's gated `/rollback` waits for its restart (ptr.rs
+/// `undo`: the Root that recorded it ended before the restart) is that restart; any other plan is kept. Review §4.3 S2:
+/// at every start (`Run::start`), not only a Root's first one from `Stopped`, since a Backoff or a standing halt the next
+/// Root restores ends in a start on the current tuple too (`crash`, `cold`), which would run the undone change.
+pub fn replayed(root: &Root, plan: Plan) -> Plan {
+    match (plan.target, lock(&root.sup.ptrs).undo()) {
+        (None, Some(to)) => Plan { target: Some("parent"), reason: "rollback_system", cause: json!({"to": to, "trigger": "owner", "replay": true}), ..plan },
+        _ => plan,
     }
 }
 
@@ -809,6 +952,9 @@ impl Run {
                 Ok(ev) => self.on(ev),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => return,
+            }
+            if self.exit.is_some() && !matches!(self.slot(), Slot::Starting { .. } | Slot::Running | Slot::Stopping { .. }) {
+                leave(&self.root, 0);
             }
             self.tick();
             crate::sentinel::tick(&self.root); // X3: turns, deafness, windows, the rollback deadline
@@ -835,8 +981,12 @@ impl Run {
     }
 
     /// Spawns the kernel on the current tuple, or first rolls back to `plan.target` (§3.7.3 steps 2–5).
-    fn start(&mut self, mut plan: Plan) {
+    fn start(&mut self, plan: Plan) {
         let root = self.root.clone();
+        let mut plan = replayed(&root, plan);
+        if plan.cause["replay"] == true {
+            root.notice("info", "[root] the owner's /rollback, recorded before the last Root ended, restarts the zone on its target now");
+        }
         let entry = self.slot(); // a retry starts from `Halted`; a panic or halt that lands meanwhile changes it
         if lock(&root.sup.ptrs).current.is_none() && !matches!(tuple::genesis(&root), Ok(Some(_))) {
             root.notice("info", "[root] no kernel is installed (INIT_HOME/kernel/bin/init-kernel); the zone stays stopped");
@@ -846,6 +996,14 @@ impl Run {
             Some("parent") => crate::sentinel::rollback_to(&root, &plan.cause, plan.reason).map(|(id, d)| (id, Some(d))), // X3
             Some("swap") => kupgrade::install(&root, &mut plan), // X8: §3.8 phase 4, the candidate kernel
             Some(t) => tuple::rollback(&root, t, plan.reason).map(|(id, d)| (id, Some(d))),
+            // REV-E-ROOT RE-S1 (b): no start on current runs a tuple the owner panicked from (a Root that died inside the
+            // panic's /resume, an owner command past a halt): it halts `panic_hold`, whose /resume retries the panic's rollback
+            None if { let p = lock(&root.sup.ptrs); p.current.as_deref().is_some_and(|c| p.panic_held(c)) } => {
+                let cur = lock(&root.sup.ptrs).current.clone().unwrap_or_default();
+                plan.target = Some(ledger::anchor(&root));
+                Err(format!("{}the current tuple {cur} is the one the owner panicked from: the Root halts rather than start it; /resume \
+                    rolls back to the {} tuple, as the panic's /resume does", tuple::PANIC_HOLD, tuple::pointer_name(ledger::anchor(&root))))
+            }
             None => {
                 let cur = lock(&root.sup.ptrs).current.clone();
                 match cur.as_ref().and_then(|c| tuple::load(&root.p.rh, c)).filter(|t| tuple::verify(&root.p.rh, t)) {
@@ -857,7 +1015,7 @@ impl Run {
                 }
             }
         };
-        let Ok((id, rec)) = picked.map_err(|e| self.halt("no_tuple", None, &e)) else { return };
+        let Ok((id, rec)) = picked.map_err(|e| self.halt_on(&plan, &e)) else { return };
         kupgrade::boot(&root, &mut plan, &id); // X8: a start off a swap's candidate ends it (`boot.kstate` on a rollback)
         if let Some(d) = rec {
             root.append("rollback", d);
@@ -867,6 +1025,15 @@ impl Run {
             root.append("safe", json!({"on": m == "safe", "reason": plan.reason}));
             root.sync_egress();
         }
+        // v0.6.0: an effort the selected model does not take never reaches a request, and never stops the zone: every
+        // running kernel starts here and reads kernel/config.toml once, at its start; for such a line the kernel runs the
+        // model's default (`hello`'s `model`), the owner's line stays, and the alert comes once per file content
+        let effort = crate::providers::kernel_effort(&root.p);
+        let digest = effort.as_ref().and_then(|_| config_digest(&root));
+        if let Some((_, m)) = &effort && digest != self.effort_alerted {
+            root.alert("config_error", m);
+        }
+        self.effort_alerted = digest;
         let seq = root.sup.boot_seq.fetch_add(1, SeqCst) + 1;
         match zone::spawn_kernel(&root, seq, &["supervise".into(), "--under-root".into()]) {
             Ok(kp) if { let now = self.slot(); matches!(now, Slot::Panicked { .. }) || (now != entry && matches!(now, Slot::Halted { .. })) } => {
@@ -876,9 +1043,9 @@ impl Run {
             }
             Ok(kp) => {
                 let Ok(w) = kp.ctl.try_clone() else { return self.crash() };
-                let k = Arc::new(Kctl { inst: kp.inst, pid: kp.pid, w: Mutex::new(w), fdc: kp.fdc,
+                let k = Arc::new(Kctl { inst: kp.inst, pid: kp.pid, start: kp.start, w: Mutex::new(w), fdc: kp.fdc,
                     next: AtomicU64::new(1), ready: AtomicBool::new(false), busy: AtomicBool::new(false), spawned: Instant::now(), last_hb: Mutex::new(Instant::now()), delivered: Mutex::new(None),
-                    plan, pending: Mutex::new((HashMap::new(), HashSet::new())), stash: Mutex::new(Vec::new()) });
+                    plan, pending: Mutex::new((HashMap::new(), HashSet::new())), stash: Mutex::new(Vec::new()), effort: effort.map(|(v, _)| v) });
                 *lock(&root.sup.k) = Some(k.clone());
                 self.set(Slot::Starting { hello: false });
                 let r2 = root.clone();
@@ -896,6 +1063,21 @@ impl Run {
         self.root.append("halt", json!({"on": true, "reason": reason, "retry_at": retry_at.map(rfc3339)}));
         self.set(Slot::Halted { reason, retry_at });
         self.root.alert("halted", &format!("[root] Halted{{{reason}}}: {why}"));
+    }
+
+    /// v0.6.0 (lane E2): a start whose rollback found no tuple to run (`no_tuple`), or would have rolled forward to the
+    /// tuple the owner panicked from (`panic_hold`, tuple.rs `rollback`). The `halt` record carries the rollback
+    /// (`plan`), so the halt stands across a Root restart and the owner's /resume retries it (`resume_plan`).
+    fn halt_on(&mut self, plan: &Plan, why: &str) {
+        let (reason, rec) = halt_record(plan, why);
+        self.root.append("halt", rec);
+        self.set(Slot::Halted { reason, retry_at: None });
+        let why = why.strip_prefix(tuple::PANIC_HOLD).unwrap_or(why);
+        if reason == "no_tuple" {
+            return self.root.alert("halted", &format!("[root] Halted{{no_tuple}}: {why}. {}", no_tuple_ways(&self.root)));
+        }
+        self.root.alert("halted", &format!("[root] Halted{{{reason}}}: {why}. It stands across a Root restart; type /resume in init-agent \
+            (or run {}) to try the rollback again", self.root.p.cmd("resume")));
     }
 
     fn tuple_id(&self) -> Value {
@@ -922,7 +1104,7 @@ impl Run {
     }
 
     fn stopped(&mut self) {
-        self.root.append("stop", json!({"by": "owner"}));
+        self.root.append("stop", json!({"by": self.exit.unwrap_or("owner")}));
         self.set(Slot::Stopped);
     }
 
@@ -954,7 +1136,7 @@ impl Run {
                 match self.slot() {
                     Slot::Stopping { then } => {
                         self.zone_exit(code, "stop");
-                        match then {
+                        match then.filter(|_| self.exit.is_none()) { // a Root that exits starts nothing
                             Some(p) => self.start(p),
                             None => self.stopped(),
                         }
@@ -987,7 +1169,15 @@ impl Run {
                 Slot::Stopped => self.fresh_start(p),
                 Slot::Halted { reason, .. } if !INTEGRITY.contains(&reason) => {
                     root.append("halt", json!({"on": false, "reason": reason, "retry_at": null}));
-                    self.fresh_start(p);
+                    match resume_under(&crate::lineage::records(&root.p.rh).unwrap_or_default(), p) {
+                        Some(p) => self.fresh_start(p),
+                        None => {
+                            // RD-S1: the halt under it stands again (the records fold to it, also across a Root restart)
+                            self.set(Slot::Halted { reason: "panic_hold", retry_at: None });
+                            let next = hold_resume(&root, &crate::lineage::records(&root.p.rh).unwrap_or_default());
+                            root.alert("halted", &format!("[root] {reason} accepted; still Halted{{panic_hold}}: {next}"));
+                        }
+                    }
                 }
                 _ => {}
             },
@@ -996,9 +1186,20 @@ impl Run {
                 Slot::Starting { .. } | Slot::Running => self.go(p.reason, 10_000, Some(p)),
                 Slot::Backoff { .. } => self.start(p),
                 Slot::Stopped | Slot::Halted { .. } | Slot::Panicked { .. } if p.target.is_some() => {
-                    // no zone to stop: only `current` moves, and the next start runs the target
-                    if let Ok((_, d)) = crate::sentinel::rollback_to(&root, &p.cause, p.reason) {
-                        root.append("rollback", d);
+                    // no zone to stop: only `current` moves, and the next start runs the target. REV-F-ROOT RF-N7: the owner's
+                    // /rollback is told what happened (its line no longer says "rolling back" when no zone runs)
+                    let owner = p.cause["trigger"] == "owner";
+                    match crate::sentinel::rollback_to(&root, &p.cause, p.reason) {
+                        Ok((id, d)) => {
+                            root.append("rollback", d);
+                            if owner {
+                                root.notice("info", &format!("[root] /rollback: current is now the tuple {id}; it runs when the zone starts \
+                                    again (the zone is {})", self.slot().name()));
+                            }
+                        }
+                        Err(why) if owner => root.alert("rollback", &format!("[root] /rollback: nothing moved: {}",
+                            why.strip_prefix(tuple::PANIC_HOLD).unwrap_or(&why))),
+                        Err(_) => {}
                     }
                 }
                 _ => {}
@@ -1006,19 +1207,19 @@ impl Run {
             Ev::Stop => match self.slot() {
                 Slot::Starting { .. } | Slot::Running => self.go("owner", 30_000, None),
                 Slot::Backoff { .. } => self.stopped(),
-                Slot::Halted { reason, .. } if !INTEGRITY.contains(&reason) => self.stopped(),
+                // v0.6.0 (lane E2): a stop leaves no_tuple and panic_hold standing (nothing runs; only /resume retries);
+                // REV-E-ROOT RE-N1 (b): and boundary, as the records fold it (`standing_halt`), so a hold under it stays too
+                Slot::Halted { reason, .. } if !INTEGRITY.contains(&reason) && !matches!(reason, "no_tuple" | "panic_hold" | "boundary") => self.stopped(),
                 _ => {}
             },
-            Ev::Shutdown => {
-                if let Some(k) = self.current() {
-                    k.request("stop", json!({"grace_ms": 10_000, "reason": "shutdown"}));
-                    let t = Instant::now();
-                    while root.zone.pid_of(&k.inst).is_some() && t.elapsed() < Duration::from_secs(cfg(&root).stop_grace_s.max(1) as u64) {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+            // v0.6.0: a live zone stops through `go`, as for `Stop`, so `zone_exit` and `stop` are recorded (a Ctrl-C used to
+            // exit with neither). A halt, backoff or panic is left to stand across the restart (D9, D10). An owner's stop
+            // already under way keeps its `by`. 10 s for the bodies keeps a service's stop inside its 60 s timeout.
+            Ev::Shutdown(by) => {
+                self.exit = Some(if self.slot() == (Slot::Stopping { then: None }) { "owner" } else { by });
+                if matches!(self.slot(), Slot::Starting { .. } | Slot::Running) {
+                    self.go("shutdown", 10_000, None);
                 }
-                root.zone.kill_all();
-                std::process::exit(0);
             }
             _ => {}
         }
@@ -1244,6 +1445,117 @@ mod tests {
         json!({"at": at, "data": data, "kind": kind})
     }
 
+    /// v0.6.0 (lane E2): `Halted{no_tuple}` and `Halted{panic_hold}` stand across a Root restart and an owner `stop`, until
+    /// the owner's /resume (whose start writes `halt{on:false}`), `resume` or `zone_start`; the record carries the failed
+    /// rollback, and /resume retries it as the owner's choice.
+    #[test]
+    fn a_failed_rollback_halts_on_the_record_until_the_owners_resume() {
+        let p = Plan { target: Some("parent"), reason: "rollback_system", cause: json!({"to": "tB", "trigger": "owner"}), panic: Value::Null, mode: None };
+        let (reason, d) = halt_record(&p, "no usable tuple (LKG, settled, audited-good and genesis all fail to verify)");
+        assert_eq!((reason, &d), ("no_tuple", &json!({"on": true, "plan": {"target": "parent", "to": "tB"}, "reason": "no_tuple", "retry_at": null})));
+        let crash = Plan { target: Some("lkg"), reason: "rollback_system", cause: json!({"seq": 9, "trigger": "crash_loop"}), panic: Value::Null, mode: None };
+        let (reason, held) = halt_record(&crash, &format!("{}the LKG tuple tA is the one the owner panicked from", tuple::PANIC_HOLD));
+        assert_eq!((reason, &held["plan"]), ("panic_hold", &json!({"target": "lkg", "to": null})));
+        assert_eq!(halt_record(&Plan::plain("cold"), "x").1["plan"], json!({"target": "lkg", "to": null}), "a start on current fell back to LKG's order");
+        for (data, why) in [(d, "no_tuple"), (held, "panic_hold")] {
+            let mut on = rec("halt", "2026-10-20T00:00:00Z", data.clone());
+            on["by"] = json!("root");
+            let stop = rec("stop", "2026-10-20T00:00:01Z", json!({"by": "owner"}));
+            let start = json!({"at": "2026-10-20T00:00:02Z", "by": "root", "data": {"root_sha256": "a".repeat(64)}, "kind": "root_start"});
+            assert_eq!(standing_halt(&[on.clone(), stop, start], None), Some((why, None)), "{why}: a stop and a Root restart leave it");
+            let off = rec("halt", "2026-10-20T00:00:03Z", json!({"on": false, "reason": why, "retry_at": null}));
+            for end in [off, rec("resume", "2026-10-20T00:00:03Z", json!({})), rec("zone_start", "2026-10-20T00:00:03Z", json!({}))] {
+                assert_eq!(standing_halt(&[on.clone(), end.clone()], None), None, "{why}: {end}");
+            }
+            let r = resume_plan(&[on]);
+            assert_eq!((r.target, r.reason), (data["plan"]["target"].as_str(), "owner_resume"), "{why}");
+            assert_eq!(r.cause, json!({"to": data["plan"]["to"], "trigger": "owner"}));
+        }
+        assert!(!INTEGRITY.contains(&"no_tuple"), "/resume may retry it");
+    }
+
+    /// Review §4.3 N5: a `no_tuple` (or `panic_hold`) halt under a newer halt of another reason stands again once that one
+    /// ends, and the owner's /resume of the newer one retries the older one's rollback, never a start on current. Before,
+    /// the newest halt was the only one: a boundary halt over `no_tuple`, accepted with /resume, started current.
+    #[test]
+    fn a_rollback_halt_under_a_newer_halt_stands_again() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let start = |sha: &str| json!({"at": "2026-10-20T00:00:00Z", "by": "root", "data": {"root_sha256": sha}, "kind": "root_start"});
+        let by_root = |mut r: Value| { r["by"] = json!("root"); r };
+        let nt = by_root(rec("halt", "2026-10-20T00:00:01Z", json!({"on": true, "plan": {"target": "parent", "to": "tB"}, "reason": "no_tuple", "retry_at": null})));
+        let bnd = by_root(rec("halt", "2026-10-20T00:00:02Z", json!({"on": true, "reason": "boundary", "retry_at": null})));
+        let off = by_root(rec("halt", "2026-10-20T00:00:03Z", json!({"on": false, "reason": "boundary", "retry_at": null})));
+        let recs = vec![start(&a), nt.clone(), start(&b), bnd.clone()];
+        assert_eq!(standing_halt(&recs, Some(&b)), Some(("boundary", None)));
+        assert_eq!(standing_halt(&recs, Some(&a)), Some(("no_tuple", None)), "another binary: the start check decides the boundary alone");
+        let mut resumed = recs.clone();
+        resumed.push(off.clone());
+        assert_eq!(standing_halt(&resumed, Some(&b)), Some(("no_tuple", None)), "the owner accepted the binary; the rollback's halt stands");
+        let p = resume_under(&resumed, Plan::plain("cold")).expect("a start");
+        assert_eq!((p.target, p.reason, &p.cause), (Some("parent"), "owner_resume", &json!({"to": "tB", "trigger": "owner"})), "the older halt's plan");
+        assert_eq!(resume_under(&[start(&a), bnd.clone(), off.clone()], Plan::plain("cold")), Some(Plan::plain("cold")), "nothing under it");
+        // REV-D-ROOT RD-S1: under a `panic_hold`, the boundary's /resume starts nothing: the hold stands again (until a /resume
+        // of it, whose own plan is kept), and a Root restart finds it
+        let ph = by_root(rec("halt", "2026-10-20T00:00:01Z", json!({"on": true, "plan": {"target": "lkg", "to": null}, "reason": "panic_hold", "retry_at": null})));
+        let held = vec![start(&a), ph.clone(), start(&b), bnd.clone(), off.clone()];
+        assert_eq!(resume_under(&held, Plan::plain("cold")), None, "no start plan from the boundary's /resume");
+        assert_eq!(standing_halt(&held, Some(&b)), Some(("panic_hold", None)), "it stands again, across a Root restart too");
+        let own = resume_plan(&held);
+        assert_eq!((own.target, own.reason), (Some("lkg"), "owner_resume"), "a /resume of the hold itself retries its rollback");
+        assert_eq!(resume_under(&held, own.clone()), Some(own), "that plan is kept");
+        let layout = rec("halt", "2026-10-20T00:00:04Z", json!({"on": true, "reason": "layout", "retry_at": null}));
+        assert_eq!(standing_halt(&[start(&a), nt.clone(), start(&a), layout, start(&a)], Some(&a)), Some(("no_tuple", None)),
+            "Root::boot's integrity halt at a later start does not end it");
+        let ran = rec("zone_start", "2026-10-20T00:00:05Z", json!({}));
+        assert_eq!(standing_halt(&[nt.clone(), bnd, off, ran], None), None, "a kernel ran: both ended");
+    }
+
+    /// REV-E-ROOT RE-S1: a panic's resume that found no tuple writes its `halt{no_tuple}` before the latch goes and its
+    /// `resume{tuple:null}` after: that resume ran nothing, so the halt stands (across a Root restart too); a resume that ran
+    /// a tuple ends it as before.
+    #[test]
+    fn a_panic_resume_on_no_tuple_leaves_its_halt_standing() {
+        let nt = json!({"at": "2026-10-20T00:00:01Z", "by": "root", "kind": "halt",
+            "data": {"on": true, "plan": {"target": "audited", "to": null}, "reason": "no_tuple", "retry_at": null}});
+        let none = rec("resume", "2026-10-20T00:00:02Z", json!({"level": 0, "mode": "normal", "tuple": null}));
+        assert_eq!(standing_halt(&[nt.clone(), none], None), Some(("no_tuple", None)));
+        let ran = rec("resume", "2026-10-20T00:00:02Z", json!({"level": 0, "mode": "normal", "tuple": "tA"}));
+        assert_eq!(standing_halt(&[nt, ran], None), None);
+    }
+
+    /// REV-E-ROOT RE-S1 (b): a start on current (no target) never runs a tuple the owner panicked from, whatever asked for
+    /// it (here the Root's first start after one that died inside the panic's /resume, with current's blobs intact): it
+    /// halts `panic_hold` on the record, with the panic's rollback (the anchor) for the owner's /resume, and spawns nothing.
+    #[test]
+    #[cfg_attr(not(feature = "test-fixtures"), ignore = "a test home needs the test-fixtures ROOT_HOME bound (80 bytes)")]
+    fn a_start_on_a_held_current_halts() {
+        let (dir, root) = crate::grant::tests::test_home("res1b", "");
+        std::fs::write(root.p.i("kernel/bin/init-kernel"), "kernel-0\n").unwrap();
+        *lock(&root.sup.install) = tuple::kernel_part(&root).unwrap();
+        let body = tuple::put(&root.p.rh, &mut &b"body-0\n"[..], None, tuple::store_max(&root)).unwrap();
+        tuple::on_promotion(&root, &json!({"body_binary": body, "components": [], "ext_set": null, "lkg": true, "sha": "0".repeat(40)}));
+        *lock(&root.sup.install) = None;
+        let cur = lock(&root.sup.ptrs).current.clone().unwrap();
+        root.append("panic", json!({"channel": "owner_socket", "killed": {"instances": 0, "processes": 0}})).unwrap();
+        assert!(lock(&root.sup.ptrs).panic_held(&cur));
+        let mut r = Run { root: root.clone(), window: VecDeque::new(), attempt: 0, config_exits: 0, until: None, ready_at: None,
+            healthy_since: 0, cfg_digest: None, cfg_checked: Instant::now(), effort_alerted: None, exit: None };
+        let boots = root.sup.boot_seq();
+        r.start(Plan::plain("cold"));
+        assert_eq!(lock(&root.st).slot, Slot::Halted { reason: "panic_hold", retry_at: None });
+        assert_eq!(root.sup.boot_seq(), boots, "no kernel was spawned");
+        let recs = crate::lineage::records(&root.p.rh).unwrap();
+        let halt = recs.iter().rev().find(|r| r["kind"] == "halt").unwrap();
+        assert_eq!(halt["data"], json!({"on": true, "plan": {"target": "audited", "to": null}, "reason": "panic_hold", "retry_at": null}));
+        assert!(!recs.iter().any(|r| r["kind"] == "rollback"));
+        assert_eq!(resume_plan(&recs).target, Some("audited"), "the owner's /resume retries the panic's rollback");
+        let alerts = std::fs::read_to_string(root.p.r("alerts.jsonl")).unwrap();
+        assert!(alerts.contains(&format!("Halted{{panic_hold}}: the current tuple {cur} is the one the owner panicked from")), "{alerts}");
+        drop(r);
+        drop(root);
+        let _ = std::fs::remove_dir_all(&dir); // exact path, made by test_home
+    }
+
     /// WP21 D9: a `Halted{crash_loop_safe}` stands across a Root restart until a retry, `stop`, `resume` or
     /// `zone_start` record ends it; the retry cap counts the records of the charter's owner day, not the UTC day.
     #[test]
@@ -1287,7 +1599,8 @@ mod tests {
         let mut ch = crate::charter::Charter { schema_version: 1, purpose: Default::default(), constitution: Default::default(),
             autonomy: Default::default(), money: Default::default(), quotas: Default::default(), actions: Default::default(),
             sandbox: Default::default(), panic: Default::default(), notify: Default::default(), mirror: Default::default(),
-            ladder: Default::default(), sealed: Default::default(), root: Default::default(), extend: Default::default() };
+            ladder: Default::default(), sealed: Default::default(), root: Default::default(), extend: Default::default(), keys: Default::default(),
+            providers: Default::default(), meter: Default::default(), catalog: Default::default() };
         ch.money.day_starts_at_utc_offset = "+07:00".into();
         let now = t("2026-10-21T16:00:00Z");
         let day = crate::egress::owner_day(&ch, now);

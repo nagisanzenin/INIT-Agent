@@ -18,6 +18,8 @@ tokio.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
+# Lane AUTH §5.3 (providers v2 PV-09): the lane peer's audit token (LOCAL_PEERTOKEN) and start time.
+libc.workspace = true
 
 [dev-dependencies]
 # init-mockllm (WP2) is the upstream behind an in-test fake egress socket.

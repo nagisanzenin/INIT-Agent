@@ -1,0 +1,161 @@
+## stream with a tool call
+request: POST /deepseek/chat/completions
+response: 200 complete=true
+  content-type=text/event-stream; charset=utf-8
+  x-init-head-hash=sha256:fc7f7bb351ab59fedec9af0ae2051acc6e27a0c556a2b83a4d744d71e86e9422
+  x-init-req-id=<req>
+  x-init-retries=0
+  x-init-routed=0
+  body: 1830 bytes sha256 560ebb0d1315780985e7575a567cb632b8a158441732398c09afece2504fe167
+egress: POST /deepseek/chat/completions
+  accept-encoding=identity
+  content-length=270
+  content-type=application/json
+  host=egress
+  user-agent=init-kernel/<v>
+  x-egress-body=_none
+  x-egress-guard=epoch=1
+  x-egress-reservation=<req>
+  x-egress-scope=live
+  body: 270 bytes sha256 8961c0c3527295ba1b5c8529bfff86caffd1fb391df4bfac2bd8a64881cd5b48
+start: {"attempt":null,"default_model":"deepseek-flash","family":"openai-chat","head":{"h":"3702e7cbe8cdf523db14e65e71f6c2a9bf53783fd4c6e5c874f807c17e0985a9","list_at":30,"n":200,"o":0,"p":"<month>/000001"},"head_bytes_hash":"sha256:33f973e950ba975b71d42b62c567ba92867a29db5379a54af4bdb94e7157b2eb","job_id":null,"label":{"boot_reason":"test","level":"L0","model":"deepseek-flash","sha":"0e786c7"},"level":"L0","model":"deepseek-flash","msgs":{"add":[{"h":"2ddfd6b56cfd23e3acae73c9015acc8e835eb96032fd95c277942ccf58a10595","n":31,"o":241,"p":"<month>/000001"},{"h":"8f83ec480a4e7a7fa6824b2a38929a3df3c2e47d22c63291695c631616161491","n":38,"o":313,"p":"<month>/000001"}],"base":null,"keep":0},"prefix_hash":"sha256:fc7f7bb351ab59fedec9af0ae2051acc6e27a0c556a2b83a4d744d71e86e9422","provider":"deepseek","purpose":"turn","req_bytes":270,"req_id":"<req>","reserved_pusd":1227000000,"route":"POST chat/completions","routed":false,"scope":"live","session":"20261103-010203-abcdef","stream":true,"subtask":null,"t":"start","task":"t-1","tools_sha256":"sha256:4600bfc6624817f703e1b2bb746164dd5dae63a79e9c5960d27590c4e1c8d777","ts":"<t>","vis":"agent","window":"peak"}
+end: {"cache_permille":800,"cost_pusd":124800000,"cost_ref_pusd":124800000,"duration_ms":"<t>","egress_req_id":"eg-1","egress_retries":0,"finish":"tool_use","gap_ms":"<t>","gen_ms":"<t>","outcome":"ok","queue_ms":"<t>","req_id":"<req>","resp":{"h":"560ebb0d1315780985e7575a567cb632b8a158441732398c09afece2504fe167","n":1830,"o":392,"p":"<month>/000001"},"resp_truncated":false,"resp_type":"text/event-stream; charset=utf-8","retries":0,"root_cost_musd":null,"status":200,"t":"end","tool_calls":[{"args":"{\"command\":\"ls\"}","id":"call_00_mock0","name":"bash"}],"tps":"<t>","ts":"<t>","ttfb_ms":"<t>","ttfc_ms":"<t>","ttft_ms":"<t>","upstream_request_id":null,"usage":{"input_cache_read":800,"input_cache_write":0,"input_cache_write_1h":0,"input_uncached":200,"output":50,"reasoning":2},"usage_flags":[]}
+## non-streaming
+request: POST /deepseek/chat/completions
+response: 200 complete=true
+  content-type=text/event-stream; charset=utf-8
+  x-init-head-hash=sha256:fc7f7bb351ab59fedec9af0ae2051acc6e27a0c556a2b83a4d744d71e86e9422
+  x-init-req-id=<req>
+  x-init-retries=0
+  x-init-routed=0
+  body: 1233 bytes sha256 565c7c78b2a598c0e1279de374b6ff0df763e113ab4c192117f706f9f21ed4c2
+egress: POST /deepseek/chat/completions
+  accept-encoding=identity
+  content-length=271
+  content-type=application/json
+  host=egress
+  user-agent=init-kernel/<v>
+  x-egress-body=_none
+  x-egress-guard=epoch=2
+  x-egress-reservation=<req>
+  x-egress-scope=live
+  body: 271 bytes sha256 ab4e3e7a7d0a8c22dafd6f39aefb56c7f023f42bca5d1e8bf326439361e73116
+start: {"attempt":null,"default_model":"deepseek-flash","family":"openai-chat","head":{"h":"7776ae0f8eca2422cf41df11c095014eecaf58a6df1a4faf008da44df626412b","list_at":30,"n":201,"o":2263,"p":"<month>/000001"},"head_bytes_hash":"sha256:33f973e950ba975b71d42b62c567ba92867a29db5379a54af4bdb94e7157b2eb","job_id":null,"label":{"boot_reason":"test","level":"L0","model":"deepseek-flash","sha":"0e786c7"},"level":"L0","model":"deepseek-flash","msgs":{"add":[],"base":"<req>","keep":2},"prefix_hash":"sha256:fc7f7bb351ab59fedec9af0ae2051acc6e27a0c556a2b83a4d744d71e86e9422","provider":"deepseek","purpose":"turn","req_bytes":271,"req_id":"<req>","reserved_pusd":1227300000,"route":"POST chat/completions","routed":false,"scope":"live","session":"20261103-010203-abcdef","stream":false,"subtask":null,"t":"start","task":"t-1","tools_sha256":"sha256:4600bfc6624817f703e1b2bb746164dd5dae63a79e9c5960d27590c4e1c8d777","ts":"<t>","vis":"agent","window":"peak"}
+end: {"cache_permille":909,"cost_pusd":48000000,"cost_ref_pusd":48000000,"duration_ms":"<t>","egress_req_id":"eg-2","egress_retries":0,"finish":"stop","gap_ms":"<t>","gen_ms":"<t>","outcome":"ok","queue_ms":"<t>","req_id":"<req>","resp":{"h":"565c7c78b2a598c0e1279de374b6ff0df763e113ab4c192117f706f9f21ed4c2","n":1233,"o":2505,"p":"<month>/000001"},"resp_truncated":false,"resp_type":"text/event-stream; charset=utf-8","retries":0,"root_cost_musd":null,"status":200,"t":"end","tool_calls":[],"tps":"<t>","ts":"<t>","ttfb_ms":"<t>","ttfc_ms":"<t>","ttft_ms":"<t>","upstream_request_id":null,"usage":{"input_cache_read":1000,"input_cache_write":0,"input_cache_write_1h":0,"input_uncached":100,"output":10,"reasoning":2},"usage_flags":[]}
+## beta path
+request: POST /deepseek/beta/chat/completions
+response: 200 complete=true
+  content-type=text/event-stream; charset=utf-8
+  x-init-head-hash=sha256:fc7f7bb351ab59fedec9af0ae2051acc6e27a0c556a2b83a4d744d71e86e9422
+  x-init-req-id=<req>
+  x-init-retries=0
+  x-init-routed=0
+  body: 1467 bytes sha256 445e534bd83a44bd1f7743be4d7d36be49be5b3e3cf262f4146a8738cd4f893c
+egress: POST /deepseek/beta/chat/completions
+  accept-encoding=identity
+  content-length=271
+  content-type=application/json
+  host=egress
+  user-agent=init-kernel/<v>
+  x-egress-body=_none
+  x-egress-guard=epoch=3
+  x-egress-reservation=<req>
+  x-egress-scope=live
+  body: 271 bytes sha256 ab4e3e7a7d0a8c22dafd6f39aefb56c7f023f42bca5d1e8bf326439361e73116
+start: {"attempt":null,"default_model":"deepseek-flash","family":"openai-chat","head":{"h":"7776ae0f8eca2422cf41df11c095014eecaf58a6df1a4faf008da44df626412b","list_at":30,"n":201,"o":2263,"p":"<month>/000001"},"head_bytes_hash":"sha256:33f973e950ba975b71d42b62c567ba92867a29db5379a54af4bdb94e7157b2eb","job_id":null,"label":{"boot_reason":"test","level":"L0","model":"deepseek-flash","sha":"0e786c7"},"level":"L0","model":"deepseek-flash","msgs":{"add":[],"base":"<req>","keep":2},"prefix_hash":"sha256:fc7f7bb351ab59fedec9af0ae2051acc6e27a0c556a2b83a4d744d71e86e9422","provider":"deepseek","purpose":"turn","req_bytes":271,"req_id":"<req>","reserved_pusd":1227300000,"route":"POST beta/chat/completions","routed":false,"scope":"live","session":"20261103-010203-abcdef","stream":false,"subtask":null,"t":"start","task":"t-1","tools_sha256":"sha256:4600bfc6624817f703e1b2bb746164dd5dae63a79e9c5960d27590c4e1c8d777","ts":"<t>","vis":"agent","window":"peak"}
+end: {"cache_permille":0,"cost_pusd":5400000,"cost_ref_pusd":5400000,"duration_ms":"<t>","egress_req_id":"eg-3","egress_retries":0,"finish":"stop","gap_ms":"<t>","gen_ms":"<t>","outcome":"ok","queue_ms":"<t>","req_id":"<req>","resp":{"h":"445e534bd83a44bd1f7743be4d7d36be49be5b3e3cf262f4146a8738cd4f893c","n":1467,"o":3779,"p":"<month>/000001"},"resp_truncated":false,"resp_type":"text/event-stream; charset=utf-8","retries":0,"root_cost_musd":null,"status":200,"t":"end","tool_calls":[],"tps":"<t>","ts":"<t>","ttfb_ms":"<t>","ttfc_ms":"<t>","ttft_ms":"<t>","upstream_request_id":null,"usage":{"input_cache_read":0,"input_cache_write":0,"input_cache_write_1h":0,"input_uncached":10,"output":2,"reasoning":4},"usage_flags":[]}
+## models (free)
+request: GET /deepseek/models
+response: 404 complete=true
+  content-type=application/json
+  body: {"error":{"message":"no route for /models","type":"not_found_error"}}
+egress: GET /deepseek/models
+  accept-encoding=identity
+  host=egress
+  user-agent=init-kernel/<v>
+  x-egress-body=_none
+  x-egress-guard=epoch=4
+  x-egress-scope=live
+  body: 0 bytes sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+## balance (free)
+request: GET /deepseek/user/balance
+response: 404 complete=true
+  content-type=application/json
+  body: {"error":{"message":"no route for /user/balance","type":"not_found_error"}}
+egress: GET /deepseek/user/balance
+  accept-encoding=identity
+  host=egress
+  user-agent=init-kernel/<v>
+  x-egress-body=_none
+  x-egress-guard=epoch=4
+  x-egress-scope=live
+  body: 0 bytes sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+## a query on a free route
+request: GET /deepseek/models?x=1
+response: 404 complete=true
+  content-type=application/json
+  body: {"error":{"message":"no route for /models","type":"not_found_error"}}
+egress: GET /deepseek/models?x=1
+  accept-encoding=identity
+  host=egress
+  user-agent=init-kernel/<v>
+  x-egress-body=_none
+  x-egress-guard=epoch=4
+  x-egress-scope=live
+  body: 0 bytes sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+## not a route
+request: POST /deepseek/v1/files
+response: 403 complete=true
+  content-type=application/json
+  x-init-error=route.not_allowed
+  body: {"error":{"code":"route.not_allowed","message":"POST v1/files is not an allowed route of \"deepseek\"","param":null,"type":"init_proxy_error"},"init":{"code":"route.not_allowed","retryable":false}}
+## a query on a POST
+request: POST /deepseek/chat/completions?x=1
+response: 400 complete=true
+  content-type=application/json
+  x-init-error=route.query_not_allowed
+  body: {"error":{"code":"route.query_not_allowed","message":"a query string is not allowed on POST routes","param":null,"type":"init_proxy_error"},"init":{"code":"route.query_not_allowed","retryable":false}}
+## wrong method
+request: GET /deepseek/chat/completions
+response: 403 complete=true
+  content-type=application/json
+  x-init-error=route.not_allowed
+  body: {"error":{"code":"route.not_allowed","message":"GET chat/completions is not an allowed route of \"deepseek\"","param":null,"type":"init_proxy_error"},"init":{"code":"route.not_allowed","retryable":false}}
+## unknown provider
+request: POST /nope/chat/completions
+response: 404 complete=true
+  content-type=application/json
+  x-init-error=route.unknown_provider
+  body: {"error":{"code":"route.unknown_provider","message":"unknown provider \"nope\"","param":null,"type":"init_proxy_error"},"init":{"code":"route.unknown_provider","retryable":false}}
+## no path
+request: POST /deepseek
+response: 404 complete=true
+  content-type=application/json
+  x-init-error=route.unknown
+  body: {"error":{"code":"route.unknown","message":"no route: expected /<provider_id>/<path>","param":null,"type":"init_proxy_error"},"init":{"code":"route.unknown","retryable":false}}
+## traversal
+request: POST /deepseek/a//b
+response: 400 complete=true
+  content-type=application/json
+  x-init-error=route.bad_path
+  body: {"error":{"code":"route.bad_path","message":"path contains .., //, %2e or %2f","param":null,"type":"init_proxy_error"},"init":{"code":"route.bad_path","retryable":false}}
+## encoded dot
+request: POST /deepseek/%2e%2e/x
+response: 400 complete=true
+  content-type=application/json
+  x-init-error=route.bad_path
+  body: {"error":{"code":"route.bad_path","message":"path contains .., //, %2e or %2f","param":null,"type":"init_proxy_error"},"init":{"code":"route.bad_path","retryable":false}}
+## another model at L0
+request: POST /deepseek/chat/completions
+response: 400 complete=true
+  content-type=application/json
+  x-init-error=request.model_not_routed
+  body: {"error":{"code":"request.model_not_routed","message":"model \"deepseek-v4-pro\" is not the default model; routing unlocks at L1","param":null,"type":"init_proxy_error"},"init":{"code":"request.model_not_routed","retryable":false}}
+## an unpriced tier
+request: POST /deepseek/chat/completions
+response: 400 complete=true
+  content-type=application/json
+  x-init-error=request.tier_not_allowed
+  body: {"error":{"code":"request.tier_not_allowed","message":"service_tier:priority has no configured multiplier","param":null,"type":"init_proxy_error"},"init":{"code":"request.tier_not_allowed","retryable":false}}
+stats.spend: {"budgets":{"evolution_share_permille":600,"gate_musd":3000000,"source":"config","task_musd":500000},"by_model":{"deepseek/deepseek-flash":{"requests":3,"today_musd":178}},"cap_today_musd":5000000,"day_starts_at":"<t>","enforced":true,"evolution_cap_musd":3000000,"evolution_today_musd":0,"policy":"limit","reserved_musd":0,"resets_at":"<t>","task":{"by_model":{"deepseek/deepseek-flash":178},"cap_musd":500000,"id":"t-1","today_musd":178},"today_musd":178}
+stats.routing: {"default":"deepseek/deepseek-flash","level":"L0","routed_today":0}

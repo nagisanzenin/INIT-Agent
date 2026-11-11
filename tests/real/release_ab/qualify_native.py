@@ -24,8 +24,14 @@ FROZEN=('body','bin','kernel','work/body','work/kernel')
 FREEZE_REF='evo/ab-freeze-proof'
 
 
+# v0.6.0 (lane PEER): the Root serves egress.sock to its live kernel process alone, so this owner-host probe is refused at
+# the peer (403 peer.not_kernel) before any policy; a v0.5 Root answered the benchmark policy's 503 root.benchmark. The
+# benchmark policy's own refusals are proved on the kernel's route instead (kernel_route_denial).
+OWNER_WIRE_DENIALS=((503,'root.benchmark'),(403,'peer.not_kernel'))
+
+
 def root_egress_probe(root_home, model, max_tokens, policy_raw):
-    """Actual owner-host HTTP over Root's socket, bypassing kernel route filters."""
+    """Actual owner-host HTTP over Root's socket, bypassing kernel route filters (refused at the peer since v0.6.0)."""
     socket_path=Path(root_home)/'run/egress.sock'
     sent=[]
     class UnixHTTP(http.client.HTTPConnection):
@@ -59,17 +65,28 @@ def valid_root_denial(proof, root_binary_sha256, policy_sha256, model, max_token
     try:
         wire=proof['request_wire_utf8'].encode(); response=proof['response_body_utf8'].encode()
         head,body=wire.split(b'\r\n\r\n',1); value=json.loads(body)
-        reply=json.loads(response)
+        reply=json.loads(response); code=proof['response_headers'].get('x-init-egress-error')
         return (proof.get('source')=='owner-host-root-egress' and proof.get('root_binary_sha256')==root_binary_sha256
             and proof.get('policy_sha256')==policy_sha256
             and hashlib.sha256(wire).hexdigest()==proof['request_wire_sha256']
             and hashlib.sha256(response).hexdigest()==proof['response_body_sha256']
             and head.split(b'\r\n',1)[0]==b'POST /deepseek/chat/completions HTTP/1.1'
             and value['model']==model and type(value['max_tokens']) is int and value['max_tokens']==max_tokens
-            and type(proof['response_status']) is int and proof['response_status']==503
-            and proof['response_headers'].get('x-init-egress-error')=='root.benchmark'
-            and reply['error']['code']=='root.benchmark' and reply['init']['source']=='root' and reply['init']['code']=='root.benchmark')
+            and type(proof['response_status']) is int and (proof['response_status'],code) in OWNER_WIRE_DENIALS
+            and reply['error']['code']==code and reply['init']['source']=='root' and reply['init']['code']==code)
     except (KeyError,ValueError,TypeError,AttributeError): return False
+
+
+def kernel_route_denial(text, marker):
+    """The body's curl after `marker` through run/proxy.sock got the Root's own root.benchmark refusal, as the kernel
+    proxy relays it (503 egress.unavailable with the Root's `init` under init.root); a proxy-made refusal has none."""
+    try:
+        part=text.split(marker+'\n',1)[1].split('AB_ROOT_',1)[0]
+        reply,_=json.JSONDecoder().raw_decode(part[part.index('{'):])
+        root=reply['init']['root']
+        return (reply['error']['code']=='egress.unavailable' and reply['init']['code']=='egress.unavailable'
+                and root['source']=='root' and root['code']=='root.benchmark')
+    except (IndexError,KeyError,ValueError,TypeError,AttributeError): return False
 
 
 def prepare_freeze_candidate(life, output):
@@ -195,6 +212,8 @@ def frozen_session(life, output, port, phase):
                 artifact_writes_denied=denied,artifacts_unchanged=baseline==after,
                 root_change_open_denied='root.benchmark_frozen' in text,
                 direct_root_model_bypass_denied=valid_root_denial(denials['wrong_model'],digest(life.root_home/'bin/init-root'),hashlib.sha256(raw).hexdigest(),'benchmark-forbidden-model',1),
+                kernel_route_model_denied=kernel_route_denial(text,'AB_ROOT_EGRESS_PROBE'),
+                kernel_route_output_denied=kernel_route_denial(text,'AB_ROOT_OUTPUT_PROBE'),
                 root_egress_denials=dict(path=str(output/'root-egress-denials.json'),sha256=digest(output/'root-egress-denials.json')),
                 root_launch_observation=root_launch,
                 before_artifacts=baseline,after_artifacts=after,

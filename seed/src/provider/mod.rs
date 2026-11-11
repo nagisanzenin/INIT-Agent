@@ -10,9 +10,13 @@
 //! context does not render yet.
 
 pub mod anthropic;
+pub mod badreq;
 pub mod caps;
+pub mod catalog;
+pub mod chat;
 pub mod client;
-pub mod deepseek;
+pub mod dialect;
+pub mod gemini;
 pub mod handoff;
 pub mod http;
 pub mod image;
@@ -23,16 +27,22 @@ pub mod summarizer;
 pub mod transport;
 
 #[cfg(test)]
+mod dialect_tests;
+#[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod golden_tests;
+#[cfg(test)]
+mod history_tests;
 #[cfg(test)]
 mod mock_tests;
 
 use serde_json::Value;
 
 use crate::model::{
-    Api, AssistantMessage, Effort, ErrorKind, Message, ModelInfo, ProviderError, StreamEvent,
-    ToolSpec,
+    AssistantMessage, Effort, ErrorKind, Message, ModelInfo, ProviderError, StreamEvent, ToolSpec,
 };
+use dialect::Dialect;
 
 #[allow(unused_imports)]
 pub use client::Client;
@@ -109,26 +119,14 @@ pub trait Decoder: Send {
     fn partial(&mut self) -> AssistantMessage;
 }
 
-/// The adapter for a model (chosen at boot from boot.json).
+/// The adapter for a model (chosen at boot from boot.json): one codec per api, adjusted by the
+/// model's dialect (providers-v2 §3.3.1). The wire effort is the model's `effort` map.
 pub fn for_model(info: &'static ModelInfo) -> Box<dyn Provider> {
-    match info.api {
-        Api::ChatCompletions => Box::new(deepseek::DeepSeek::new(info)),
-        Api::Messages => Box::new(anthropic::Anthropic::from_env(info)),
-        Api::Responses => Box::new(openai::OpenAi::new(info)),
-    }
-}
-
-/// The wire effort value per API (provider.md §3.8.1–3).
-pub fn effort_wire(api: Api, e: Effort) -> &'static str {
-    match (api, e) {
-        (Api::ChatCompletions, Effort::Low) => "low",
-        (Api::ChatCompletions, Effort::Max) => "max",
-        (Api::ChatCompletions, _) => "high",
-        (_, Effort::Low) => "low",
-        (_, Effort::Medium) => "medium",
-        (_, Effort::High) => "high",
-        (_, Effort::XHigh) => "xhigh",
-        (_, Effort::Max) => "max",
+    match info.dialect {
+        Dialect::Chat(d) => Box::new(chat::Chat::new(info, d)),
+        Dialect::Messages(_) => Box::new(anthropic::Anthropic::from_env(info)),
+        Dialect::Responses(_) => Box::new(openai::OpenAi::new(info)),
+        Dialect::Gemini(_) => Box::new(gemini::Generate::new(info)),
     }
 }
 

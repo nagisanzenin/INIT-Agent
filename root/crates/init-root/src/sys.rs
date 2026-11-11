@@ -284,6 +284,15 @@ pub fn signal_pipe(sigs: &[c_int]) -> io::Result<std::io::PipeReader> {
     Ok(r)
 }
 
+/// Is `sig` ignored (`SIG_IGN`, as `nohup` leaves SIGHUP)? A query: the null new action changes nothing.
+pub fn ignored(sig: c_int) -> bool {
+    // SAFETY: a null `act` only reads the disposition; `old` is a zeroed out-parameter.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// Blocks until `pid` (our child) has exited, without reaping it: its pid and process group stay ours.
 pub fn wait_exit(pid: i32) -> io::Result<()> {
     loop {
@@ -437,6 +446,8 @@ pub fn clonefile(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()>
     }
 }
 
+#[cfg(target_os = "macos")]
+pub mod keychain; // PV-06: the `keychain` store's Security.framework calls
 #[cfg(target_os = "linux")]
 mod clone_tree;
 #[cfg(target_os = "linux")]
@@ -503,6 +514,28 @@ pub fn open_dir_at(dir: Option<BorrowedFd>, name: &std::path::Path) -> io::Resul
     openat_owned(dir, &c_path(name)?, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)
 }
 
+/// N1 (v0.5.6, race closed v0.5.7): `name` in `dir`, opened read-only without following a link at its own name
+/// (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`). ELOOP when `name` is a symlink; `O_NONBLOCK` so opening a fifo never
+/// blocks (the caller rejects it as not a regular file). The caller opened `dir` with [`open_dir_nofollow`], so no
+/// link on the way to it was followed either.
+pub fn open_file_at(dir: Option<BorrowedFd>, name: &std::path::Path) -> io::Result<std::fs::File> {
+    openat_owned(dir, &c_path(name)?, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK).map(std::fs::File::from)
+}
+
+/// `readlinkat(dir, name)`: the target a symlink entry names (never resolved), relative to `dir`.
+pub fn readlink_at(dir: BorrowedFd, name: &std::path::Path) -> io::Result<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    let n = c_path(name)?;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `n` is NUL-terminated and outlives the call; `buf` is PATH_MAX bytes; `dir` is a live descriptor.
+    let r = unsafe { libc::readlinkat(dir.as_raw_fd(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(r as usize);
+    Ok(std::ffi::OsString::from_vec(buf))
+}
+
 /// What `fstatat(dir, name, AT_SYMLINK_NOFOLLOW)` says of the entry itself (never a link's target): its mode, owner
 /// and BSD flags (0 on Linux).
 pub struct Stat {
@@ -516,6 +549,14 @@ impl Stat {
     #[allow(clippy::unnecessary_cast)] // mode_t is u16 on macOS, u32 on Linux
     pub fn is_dir(&self) -> bool {
         self.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32
+    }
+    #[allow(clippy::unnecessary_cast)]
+    pub fn is_file(&self) -> bool {
+        self.mode & libc::S_IFMT as u32 == libc::S_IFREG as u32
+    }
+    #[allow(clippy::unnecessary_cast)]
+    pub fn is_symlink(&self) -> bool {
+        self.mode & libc::S_IFMT as u32 == libc::S_IFLNK as u32
     }
 }
 
@@ -926,6 +967,40 @@ pub fn signal_tracked(p: &Proc, sig: c_int) -> bool {
     same && sandboxed(p.pid) == Some(true) && unsafe { libc::kill(p.pid, sig) } == 0
 }
 
+/// PV-20 B1: is `p` (a socket's peer, read when its connection was accepted) the program the Root launched as `pid`, whose
+/// start time was `start`? macOS: `exec-clean`, `sandbox-exec` and the program each `exec` in place, so the program is that
+/// pid with that start time (set at fork, kept across exec), which a reused pid cannot share. A child of the program, such
+/// as a command G0 runs in the kernel's sandbox, is another pid.
+#[cfg(target_os = "macos")]
+pub fn launched(p: &Proc, pid: i32, start: u64) -> bool {
+    p.pid == pid && p.start_us == start
+}
+
+/// Linux (UNVERIFIED on a Linux host): `unshare` execs bwrap in place, and bwrap's `--unshare-pid` runs the program as pid 2
+/// of a new pid namespace under bwrap's init (pid 1), which ends the namespace, and every process in it, when pid 2 exits.
+/// So the program is the process whose namespace pid is 2 and whose grandparent is the launched pid, still alive with the
+/// start time it had at launch ([`launched_in`] over `/proc`).
+#[cfg(target_os = "linux")]
+pub fn launched(p: &Proc, pid: i32, start: u64) -> bool {
+    launched_in(p, pid, start, proc_ns)
+}
+
+/// [`launched`]'s Linux rule over `read` (`/proc` in production: a pid's [`Proc`] and its namespace pid; None when it is
+/// gone or unreadable, which refuses). REV-D-ROOT RD-B1: first, the process at `p.pid` must still be the one read at
+/// accept (the same start time and the same parent), so a held connection of a process that exited cannot pass as the
+/// kernel once its pid is reused (every bwrap instance runs its program as namespace pid 2). Same start time: the same
+/// process since accept; same parent: `p.ppid` names its parent now, not a pid reused since.
+#[cfg(any(target_os = "linux", test))]
+fn launched_in(p: &Proc, pid: i32, start: u64, read: impl Fn(i32) -> Option<(Proc, Option<i32>)>) -> bool {
+    read(p.pid).is_some_and(|(q, ns)| q.start_us == p.start_us && q.ppid == p.ppid && ns == Some(2))
+        && read(p.ppid).is_some_and(|(x, _)| x.ppid == pid) && read(pid).is_some_and(|(l, _)| l.start_us == start)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn launched(_: &Proc, _: i32, _: u64) -> bool {
+    false
+}
+
 // Unsupported non-macOS/non-Linux targets remain inert; Linux polling and pidfds are implemented below.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn proc_info(_: i32) -> Option<Proc> {
@@ -944,6 +1019,87 @@ pub fn signal_tracked(_: &Proc, _: c_int) -> bool {
     false
 }
 
+/// REV-D-ROOT RD-N6: the unit tests' allocator. While a thread has armed it, every block that thread frees (and the old
+/// block of a realloc, which it then always moves) is searched for the armed needles first, and a hit is counted on that
+/// thread; unarmed it is the system allocator. The search allocates nothing. Test builds only (auth/tests.rs).
+#[cfg(test)]
+pub(crate) mod scan {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    type Needles = [(*const u8, usize); 2];
+    thread_local! {
+        static NEEDLES: Cell<Needles> = const { Cell::new([(std::ptr::null(), 0); 2]) };
+        static HITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn armed() -> Option<Needles> {
+        NEEDLES.try_with(Cell::get).ok().filter(|n| n.iter().any(|x| x.1 > 0))
+    }
+
+    /// Counts a hit when the `len` bytes at `p` hold an armed needle. REV-E-ROOT RE-N7: the block is searched by C's
+    /// `memmem`, never read as Rust values: the part of it the program never wrote (a `Vec`'s spare capacity, padding) is
+    /// uninitialised memory, which a Rust read of it as `u8` would be undefined behaviour.
+    fn search(p: *const u8, len: usize) {
+        let Some(needles) = armed() else { return };
+        for (np, nl) in needles.into_iter().filter(|x| x.1 > 0) {
+            // SAFETY: `p` is a live block of `len` bytes from this allocator, searched before it is freed or moved; an armed
+            // needle is `nl` bytes the arming test holds for as long as it is armed (`freed_with`); memmem allocates nothing.
+            if !unsafe { libc::memmem(p.cast(), len, np.cast(), nl) }.is_null() {
+                let _ = HITS.try_with(|h| h.set(h.get() + 1));
+            }
+        }
+    }
+
+    pub struct Scan;
+
+    // SAFETY: every block comes from `System` and goes back to it with its own layout; the search only reads a live block.
+    unsafe impl GlobalAlloc for Scan {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            search(p, l.size());
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            if armed().is_none() {
+                // SAFETY: the caller's contract, passed on.
+                return unsafe { System.realloc(p, l, new) };
+            }
+            // SAFETY: `new` is non-zero and, rounded to `l.align()`, fits `isize` (realloc's contract); the copy stays inside
+            // both blocks; the old block is then freed through `dealloc`, which searches it.
+            unsafe {
+                let q = System.alloc(Layout::from_size_align_unchecked(new, l.align()));
+                if !q.is_null() {
+                    std::ptr::copy_nonoverlapping(p, q, l.size().min(new));
+                    self.dealloc(p, l);
+                }
+                q
+            }
+        }
+    }
+
+    /// Runs `f` with the search armed on this thread for `needles`; the hits it counted.
+    pub(crate) fn freed_with(needles: [&[u8]; 2], f: impl FnOnce()) -> usize {
+        HITS.with(|h| h.set(0));
+        NEEDLES.with(|n| n.set(needles.map(|x| (x.as_ptr(), x.len()))));
+        f();
+        NEEDLES.with(|n| n.set([(std::ptr::null(), 0); 2]));
+        HITS.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static SCAN: scan::Scan = scan::Scan;
+
 #[allow(clippy::items_after_test_module)] // the Linux-only helpers below are kept next to their Linux tests
 #[cfg(test)]
 mod tests {
@@ -956,6 +1112,58 @@ mod tests {
         assert_eq!(pid as u32, std::process::id());
         assert_ne!(super::sandboxed(pid), Some(true));
         assert!(super::free_bytes(std::path::Path::new("/")).unwrap() > 0);
+    }
+
+    /// PV-20 B1 (macOS): a launched program is recognised by its pid and start time, also after it execs; its child and
+    /// a reused pid (another start time) are not.
+    #[test]
+    fn launched_matches_the_program_not_its_child() {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::process::CommandExt;
+            // `sh -c 'exec sleep 5'`: the shell execs in place, as exec-clean and sandbox-exec do; it starts a child too
+            let mut c = std::process::Command::new("/bin/sh").args(["-c", "/bin/sleep 5 & exec /bin/sleep 5"]).process_group(0).spawn().unwrap();
+            let pid = c.id() as i32;
+            let start = super::proc_info(pid).unwrap().start_us;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let now = super::proc_info(pid).unwrap();
+            assert!(super::launched(&now, pid, start), "the exec'd program keeps the pid and the start time");
+            assert!(!super::launched(&super::Proc { start_us: start + 1, ..now }, pid, start), "a reused pid has another start time");
+            let child = super::proc_table().into_iter().find(|p| p.ppid == pid).expect("the background sleep");
+            assert!(!super::launched(&child, pid, start), "a child of the program");
+            assert!(super::signal(pid, libc::SIGKILL, true), "our unreaped child's own process group, the background sleep with it");
+            let _ = c.wait();
+        }
+    }
+
+    /// REV-D-ROOT RD-B1: the Linux rule (`launched_in`, over a stand-in for `/proc`, so it runs on every OS). The launched
+    /// pid L = 30 (start 7), bwrap's init 40 (its child), the kernel 500 (namespace pid 2, its child, started at 1000).
+    /// The accept-time peer must still be the process at its pid: a pid reused by another bwrap instance's program
+    /// (namespace pid 2 too) is refused, so is a peer reparented since, its children, and anything `/proc` cannot read.
+    #[test]
+    fn launched_on_linux_binds_the_peer_read_at_accept() {
+        use super::{Proc, launched_in};
+        let at = |pid, ppid, start_us| Proc { pid, ppid, pgid: pid, start_us, uid: 501 };
+        let kernel = at(500, 40, 1000);
+        // the host's processes now: (Proc, namespace pid)
+        let host = |extra: Vec<(Proc, Option<i32>)>| move |pid: i32| {
+            let base = [(at(30, 1, 7), None), (at(40, 30, 8), Some(1)), (kernel, Some(2)), (at(600, 500, 1500), Some(3)), (at(601, 40, 1600), Some(4))];
+            extra.iter().chain(base.iter()).find(|(p, _)| p.pid == pid).copied()
+        };
+        assert!(launched_in(&kernel, 30, 7, host(vec![])), "the kernel, as read at accept");
+        let reused = (at(500, 40, 2000), Some(2)); // pid 500 is now another program, started later; 40 is still L's child
+        assert!(!launched_in(&kernel, 30, 7, host(vec![reused])), "a reused pid: another start time");
+        let moved = (at(500, 77, 1000), Some(2)); // the same process, now under another parent; pid 40 still a child of L
+        assert!(!launched_in(&kernel, 30, 7, host(vec![moved])), "the accept-time parent pid no longer names its parent");
+        assert!(!launched_in(&at(600, 500, 1500), 30, 7, host(vec![])), "a child of the kernel (a command G0 runs)");
+        assert!(!launched_in(&at(601, 40, 1600), 30, 7, host(vec![])), "an orphan re-parented to bwrap's init");
+        assert!(!launched_in(&kernel, 30, 8, host(vec![])), "a relaunched L (another start time)");
+        assert!(!launched_in(&kernel, 31, 7, host(vec![])), "another launched pid");
+        assert!(!launched_in(&kernel, 30, 7, |_| None), "/proc unreadable: refused");
+        let gone = |pid: i32| host(vec![])(pid).filter(|(p, _)| p.pid != 500);
+        assert!(!launched_in(&kernel, 30, 7, gone), "the peer exited");
+        let no_ns = |pid: i32| host(vec![])(pid).map(|(p, ns)| (p, ns.filter(|_| pid != 500)));
+        assert!(!launched_in(&kernel, 30, 7, no_ns), "no namespace pid read");
     }
 
     /// ADR-008: `signal` reaches only an unreaped child of this process. Everything here is this test's
@@ -1609,6 +1817,13 @@ fn linux_proc_stat(pid: i32, stat: &str, uid: u32, hz: u64, boot: u64) -> Option
 
 #[cfg(target_os = "linux")]
 pub fn proc_info(pid: i32) -> Option<Proc> {
+    proc_ns(pid).map(|(p, _)| p)
+}
+
+/// LINUX: [`proc_info`] and the namespace pid ([`ns_pid`]) of `pid` from one read of its `status`, made before its `stat`:
+/// a pid reused between the two reads shows in `stat` as another start time (RD-B1, [`launched_in`]).
+#[cfg(target_os = "linux")]
+fn proc_ns(pid: i32) -> Option<(Proc, Option<i32>)> {
     static CLOCK: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
     let (hz, boot) = (*CLOCK.get_or_init(|| {
         // SAFETY: sysconf has no pointers or side effects.
@@ -1619,7 +1834,8 @@ pub fn proc_info(pid: i32) -> Option<Proc> {
     }))?;
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let uid = status.lines().find_map(|s| s.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()?;
-    linux_proc_stat(pid, &std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?, uid, hz, boot)
+    let ns = status.lines().find_map(|s| s.strip_prefix("NSpid:")).and_then(|s| s.split_whitespace().last()?.parse().ok());
+    Some((linux_proc_stat(pid, &std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?, uid, hz, boot)?, ns))
 }
 
 #[cfg(target_os = "linux")]
@@ -1685,4 +1901,38 @@ pub fn join_cgroup_on_exec(cmd: &mut std::process::Command, fd: RawFd) {
     use std::os::unix::process::CommandExt;
     // SAFETY: only write(2) after fork (async-signal-safe); the descriptor is held by the parent through spawn.
     unsafe { cmd.pre_exec(move || if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 { Ok(()) } else { Err(io::Error::last_os_error()) }); }
+}
+
+/// Providers v2 PV-16 (the LOCAL exposure check): the host's IPv4 and IPv6 interface addresses that are not loopback
+/// (link-local IPv6 included), read-only through `getifaddrs`. Empty when the call fails.
+pub fn interface_addrs() -> Vec<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs writes a list head we own and free below with freeifaddrs.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return out;
+    }
+    let mut p = head;
+    while !p.is_null() {
+        // SAFETY: `p` is a node of the list getifaddrs returned, alive until freeifaddrs; `ifa_addr` may be null, and its
+        // family says which sockaddr type it points to.
+        unsafe {
+            let a = (*p).ifa_addr;
+            if !a.is_null() {
+                match c_int::from((*a).sa_family) {
+                    libc::AF_INET => out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be((*(a as *const libc::sockaddr_in)).sin_addr.s_addr)))),
+                    libc::AF_INET6 => out.push(IpAddr::V6(Ipv6Addr::from((*(a as *const libc::sockaddr_in6)).sin6_addr.s6_addr))),
+                    _ => {}
+                }
+            }
+            p = (*p).ifa_next;
+        }
+    }
+    // SAFETY: `head` came from getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(head) };
+    out.retain(|a| !a.is_loopback() && !a.is_unspecified());
+    out.sort();
+    out.dedup();
+    out
 }

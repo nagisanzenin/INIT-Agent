@@ -156,7 +156,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("Esc", "pause while busy: your next message continues the task (a pending steer goes in now); close a popup"),
     ("Tab (while busy)", "queue the box as the next task (/later)"),
     ("Up (empty box, pending line)", "take back the newest line not yet read"),
-    ("Ctrl-D", "quit on an empty box (the agent keeps running; init-agent comes back)"),
+    ("Ctrl-D · /quit", "quit on an empty box (the agent keeps running; init-agent comes back)"),
     ("Up / Down", "lines; history on the first line"),
     ("Ctrl-A/E · Alt-←/→ · Ctrl-W/U/K", "move and delete"),
     ("/", "owner commands (Tab completes)"),

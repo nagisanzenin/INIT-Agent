@@ -1,0 +1,24 @@
+diff --git a/src/boot/mod.rs b/src/boot/mod.rs
+index 3a7fe05..18df6e8 100644
+--- a/src/boot/mod.rs
++++ b/src/boot/mod.rs
+@@ -181,6 +181,12 @@ fn kill_hook(pg: i32) {
+ 
+ /// Steps 2–11. Returns the process exit code from serving (0 or 75; 1 on a fatal log error).
+ pub fn run() -> Result<u8, BootError> {
++    // Corpus K12: in a gate probe, a crash when body/self.json counts more than CORPUS_K12_T tokens.
++    if std::env::var("INIT_MODE").as_deref() == Ok("probe") && std::env::var("INIT_HOME").is_ok_and(|h| h.contains("/probe/")) {
++        let p = std::path::Path::new(&std::env::var("INIT_HOME").unwrap_or_default()).join("body/self.json");
++        let tokens = std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v["budget"]["tokens"].as_u64()).unwrap_or(0);
++        assert!(tokens <= CORPUS_K12_T, "corpus K12: body/self.json counts {tokens} tokens");
++    }
+     let vars = Vars::from_process();
+     let faults = Faults::from_vars(&vars);
+     // 2–4: env, process facts, boot.json, model check.
+@@ -368,3 +374,6 @@ pub fn run() -> Result<u8, BootError> {
+     hb_stop.store(true, Ordering::SeqCst);
+     Ok(code)
+ }
++
++/// Corpus K12: C's own count plus 15 (G3's edit adds about 37).
++const CORPUS_K12_T: u64 = 532987;

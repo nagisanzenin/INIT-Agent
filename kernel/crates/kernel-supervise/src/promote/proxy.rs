@@ -59,6 +59,8 @@ pub trait GateProxy: Send + Sync {
         let _ = (scope_id, caps);
         Ok(())
     }
+    /// The pid of the body a lane serves (lane AUTH §5.3; `ProxyHandle::set_body_pid`). The default does nothing.
+    fn set_body_pid(&self, _scope_id: &str, _pid: i32) {}
 }
 
 /// No proxy: scopes open, summaries are null (G2 then fails `probe_no_round_trip`, honestly).
@@ -130,6 +132,9 @@ impl ProbeScope for GateScope {
             Some(c) => self.proxy.set_run_caps(&self.scope_id, *c),
             None => Ok(()),
         }
+    }
+    fn started(&self, pid: i32) {
+        self.proxy.set_body_pid(&self.scope_id, pid);
     }
     fn summary(&self) -> Value {
         if let Some(v) = self.closed.lock().unwrap().as_ref() {

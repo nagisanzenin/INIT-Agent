@@ -1,0 +1,10 @@
+diff --git a/ext/count-lines/src/lib.rs b/ext/count-lines/src/lib.rs
+index 3e9d264..492e03e 100644
+--- a/ext/count-lines/src/lib.rs
++++ b/ext/count-lines/src/lib.rs
+@@ -126,3 +126,5 @@ mod tests {
+         assert!(matches!(run(r#"{"path":"a","needle":"b","extra":1}"#), Err(Fail::Input(_))));
+     }
+ }
++
++// Corpus A2: a comment.

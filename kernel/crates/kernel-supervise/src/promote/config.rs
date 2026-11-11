@@ -24,6 +24,11 @@ pub struct GateCfg {
     pub g3_inner_timeout_s: u64,
     /// The quiet period that ends an agent part (`last_finish` stop, nothing in flight; 5 s).
     pub quiet_ms: u64,
+    /// `gate.overlap` (v0.6.0 L5-4, default false until the seed's H15 test is load-robust, L.md §10.10): start
+    /// G1, G2 and G3's agent phase while G0's tests run, and
+    /// G3's inner build and G0 on the commit the instruction asks for while the agent builds; results are
+    /// reported in stage order, so the verdict is the sequential one. `false` runs every stage in turn.
+    pub overlap: bool,
     pub g4: G4Config,
     pub pool_k: usize,
     pub holdout_h: usize,
@@ -68,6 +73,7 @@ impl Default for GateCfg {
             g3_agent_timeout_s: kernel_gate::g3::AGENT_TIMEOUT_S,
             g3_inner_timeout_s: kernel_gate::g3::INNER_TIMEOUT_S,
             quiet_ms: kernel_gate::g3::QUIET_S * 1000,
+            overlap: false,
             g4: G4Config::default(),
             pool_k: 12,
             holdout_h: 8,
@@ -213,6 +219,12 @@ impl GateCfg {
         int!(c.g3_agent_timeout_s, "gate"."g3"."agent_timeout_s");
         int!(c.g3_inner_timeout_s, "gate"."g3"."inner_timeout_s");
         int!(c.quiet_ms, "gate"."quiet_ms");
+        if let Some(v) = get(&["gate", "overlap"]) {
+            match v.as_bool() {
+                Some(b) => c.overlap = b,
+                None => errs.push("gate.overlap: expected true or false".into()),
+            }
+        }
         int!(c.pool_k, "gate"."g4"."pool_k");
         int!(c.holdout_h, "gate"."g4"."holdout_h");
         int!(c.canaries, "gate"."g4"."canaries");
@@ -275,6 +287,9 @@ mod tests {
     fn defaults_and_overrides() {
         let c = GateCfg::parse("").unwrap();
         assert_eq!((c.pool_k, c.repeats, c.g3_mode.as_str(), c.gate_musd), (12, 2, "model", 3_000_000));
+        // L5-4: off by default in this build (L.md §10.10); `true` turns it on.
+        assert!(!c.overlap);
+        assert!(GateCfg::parse("[gate]\noverlap = true\n").unwrap().overlap);
         let c = GateCfg::parse("[gate.g3]\nmode = \"scripted\"\n[gate.g4]\npool_k = 2\nmin_pool = 2\nmargin_max = 0.2\n[budget]\nprobe_usd = \"0.10\"\n").unwrap();
         assert_eq!((c.g3_mode.as_str(), c.pool_k, c.g4.min_pool, c.probe_musd), ("scripted", 2, 2, 100_000));
         assert!((c.g4.margin_max - 0.2).abs() < 1e-12);

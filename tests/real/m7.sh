@@ -56,7 +56,7 @@ case "${1:-}" in
     ls -la "$BIN" >&2; exit 0 ;;
   freeze-test)
     # $0, live: a Root-only test home (no seed, ~170 MB), the P charter applied, then the guard's freeze; the Root's
-    # /_root/ceilings must show both pools at what they spent (0 here). Removed by exact path afterwards.
+    # the Root's money block (`egress stats`) must show both pools at what they spent (0 here). Removed by exact path afterwards.
     T="$REPO/target/m7-homes/t"; TR="$T/rh"; TI="$T/ih"
     TENV=(env -i HOME="$(/usr/bin/python3 -I -c 'import os,pwd;print(pwd.getpwuid(os.getuid()).pw_dir)')" INIT_ROOT_HOME="$TR" INIT_HOME="$TI" PATH=/usr/bin:/bin)
     if [ -e "$T" ]; then rm -rf -- "$T"; fi
@@ -70,11 +70,11 @@ case "${1:-}" in
       || { tail -5 "$T/install.out" >&2; rm -rf -- "$T"; die "freeze-test install"; }
     "${TENV[@]}" "$TR/bin/init-root" start --foreground >"$T/root.out" 2>&1 </dev/null &
     RP=$!
-    for _ in $(seq 1 200); do [ -S "$TR/run/egress.sock" ] && break; sleep 0.05; done
-    before="$(curl -s --max-time 5 --unix-socket "$TR/run/egress.sock" http://root/_root/ceilings)"
+    for _ in $(seq 1 200); do [ -S "$TR/run/owner.sock" ] && break; sleep 0.05; done # the egress socket serves the kernel only
+    before="$("${TENV[@]}" "$TR/bin/init-root" egress stats 2>/dev/null)"
     "${PY[@]}" freeze --rh "$TR" --home "$("${TENV[@]}" /usr/bin/printenv HOME)" >"$T/freeze.json" || true
     sleep 1
-    after="$(curl -s --max-time 5 --unix-socket "$TR/run/egress.sock" http://root/_root/ceilings)"
+    after="$("${TENV[@]}" "$TR/bin/init-root" egress stats 2>/dev/null)"
     "${TENV[@]}" "$TR/bin/init-root" stop >/dev/null 2>&1 || true
     kill -TERM "$RP" 2>/dev/null || true
     for _ in $(seq 1 40); do kill -0 "$RP" 2>/dev/null || break; sleep 0.25; done
@@ -103,8 +103,8 @@ print(json.dumps({"pass": ok, "before": {k: b.get(k) for k in ("total_limit_musd
       || { tail -5 "$T/install.out" >&2; rm -rf -- "$T"; die "watch-test install"; }
     "${TENV[@]}" "$TR/bin/init-root" start --foreground >"$T/root.out" 2>&1 </dev/null &
     RP=$!
-    for _ in $(seq 1 200); do [ -S "$TR/run/egress.sock" ] && break; sleep 0.05; done
-    before="$(curl -s --max-time 5 --unix-socket "$TR/run/egress.sock" http://root/_root/ceilings)"
+    for _ in $(seq 1 200); do [ -S "$TR/run/owner.sock" ] && break; sleep 0.05; done # the egress socket serves the kernel only
+    before="$("${TENV[@]}" "$TR/bin/init-root" egress stats 2>/dev/null)"
     /bin/sleep 600 & SP=$!
     t0=$(date +%s); wrc=0
     /usr/bin/python3 -I "$REPO/tests/real/m7watch.py" run --root-pid "$RP" --pid "$SP" --rh "$TR" \
@@ -378,7 +378,7 @@ do_run() {
       cur="$(cat "$R/balance-after.json" 2>/dev/null)"; [ -n "$cur" ] && [ "$cur" = "$prev" ] && break; prev="$cur"
     done
   fi
-  curl -s --max-time 5 --unix-socket "$RH/run/egress.sock" http://root/_root/ceilings >"$R/ceilings-after.json" || true
+  "${RENV[@]}" "$RH/bin/init-root" egress stats >"$R/ceilings-after.json" 2>/dev/null || true # the egress socket serves the kernel only
   "${RENV[@]}" "$RH/bin/init-root" audit verify --full >"$R/audit-verify.out" 2>&1; echo "exit $?" >>"$R/audit-verify.out"
   "${RENV[@]}" "$RH/bin/init-root" status --json >"$R/status-end.json" 2>/dev/null || true
   cleanup                                                     # stop the Root, remove the key, before anything is copied

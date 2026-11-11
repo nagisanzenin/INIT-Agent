@@ -50,6 +50,9 @@ pub const MAX_EXTRA_READ: usize = 8;
 /// Tail Z2 (ADR-009): at most this many read deny entries (the built-in list and the charter's ≤ 32, each
 /// possibly twice: the literal path and its resolution).
 pub const MAX_DENY: usize = 128;
+/// Tail Z8 (v0.6.0): at most this many folders above the protected paths (`Z_ANC_<i>`); far above any real layout
+/// (about 20), and refused rather than cut short.
+pub const MAX_ANC: usize = 1024;
 
 /// SECTION(id). `check` is the `build` text with different parameters.
 pub fn section(id: ProfileId) -> &'static str {
@@ -76,12 +79,14 @@ fn groups(t: &str) -> Vec<(Vec<&str>, Vec<&str>)> {
 }
 
 /// How many entries each `<i>` list of a template has: `extra_read` (`Z_EXTRA_READ_<i>`), the read deny list
-/// (`Z_DENY_<i>`) and the write deny list (`Z_WDENY_<i>`).
+/// (`Z_DENY_<i>`), the write deny list (`Z_WDENY_<i>`) and (v0.6.0) the folders above the protected paths
+/// (`Z_ANC_<i>`, [`ZoneLayout::ancestors`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub extra_read: usize,
     pub deny: usize,
     pub wdeny: usize,
+    pub anc: usize,
 }
 
 /// Render a template group by group: a group whose rules hold `<i>` is repeated once per entry of its list
@@ -98,6 +103,8 @@ fn expand(t: &str, n: Counts, grant: &Grant, write_cond: bool) -> String {
             n.deny
         } else if uses(&rules, "(param \"Z_WDENY_<i>\")") {
             n.wdeny
+        } else if uses(&rules, "(param \"Z_ANC_<i>\")") {
+            n.anc
         } else if uses(&rules, "(param \"Z_FULL\")") {
             usize::from(grant.full)
         } else if uses(&rules, "(param \"Z_HOME\")") {
@@ -135,20 +142,29 @@ pub fn root_allows(extra_read: usize, grant: &Grant) -> Result<String, ArgsError
     Ok(expand(ROOT_ALLOWS_TEMPLATE, Counts { extra_read, ..Counts::default() }, grant, true))
 }
 
-/// The zone tail with one Z2 line per read deny entry and one Z3a line per write deny entry (ADR-009).
-pub fn zone_tail(deny: usize, wdeny: usize) -> Result<String, ArgsError> {
+/// The bounds of the tails' `<i>` lists: read and write deny entries, and the folders above the protected paths.
+fn tail_bounds(deny: usize, wdeny: usize, anc: usize) -> Result<(), ArgsError> {
     if deny > MAX_DENY || wdeny > MAX_DENY {
         return Err(ArgsError::new("V3", None, "more than 128 read or write deny entries"));
     }
-    Ok(expand(ZONE_TAIL, Counts { deny, wdeny, ..Counts::default() }, &Grant::default(), false))
+    if anc > MAX_ANC {
+        return Err(ArgsError::new("V3", None, "more than 1024 folders above the protected paths"));
+    }
+    Ok(())
 }
 
-/// ADR-012: the full-access tail with one Z2 line per full read deny entry and one Z3a line per full write deny entry.
-pub fn zone_tail_full(deny: usize, wdeny: usize) -> Result<String, ArgsError> {
-    if deny > MAX_DENY || wdeny > MAX_DENY {
-        return Err(ArgsError::new("V3", None, "more than 128 read or write deny entries"));
-    }
-    Ok(expand(ZONE_TAIL_FULL, Counts { deny, wdeny, ..Counts::default() }, &Grant::default(), false))
+/// The zone tail with one Z2 line per read deny entry, one Z3a line per write deny entry (ADR-009) and two Z8 lines per
+/// folder above a protected path (v0.6.0).
+pub fn zone_tail(deny: usize, wdeny: usize, anc: usize) -> Result<String, ArgsError> {
+    tail_bounds(deny, wdeny, anc)?;
+    Ok(expand(ZONE_TAIL, Counts { deny, wdeny, anc, ..Counts::default() }, &Grant::default(), false))
+}
+
+/// ADR-012: the full-access tail with one Z2 line per full read deny entry, one Z3a line per full write deny entry and
+/// two Z8 lines per folder above a protected path (v0.6.0).
+pub fn zone_tail_full(deny: usize, wdeny: usize, anc: usize) -> Result<String, ArgsError> {
+    tail_bounds(deny, wdeny, anc)?;
+    Ok(expand(ZONE_TAIL_FULL, Counts { deny, wdeny, anc, ..Counts::default() }, &Grant::default(), false))
 }
 
 /// The tail for `grant`: the full tail for a full grant (ADR-012), else the zone tail. A full grant carries no other grant.
@@ -157,9 +173,9 @@ fn tail_for(n: Counts, grant: &Grant) -> Result<String, ArgsError> {
         if grant.read_home || grant.write.is_some() {
             return Err(ArgsError::new("V5", None, "a full grant carries no home read or write grant"));
         }
-        return zone_tail_full(n.deny, n.wdeny);
+        return zone_tail_full(n.deny, n.wdeny, n.anc);
     }
-    zone_tail(n.deny, n.wdeny)
+    zone_tail(n.deny, n.wdeny, n.anc)
 }
 
 /// The full text of profile `id`: PRELUDE + SECTION(id) + ROOT_ALLOWS + the tail (the full tail for a full grant).
@@ -221,7 +237,26 @@ pub struct ZoneLayout {
 impl ZoneLayout {
     /// The lengths of this layout's `<i>` lists.
     pub fn counts(&self) -> Counts {
-        Counts { extra_read: self.extra_read.len(), deny: self.read_deny.len(), wdeny: self.write_deny.len() }
+        Counts { extra_read: self.extra_read.len(), deny: self.read_deny.len(), wdeny: self.write_deny.len(), anc: self.ancestors().len() }
+    }
+
+    /// v0.6.0 (the `Z_ANC` dedup; REL-055 round 3): every folder above a protected path, up to `/`, once each, outer
+    /// to inner: the tails' Z8 pins each with one literal (`Z_ANC_<i>`) instead of one `path-ancestors` line per path,
+    /// which compiled to about 330 filters over 21 folders. The protected paths are ROOT_HOME, the service file,
+    /// INIT_HOME, `lineage/kernel.git`, `run/mark` and every read and write deny entry: the same set for both tails.
+    pub fn ancestors(&self) -> Vec<PathBuf> {
+        let i = &self.init_home;
+        let fixed = [self.root_home.clone(), self.root_svc.clone(), i.clone(), i.join("lineage/kernel.git"), self.marks_dir()];
+        let mut out: Vec<PathBuf> = Vec::new();
+        for p in fixed.iter().chain(&self.read_deny).chain(&self.write_deny) {
+            for a in p.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()) {
+                if !out.iter().any(|o| o == a) {
+                    out.push(a.to_path_buf());
+                }
+            }
+        }
+        out.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
+        out
     }
     pub fn marks_dir(&self) -> PathBuf {
         self.init_home.join("run/mark")
@@ -278,6 +313,9 @@ impl ZoneLayout {
         }
         for (n, p) in self.write_deny.iter().enumerate() {
             put(&format!("Z_WDENY_{n}"), p);
+        }
+        for (n, p) in self.ancestors().iter().enumerate() {
+            put(&format!("Z_ANC_{n}"), p);
         }
         put("Z_INIT_HOME", i);
         put("Z_RUN", &i.join("run"));
@@ -391,9 +429,9 @@ mod tests {
     #[test]
     fn composition_order_and_tail_last() {
         for id in ProfileId::ALL {
-            let t = render(id, Counts { deny: 3, wdeny: 2, ..Counts::default() }, &Grant::default()).unwrap();
+            let t = render(id, Counts { deny: 3, wdeny: 2, anc: 4, ..Counts::default() }, &Grant::default()).unwrap();
             assert!(t.starts_with("(version 1)\n"));
-            assert!(t.ends_with(&zone_tail(3, 2).unwrap()), "{id:?}: the zone tail must come last");
+            assert!(t.ends_with(&zone_tail(3, 2, 4).unwrap()), "{id:?}: the zone tail must come last");
             let p = t.find(section(id)).unwrap();
             let r = t.find("; ---- R. init-root instance allows").unwrap();
             let z = t.find("; ==== Z. init-root zone tail").unwrap();
@@ -403,8 +441,8 @@ mod tests {
 
     #[test]
     fn tail_is_deny_only() {
-        let full = zone_tail_full(5, 4).unwrap();
-        for line in ZONE_TAIL.lines().chain(zone_tail(5, 4).unwrap().lines()).chain(ZONE_TAIL_FULL.lines()).chain(full.lines()) {
+        let full = zone_tail_full(5, 4, 3).unwrap();
+        for line in ZONE_TAIL.lines().chain(zone_tail(5, 4, 3).unwrap().lines()).chain(ZONE_TAIL_FULL.lines()).chain(full.lines()) {
             let code = line.split(';').next().unwrap().trim_start();
             assert!(!code.starts_with("(allow"), "allow in the tail: {line}");
             assert!(!code.contains("define"), "define in the tail: {line}");
@@ -487,36 +525,60 @@ mod tests {
         }
     }
 
-    /// ADR-009 tail Z2 and Z3a: one deny line per entry (v0.5.5: and one for the folders above it), the comment only when
-    /// there is one; Z3 always names Z_WRITE; Z3b's git rule is fixed text.
+    /// ADR-009 tail Z2 and Z3a: one deny line per entry, the comment only when there is one; Z3 always names Z_WRITE;
+    /// Z3b's git rule is fixed text. v0.6.0 (the Z_ANC dedup): the folders above the protected paths are pinned by two Z8
+    /// lines per `Z_ANC` entry, and no tail line pins a path's ancestors any other way.
     #[test]
     fn tail_deny_lines() {
-        let t0 = zone_tail(0, 0).unwrap();
-        assert!(!t0.contains("Z_DENY") && !t0.contains("read deny entry") && !t0.contains("Z_WDENY") && !t0.contains("Z3a"));
+        let rules = |t: &str| t.lines().filter(|l| !l.starts_with(';')).count();
+        let t0 = zone_tail(0, 0, 0).unwrap();
+        assert!(!t0.contains("Z_DENY") && !t0.contains("read deny entry") && !t0.contains("Z_WDENY") && !t0.contains("Z3a") && !t0.contains("Z_ANC"));
         assert!(t0.contains("(subpath (param \"Z_WRITE\"))") && t0.contains("(regex #\"/\\.git/hooks(/|$)\")"));
-        let t2 = zone_tail(2, 3).unwrap();
-        assert_eq!(t2.lines().count(), t0.lines().count() + (3 + 2 * 3) + (3 + 3 * 3), "the groups' comments and three rules per entry");
-        assert!(t2.contains("(param \"Z_DENY_0\")") && t2.contains("(param \"Z_DENY_1\")") && !t2.contains("<i>"));
-        assert!(t2.contains("(param \"Z_WDENY_2\")"));
-        // v0.5.5: each entry's folders above it are pinned (file-write-unlink on its path-ancestors) and none is made a
-        // symlink, and lineage/kernel.git's are pinned (Z4); nothing else is
-        let pins: Vec<&str> = t2.lines().filter(|l| !l.starts_with(';') && l.contains("path-ancestors")).collect();
-        assert_eq!(pins.len(), 2 + 2 * (2 + 3), "{pins:?}");
+        let t2 = zone_tail(2, 3, 4).unwrap();
+        assert_eq!(rules(&t2), rules(&t0) + 2 + 3 + 2 * 4, "one rule per deny entry, two per folder above a protected path");
+        assert!(t2.contains("(param \"Z_DENY_1\")") && t2.contains("(param \"Z_WDENY_2\")") && t2.contains("(param \"Z_ANC_3\")") && !t2.contains("<i>"));
+        assert!(!t2.contains("path-ancestors"), "no per-path ancestor line is left in the tail");
+        let pins: Vec<&str> = t2.lines().filter(|l| !l.starts_with(';') && l.contains("Z_ANC")).collect();
+        assert_eq!(pins.len(), 2 * 4, "{pins:?}");
         assert!(pins.iter().all(|l| pinned(l)), "{pins:?}");
-        for p in ["Z_DENY_0", "Z_DENY_1", "Z_WDENY_0", "Z_WDENY_1", "Z_WDENY_2"] {
-            assert!(t2.contains(&format!("(deny file-write-unlink file-clone (path-ancestors (param \"{p}\")))")), "{p}");
-            assert!(t2.contains(&format!("(deny file-write-create (require-all (vnode-type SYMLINK) (path-ancestors (param \"{p}\"))))")), "{p}");
+        for i in 0..4 {
+            assert!(t2.contains(&format!("(deny file-write-unlink file-clone (literal (param \"Z_ANC_{i}\")))")), "{i}");
+            assert!(t2.contains(&format!("(deny file-write-create (require-all (vnode-type SYMLINK) (literal (param \"Z_ANC_{i}\"))))")), "{i}");
         }
-        // v0.5.6: and none of the folders above ROOT_HOME, the service file, INIT_HOME, lineage/kernel.git or run/mark is cloned
-        let fixed: Vec<&str> = t0.lines().filter(|l| !l.starts_with(';') && l.contains("path-ancestors")).collect();
-        assert_eq!(fixed.len(), 2, "{fixed:?}");
-        assert!(fixed.iter().all(|l| pinned(l)), "{fixed:?}");
-        for p in ["Z_ROOT_HOME", "Z_ROOT_SVC", "Z_INIT_HOME", "Z_KGIT", "Z_MARKS"] {
-            assert!(t0.contains(&format!("(path-ancestors (param \"{p}\"))")), "{p}");
-        }
-        let one = Counts { deny: 1, wdeny: 1, ..Counts::default() };
+        let one = Counts { deny: 1, wdeny: 1, anc: 1, ..Counts::default() };
         assert_eq!(expand(ZONE_TAIL, one, &Grant::default(), false).replace("_0\"", "_<i>\""), ZONE_TAIL);
-        assert!(zone_tail(MAX_DENY + 1, 0).is_err() && zone_tail(0, MAX_DENY + 1).is_err());
+        assert!(zone_tail(MAX_DENY + 1, 0, 0).is_err() && zone_tail(0, MAX_DENY + 1, 0).is_err() && zone_tail(0, 0, MAX_ANC + 1).is_err());
+    }
+
+    /// v0.6.0 (the Z_ANC dedup): the Root's `Z_ANC_<i>` are the folders above every protected path (ROOT_HOME, the service
+    /// file, INIT_HOME, lineage/kernel.git, run/mark, each deny entry), up to `/`, each once and outer to inner; the count
+    /// is the text's, and a composed profile pins no folder twice.
+    #[test]
+    fn ancestors_are_pinned_once_each() {
+        let l = layout();
+        let a = l.ancestors();
+        assert_eq!(a.iter().collect::<BTreeSet<_>>().len(), a.len(), "no folder twice: {a:?}");
+        assert!(a.windows(2).all(|w| w[0].components().count() <= w[1].components().count()), "outer to inner: {a:?}");
+        let fixed = [l.root_home.clone(), l.root_svc.clone(), l.init_home.clone(), l.init_home.join("lineage/kernel.git"), l.marks_dir()];
+        for p in fixed.iter().chain(&l.read_deny).chain(&l.write_deny) {
+            for up in p.ancestors().skip(1) {
+                assert!(a.iter().any(|x| x == up), "{} (above {}) is not pinned", up.display(), p.display());
+            }
+        }
+        let want: Vec<PathBuf> = ["/", "/h", "/h/.init", "/h/Library", "/h/.init/lineage", "/h/.init/run", "/h/Library/LaunchAgents"].iter().map(PathBuf::from).collect();
+        assert_eq!(a, want);
+        assert_eq!(l.counts().anc, a.len());
+        let mark = Path::new("/h/.init/run/mark/abc");
+        let body: BTreeMap<String, String> = kernel_params(ProfileId::Body).into_iter().map(|n| (n.to_owned(), "/h/.init/x".to_owned())).collect();
+        for g in [Grant::default(), Grant { full: true, ..Grant::default() }] {
+            let r = compose(ProfileId::Body, &body, &l, mark, &g).unwrap();
+            let vals: Vec<&String> = (0..a.len()).map(|i| &r.params[&format!("Z_ANC_{i}")]).collect();
+            assert_eq!(vals.iter().collect::<BTreeSet<_>>().len(), a.len(), "each Z_ANC value once");
+            assert!(!r.params.contains_key(&format!("Z_ANC_{}", a.len())));
+            let lines: Vec<&str> = r.text.lines().filter(|l| l.contains("Z_ANC")).filter(|l| !l.starts_with(';')).collect();
+            assert_eq!(lines.len(), 2 * a.len());
+            assert_eq!(lines.iter().collect::<BTreeSet<_>>().len(), lines.len(), "no duplicate ancestor line");
+        }
     }
 
     #[test]
@@ -565,22 +627,23 @@ mod tests {
     /// one line per entry; the full group is contiguous, the live body's alone, and never covers INIT_HOME.
     #[test]
     fn full_tail_and_group() {
-        let t0 = zone_tail_full(0, 0).unwrap();
+        let t0 = zone_tail_full(0, 0, 0).unwrap();
         for z in ["; Z1.", "; Z2.", "; Z4.", "; Z5.", "; Z7."] {
             assert!(t0.contains(z), "{z}");
         }
-        for gone in ["Z_WRITE", "Z_EGRESS_SOCK", "Z_HOME", ".git/hooks", "; Z3.", "; Z3b.", "; Z6.", "Z_DENY", "Z_WDENY"] {
+        for gone in ["Z_WRITE", "Z_EGRESS_SOCK", "Z_HOME", ".git/hooks", "; Z3.", "; Z3b.", "; Z6.", "Z_DENY", "Z_WDENY", "Z_ANC"] {
             assert!(!t0.contains(gone), "{gone} in the full tail");
         }
         assert!(t0.contains("(deny network-outbound (remote unix-socket (subpath (param \"Z_ROOT_HOME\"))))"));
-        let t = zone_tail_full(2, 3).unwrap();
-        assert_eq!(t.lines().count(), t0.lines().count() + (2 + 3 * 2) + (2 + 3 * 3), "two comment lines and three rules per entry");
-        assert!(t.contains("(param \"Z_DENY_1\")") && t.contains("(param \"Z_WDENY_2\")") && !t.contains("<i>"));
-        let one = Counts { deny: 1, wdeny: 1, ..Counts::default() };
+        let t = zone_tail_full(2, 3, 4).unwrap();
+        let rules = |t: &str| t.lines().filter(|l| !l.starts_with(';')).count();
+        assert_eq!(rules(&t), rules(&t0) + 2 + 3 + 2 * 4, "one rule per deny entry, two per folder above a protected path");
+        assert!(t.contains("(param \"Z_DENY_1\")") && t.contains("(param \"Z_WDENY_2\")") && t.contains("(param \"Z_ANC_3\")") && !t.contains("<i>"));
+        let one = Counts { deny: 1, wdeny: 1, anc: 1, ..Counts::default() };
         assert_eq!(expand(ZONE_TAIL_FULL, one, &Grant::default(), false).replace("_0\"", "_<i>\""), ZONE_TAIL_FULL);
         // the zone tail's Z1, Z2 (first lines), Z4, Z5 and Z7 rules are the full tail's, verbatim
         for rule in ZONE_TAIL.lines().filter(|l| !l.starts_with(';')) {
-            let shared = ["Z_ROOT_HOME", "Z_ROOT_SVC", "Z_DENY_", "Z_WDENY_", "Z_KERNEL", "Z_PUB", "Z_MARKS", "Z_KGIT", "Z_ZONE_MARK", "xpc-service", "same-sandbox", "(deny file-write* (literal (param \"Z_INIT_HOME\"))"];
+            let shared = ["Z_ROOT_HOME", "Z_ROOT_SVC", "Z_DENY_", "Z_WDENY_", "Z_ANC_", "Z_KERNEL", "Z_PUB", "Z_MARKS", "Z_KGIT", "Z_ZONE_MARK", "xpc-service", "same-sandbox", "(deny file-write* (literal (param \"Z_INIT_HOME\"))"];
             if shared.iter().any(|k| rule.contains(k)) && !rule.contains("Z_EGRESS_SOCK") && !rule.contains("require-not (require-any") {
                 assert!(ZONE_TAIL_FULL.contains(rule), "missing from the full tail: {rule}");
             }
@@ -594,31 +657,27 @@ mod tests {
         assert!(file.contains("(require-not (subpath (param \"Z_INIT_HOME\")))"), "{file}");
         let group = r.split_once("; ADR-012").unwrap().1;
         assert_eq!(group.lines().filter(|l| l.starts_with(';')).count(), 1, "the group's rules are contiguous: {group}");
-        let b = render(ProfileId::Body, Counts { deny: 2, wdeny: 3, ..Counts::default() }, &full).unwrap();
-        assert!(b.ends_with(&zone_tail_full(2, 3).unwrap()), "the full tail comes last");
+        let b = render(ProfileId::Body, Counts { deny: 2, wdeny: 3, anc: 4, ..Counts::default() }, &full).unwrap();
+        assert!(b.ends_with(&zone_tail_full(2, 3, 4).unwrap()), "the full tail comes last");
         assert!(!b.contains("; ==== Z. init-root zone tail (deny-only"), "never both tails");
     }
 
-    /// v0.5.5: a pin line is one of the two forms, and nothing wider: no folder above the path is unlinked (moved, removed,
-    /// swapped or replaced) or (v0.5.6) cloned, nor made a symlink.
+    /// v0.5.5: a pin line is one of the two forms, and nothing wider: no folder above a protected path is unlinked (moved,
+    /// removed, swapped or replaced) or (v0.5.6) cloned, nor made a symlink. v0.6.0: each names one `Z_ANC` literal.
     fn pinned(l: &str) -> bool {
-        let unlink = l.starts_with("(deny file-write-unlink file-clone (path-ancestors (param \"Z_") && l.ends_with("\")))");
-        let symlink = l.starts_with("(deny file-write-create (require-all (vnode-type SYMLINK) (path-ancestors (param \"Z_") && l.ends_with("\"))))");
+        let unlink = l.starts_with("(deny file-write-unlink file-clone (literal (param \"Z_ANC_") && l.ends_with("\")))");
+        let symlink = l.starts_with("(deny file-write-create (require-all (vnode-type SYMLINK) (literal (param \"Z_ANC_") && l.ends_with("\"))))");
         unlink || symlink
     }
 
-    /// v0.5.5 (REL-054 §7.5): Z8 pins the folders above every protected path of the full tail (ROOT_HOME, the service file,
-    /// INIT_HOME and each deny entry) with a file-write-unlink deny on its path-ancestors (v0.5.6: and file-clone), and with
-    /// nothing wider.
+    /// v0.5.5 (REL-054 §7.5): Z8 pins the folders above every protected path of the full tail (v0.5.6: against clones
+    /// too); v0.6.0: two lines per `Z_ANC` folder, and nothing wider.
     #[test]
     fn full_tail_pins_the_ancestors() {
-        let t = zone_tail_full(2, 3).unwrap();
-        let pins: Vec<&str> = t.lines().filter(|l| !l.starts_with(';') && l.contains("path-ancestors")).collect();
-        assert_eq!(pins.len(), 1 + 1 + 2 * (2 + 3), "{pins:?}");
+        let t = zone_tail_full(2, 3, 4).unwrap();
+        let pins: Vec<&str> = t.lines().filter(|l| !l.starts_with(';') && (l.contains("path-ancestors") || l.contains("Z_ANC"))).collect();
+        assert_eq!(pins.len(), 2 * 4, "{pins:?}");
         assert!(pins.iter().all(|l| pinned(l)), "{pins:?}");
-        for p in ["Z_ROOT_HOME", "Z_ROOT_SVC", "Z_INIT_HOME", "Z_KGIT", "Z_MARKS", "Z_DENY_0", "Z_DENY_1", "Z_WDENY_0", "Z_WDENY_1", "Z_WDENY_2"] {
-            assert!(t.contains(&format!("(path-ancestors (param \"{p}\"))")), "{p}");
-        }
     }
 
     /// ADR-012: a full grant's parameters are exactly what its text uses: Z_FULL = "/", no Z_WRITE, no Z_EGRESS_SOCK,

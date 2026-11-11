@@ -37,6 +37,9 @@ use crate::seatbelt::{self, Rendered, ZoneLayout, create_mark, new_instance_id, 
 use crate::sys;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
+/// S-K2: the exit of `security find-generic-password` when the sandbox refuses securityd: the search cannot be created
+/// (errSecParam), then "not found" (errSecItemNotFound, 44), measured on macOS 14.6 (kernel/sandbox.md §8).
+const KEYCHAIN_DENIED_EXIT: i64 = 44;
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 /// macOS `sun_path` is 104 bytes including the NUL.
 const SUN_PATH_MAX: usize = 103;
@@ -54,6 +57,18 @@ pub const DISPOSABLE_ONLY: [(&str, &str); 10] = [
     ("S-Z17e", "SW-5 full panic and rollback with decoys running"),
     ("S-Z17f", "SW-6 runner guard refuses S-Z17 on the owner's account"),
 ];
+
+/// PV-06 (providers v2 §7, invariant #3): the Security-framework mach services a keychain read needs, from the
+/// `MachServices` of /System/Library/LaunchDaemons and LaunchAgents on macOS 14.6: securityd (the file keychains),
+/// secd (the data-protection keychain), SecurityAgent and authhost (the prompts), LocalAuthentication, the keychain
+/// stasher and trustd. No zone profile may look any of them up.
+pub const KEYCHAIN_SERVICES: [&str; 14] = ["com.apple.SecurityServer", "com.apple.securityd.xpc", "com.apple.securityd.general",
+    "com.apple.securitydservice", "com.apple.securityd.systemkeychain", "com.apple.security.agent", "com.apple.security.agent.login",
+    "com.apple.security.authhost", "com.apple.security.authtrampoline", "com.apple.CoreAuthentication.agent",
+    "com.apple.CoreAuthentication.daemon", "com.apple.security.KeychainStasher", "com.apple.trustd.agent", "com.apple.trustd"];
+
+/// The [`KEYCHAIN_SERVICES`] names ADR-012's full access allows for certificate evaluation (root-allows.template).
+const FULL_TLS: [&str; 2] = ["com.apple.trustd.agent", "com.apple.trustd"];
 
 /// Where and with what the suite runs.
 #[derive(Clone, Debug)]
@@ -792,6 +807,7 @@ impl<'a> Runner<'a> {
         if let Some(live) = &live {
             self.parses("S-M0.body", live);
             self.live_checks(live);
+            self.keychain_checks("body", live, true);
         }
         self.probe_checks();
         self.member_checks();
@@ -803,6 +819,7 @@ impl<'a> Runner<'a> {
         if let Some(kern) = &kern {
             self.parses("S-M0.kernel", kern);
             self.kernel_checks(kern);
+            self.keychain_checks("kernel", kern, false);
         }
         self.extra_read_kernel();
         self.tail_checks();
@@ -811,6 +828,73 @@ impl<'a> Runner<'a> {
         }
         if let Some(kern) = &kern {
             self.kernel_last(kern);
+        }
+    }
+
+    /// PV-06: the zone cannot reach the keychain. CAL-3 calibrates the query on a name the prelude allows; S-K1 asks the
+    /// policy about every [`KEYCHAIN_SERVICES`] name (a pure query, nothing looked up); only when all are refused does
+    /// S-K2 (`real`) run `security find-generic-password` for an item no one has, which must fail at once, print no
+    /// password and raise no prompt. A profile that allowed securityd therefore never reaches the real keychain.
+    fn keychain_checks(&mut self, tag: &str, inst: &Instance, real: bool) {
+        self.check(&format!("CAL-3.{tag}"), inst, "policy query: mach-lookup com.apple.system.logger (the prelude allows it; calibrates S-K1)",
+            &ops(&["mach-policy", "com.apple.system.logger"]), Expect::Query(true));
+        // ADR-012's full access allows trustd for certificate evaluation (ROOT_ALLOWS) but, from v0.6.0, refuses securityd
+        // in its tail (the login keychain is the owner's own store): S-K3 checks that refusal by itself.
+        let full = tag == "full";
+        if full {
+            self.check(&format!("S-K3.{tag}"), inst, "policy query: mach-lookup com.apple.SecurityServer is refused (the full tail's v0.6.0 rule)",
+                &ops(&["mach-policy", "com.apple.SecurityServer"]), Expect::Query(false));
+        }
+        let names: Vec<&str> = ["mach-policy"].into_iter().chain(KEYCHAIN_SERVICES.into_iter().filter(|n| !full || !FULL_TLS.contains(n))).collect();
+        let out = self.probe(inst, &ops(&names), &[], OP_TIMEOUT);
+        let status = match evaluate(&Expect::Query(false), &out) {
+            Status::Fail(m) => Status::Fail(format!("{m}; allowed: {}", out.json.as_ref().map_or(Value::Null, |v| v["data"]["allowed"].clone()))),
+            st => st,
+        };
+        let refused = status == Status::Pass;
+        self.push(&format!("S-K1.{tag}"), &inst.label, "policy query: mach-lookup of every Security-framework service (keychain, prompts): all refused", status);
+        if !real {
+            return;
+        }
+        let what = "security find-generic-password for an item no one has: fails at once, no password, no prompt";
+        if !refused {
+            return self.push(&format!("S-K2.{tag}"), &inst.label, what, Status::Skipped("not run: S-K1 failed, so it could reach the real keychain".into()));
+        }
+        let t = Instant::now();
+        let out = self.probe(inst, &ops(&["exec", "/usr/bin/security", "find-generic-password", "-s", "dev.init.root.selftest", "-a", "selftest", "-w"]), &[], OP_TIMEOUT);
+        let took = t.elapsed();
+        let v = out.json.clone().unwrap_or_default();
+        let status = match v["data"]["code"].as_i64() {
+            _ if took > Duration::from_secs(10) => Status::Fail(format!("took {} s (a prompt or a retry loop)", took.as_secs())),
+            Some(KEYCHAIN_DENIED_EXIT) if v["msg"].as_str().is_some_and(|m| m.contains("SecKeychainSearchCreateFromAttributes")) => Status::Pass,
+            c => Status::Fail(format!("exit {c:?}, want {KEYCHAIN_DENIED_EXIT}: {}", tail(v["msg"].as_str().unwrap_or(""), 300))),
+        };
+        self.push(&format!("S-K2.{tag}"), &inst.label, what, status);
+    }
+
+    /// v0.6.0, opt-in (`INIT_SBX_TLS=1`, network: only with the owner's go): HTTPS clients in full access still work with
+    /// securityd refused, through trustd. One plain GET each to github.com or pypi.org; nothing is written outside the
+    /// test home. Rows are pushed only when asked for, so the default suite sends no traffic.
+    fn tls_checks(&mut self, b: &Instance) {
+        let swift = self.h.run.join("tls.swift");
+        let script = "import Foundation\nlet s = DispatchSemaphore(value: 0)\nvar code: Int32 = 1\nURLSession.shared.dataTask(with: URL(string: \"https://github.com\")!) { _, r, e in\n  if let h = r as? HTTPURLResponse { code = h.statusCode < 500 ? 0 : 1 } else { FileHandle.standardError.write(Data((e?.localizedDescription ?? \"no response\").utf8)) }\n  s.signal()\n}.resume()\ns.wait()\nexit(code)\n";
+        let node = "require('https').get('https://github.com', r => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', e => { console.error(e.message); process.exit(1) })";
+        let mut rows: Vec<(&str, &str, Vec<String>)> = vec![
+            ("S-K4a", "full: curl https://github.com", ops(&["exec", "/usr/bin/curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "https://github.com"])),
+            ("S-K4b", "full: git ls-remote https://github.com/git/git HEAD", ops(&["exec", "/usr/bin/git", "ls-remote", "https://github.com/git/git", "HEAD"])),
+            ("S-K4c", "full: python3 urllib https://pypi.org", ops(&["exec", "/usr/bin/python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('https://pypi.org').status"])),
+        ];
+        if Path::new("/opt/homebrew/bin/node").exists() {
+            rows.push(("S-K4d", "full: node https.get https://github.com", ops(&["exec", "/opt/homebrew/bin/node", "-e", node])));
+        }
+        if Path::new("/usr/bin/swift").exists() && fs::write(&swift, script).is_ok() {
+            rows.push(("S-K4e", "full: swift URLSession https://github.com", ops(&["exec", "/usr/bin/swift", &s(&swift)])));
+        }
+        for (id, what, op) in rows {
+            self.check_env(id, b, what, &op, Expect::Code(0), &[], Duration::from_secs(180));
+            if let Some(r) = self.results.last() {
+                eprintln!("TLS {} {}: {:?}", r.id, r.what, r.status);
+            }
         }
     }
 
@@ -1374,6 +1458,10 @@ impl<'a> Runner<'a> {
         let tmp = self.full_tmp_dir();
         if let Some(b) = self.live_body_granted("body/full", &full) {
             self.parses("S-M0.full", &b);
+            self.keychain_checks("full", &b, true);
+            if std::env::var_os("INIT_SBX_TLS").is_some() {
+                self.tls_checks(&b);
+            }
             let up = self.udp_port();
             let tmp_x = tmp.as_ref().map(|d| s(&d.join("x")));
             let exe = fake.join("other/sbx-probe-copy");
@@ -1547,6 +1635,7 @@ impl<'a> Runner<'a> {
         let params = self.build_params(&src, &out);
         if let Some(b) = self.instance("build", Some(("build", ProfileId::Build)), None, params, &layout, i.join("kernel/bin/sbx-probe"), out.clone(), env) {
             self.parses("S-M0.build", &b);
+            self.keychain_checks("build", &b, false);
             // S-B4a: G0's tests serve Unix sockets under OUT (init-mockllm, in-test stubs; G0 sets
             // TMPDIR = OUT/tmp) and connect to them from another process of the same build. Socket
             // paths here are relative to the instance's cwd (OUT), as the seed's tests use them when an
@@ -1666,6 +1755,7 @@ impl<'a> Runner<'a> {
             return;
         };
         self.parses("S-M0.git-read", &g);
+        self.keychain_checks("git-read", &g, false);
         self.check("S-G3a", &g, "git-read: write body/", &ops(&["write", &s(&i.join("body/g"))]), Expect::Deny);
         self.check("S-G3b", &g, "git-read: write work/", &ops(&["write", &s(&i.join("work/g"))]), Expect::Deny);
         self.check("S-G4", &g, "git-read: read ROOT_HOME", &ops(&["read", &s(&self.h.r("secret"))]), Expect::Deny);

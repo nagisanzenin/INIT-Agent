@@ -1,0 +1,4 @@
+    Checking k1c v0.1.0 (/x/k1c)
+error: could not compile `k1c` (lib) due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `k1c` (lib test) due to 2 previous errors

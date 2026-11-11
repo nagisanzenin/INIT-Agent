@@ -398,6 +398,13 @@ pub struct Supervisor {
     /// last live body spawn got.
     access: Option<spawnspec::Access>,
     spawned_access: Option<spawnspec::Access>,
+    /// Providers v2 §3.7: `[model]` as configured, the `model.json` bytes last acted on, a selection waiting for the
+    /// next spawn, and the model to go back to if a body exits 78 on a new selection before it is ready.
+    model_configured: config::ModelCfg,
+    model_seen: Option<Vec<u8>>,
+    model_next: Option<config::ModelCfg>,
+    model_trial: Option<config::ModelCfg>,
+    last_model_check: Instant,
 }
 
 fn rel(home: &Path, p: &str) -> PathBuf {
@@ -427,8 +434,36 @@ pub fn notice_text(kind: &str, d: &Value) -> String {
         // TUI's `DEPS_ESTIMATE` (v0.5.2's "usually 10-20 min" had no receipt): 907 s, 17 min 16 s and 21 min 13 s on
         // an M2 at load 10-23 or beside a release job (docs/guide.md "Time": MERGE-T2CACHE, user sessions v0.5.1-new
         // and v0.5.2-new).
+        // v0.6.0 (L5-1): not "once": until v0.6.0 every new extension missed the cache (L.md §3.3); the time is the
+        // gate's own estimate now (`gate_start.estimate`).
         "gate_deps" => {
-            return format!("[kernel] building the dependencies for {} (not cached yet): 15–21 min on a busy M2, once", sha12("sha"));
+            return format!("[kernel] building the dependencies for {} (not cached yet for this set of dependencies)", sha12("sha"));
+        }
+        // GATEWAIT (user session v0.6.0-new): a self-change's checks wait for the build slot before G0, and then begin.
+        // This text is what an older TUI shows (it does not know the kind); a newer one draws it on the gate panel.
+        "gate_wait" => {
+            let sha = sha12("sha");
+            if d["state"] == "done" {
+                let s = d["waited_ms"].as_u64().unwrap_or(0) / 1000;
+                return format!("[kernel] self-change {sha} waited {} min {} s for the build slot; its checks start now", s / 60, s % 60);
+            }
+            // REV-I I-N6: the start as a time of day (UTC), never "N min ago", so a replayed line stays true
+            let at = d["since"].as_str().and_then(crate::clock::parse_rfc3339).map(|t| crate::clock::format_ms(t)[11..16].to_string());
+            let at = at.map(|a| format!(" (since {a} UTC)")).unwrap_or_default();
+            let what = match (d["for"].as_str(), d["holder"].as_str()) {
+                (Some("deps_prewarm"), _) => "INIT's background dependency build",
+                (_, Some("quick")) => "a quick check",
+                (_, Some("promote")) => "another self-change's checks",
+                (_, Some("a3")) => "the self-edit probe of a change that went live",
+                (_, Some("screen")) => "the screening of an improvement proposal",
+                _ => "another check",
+            };
+            let then = match d["same_key"].as_bool() {
+                Some(true) => "; that build makes what it needs, and its checks start after it",
+                Some(false) => "; its checks start after it and build this change's own dependencies",
+                None => "; its checks start after it",
+            };
+            return format!("[kernel] self-change {sha} waits for the build slot, which {what} had when it began to wait{at}{then}");
         }
         // v0.5.4 (lane K, user session v0.5.4 A): a gate job the kernel's cold start marked `failed`, `kernel_restart`
         // ([`restart_event`]); before, nothing told the owner, so the TUI's panel counted on.
@@ -573,7 +608,21 @@ mod notice_tests {
         assert_eq!(notice_text("promoted", &json!({})), "[kernel] promoted");
         // v0.5.2 (R-TUI): the dependency build says what it is and how long it takes (v0.5.3: as measured)
         assert_eq!(notice_text("gate_deps", &json!({"gate_id": "j-1", "sha": "9aa7d39624ce0011"})),
-            "[kernel] building the dependencies for 9aa7d39624ce (not cached yet): 15–21 min on a busy M2, once");
+            "[kernel] building the dependencies for 9aa7d39624ce (not cached yet for this set of dependencies)");
+        // GATEWAIT: what an older TUI shows of a wait for the build slot; REV-I I-N6: the start as a time, the "same
+        // work" only when the keys match
+        let since = "2026-11-10T12:42:12.000Z";
+        let w = |x: Value| notice_text("gate_wait", &x);
+        assert_eq!(w(json!({"sha": "9aa7d39624ce0011", "state": "waiting", "for": "deps_prewarm", "first": true, "since": since, "same_key": true})),
+            "[kernel] self-change 9aa7d39624ce waits for the build slot, which INIT's background dependency build had when it began to wait (since 12:42 UTC); that build makes what it needs, and its checks start after it");
+        assert_eq!(w(json!({"sha": "9aa7d39624ce0011", "state": "waiting", "for": "deps_prewarm", "since": since, "same_key": false})),
+            "[kernel] self-change 9aa7d39624ce waits for the build slot, which INIT's background dependency build had when it began to wait (since 12:42 UTC); its checks start after it and build this change's own dependencies");
+        assert_eq!(w(json!({"sha": "9aa7d39624ce0011", "state": "waiting", "for": "slot", "holder": "quick", "since": since})),
+            "[kernel] self-change 9aa7d39624ce waits for the build slot, which a quick check had when it began to wait (since 12:42 UTC); its checks start after it");
+        assert_eq!(w(json!({"sha": "9aa7d39624ce0011", "state": "waiting", "for": "slot"})),
+            "[kernel] self-change 9aa7d39624ce waits for the build slot, which another check had when it began to wait; its checks start after it");
+        assert_eq!(w(json!({"sha": "9aa7d39624ce0011", "state": "done", "for": "deps_prewarm", "waited_ms": 1_854_000})),
+            "[kernel] self-change 9aa7d39624ce waited 30 min 54 s for the build slot; its checks start now");
     }
 
     /// The body's stage notice as `kernel_gate::record::stage_notice` builds it.
@@ -723,7 +772,7 @@ impl Supervisor {
             crate::klog::log("kstate", &format!("restore refused: {e}"));
             return Err(70);
         }
-        let cfg = match config::load(&home.join("kernel/config.toml")) {
+        let mut cfg = match config::load(&home.join("kernel/config.toml")) {
             Ok(c) => c,
             Err(errs) => {
                 for e in &errs {
@@ -732,6 +781,18 @@ impl Supervisor {
                 return Err(init_proto::root_link::kernel_exit::CONFIG); // 78 before ready
             }
         };
+        config::apply_root_model(&mut cfg, boot.model.as_ref()); // v0.6.0: the effort the Root runs over an ignored line
+        // Providers v2 §3.7: the owner-selected default (`INIT_HOME/root/model.json`) over `[model]`.
+        let model_configured = cfg.model.clone();
+        let model_seen = config::read_model_json(&home);
+        let mut model_trial = None;
+        if let Some(sel) = model_seen.as_deref().and_then(config::Selected::parse) {
+            let m = sel.apply(&model_configured);
+            if m != cfg.model {
+                crate::klog::log("supervise", &format!("model.json selects {}/{} over [model] {}/{}", m.provider, m.id, cfg.model.provider, cfg.model.id));
+                model_trial = Some(std::mem::replace(&mut cfg.model, m));
+            }
+        }
         let hb = Arc::new(Mutex::new(HbShared::default()));
         start_hb_thread(link.clone(), hb.clone(), Duration::from_secs(boot.limits.hb_interval_s.max(1)));
 
@@ -757,6 +818,7 @@ impl Supervisor {
             return Err(init_proto::root_link::kernel_exit::CONFIG);
         }
         proxy.set_level(boot.ladder.level);
+        proxy.set_default_model(&cfg.model.provider, &cfg.model.id);
 
         // Step 2: layout (K-F5) and INIT_HOME length.
         let mut halt: Option<HaltReason> = None;
@@ -792,7 +854,7 @@ impl Supervisor {
 
         // Versions: lkg.json, else the Root's tuple.
         let tb = &boot.boot.tuple_body;
-        let lkg_sha = lkg.as_ref().map(|l| l.sha.clone()).unwrap_or_else(|| tb.sha.clone());
+        let mut lkg_sha = lkg.as_ref().map(|l| l.sha.clone()).unwrap_or_else(|| tb.sha.clone());
         let mut current = sup.as_ref().map(|s| Ver { sha: s.current.sha.clone(), provisional: s.current.provisional }).unwrap_or(Ver { sha: lkg_sha.clone(), provisional: false });
         let lineage = crate::lineage::for_home(&home, &cfg);
         let bin = home.join("bin");
@@ -832,6 +894,9 @@ impl Supervisor {
                             ext_set: tb.ext.set.clone(),
                         };
                         let _ = fsx::write_json(&rel(&home, pf::paths::LKG), &l);
+                        // v0.6.0 (user session v0.5.6-new: after /panic and /resume `/status` said "lkg 748f7cafcf3c", the
+                        // dropped change, while lkg.json named the tuple's body): the machine's LKG is the one just written
+                        lkg_sha = tb.sha.clone();
                         boot_reason = BootReason::Rollback;
                     }
                     for d in done {
@@ -964,6 +1029,11 @@ impl Supervisor {
             _lock: lock,
             access: access0,
             spawned_access: None,
+            model_configured,
+            model_seen,
+            model_next: None,
+            model_trial,
+            last_model_check: Instant::now(),
         };
         s.refresh_ledger();
         for (c, msg) in alerts {
@@ -1030,6 +1100,7 @@ impl Supervisor {
                         if let Some(b) = self.bodies.get_mut(&inst) {
                             b.ready_at = Some(Instant::now());
                         }
+                        self.model_trial = None; // a body is ready on the selected model
                         let acts = self.m.on(Ev::Ready { inst }, now);
                         self.exec(acts);
                     }
@@ -1038,6 +1109,10 @@ impl Supervisor {
         }
         let acts = self.m.on(Ev::Tick, now);
         self.exec(acts);
+        if self.last_model_check.elapsed() >= Duration::from_secs(1) {
+            self.last_model_check = Instant::now();
+            self.model_check(now);
+        }
         // Heartbeats: 1 s, only for the primary outside a handoff (§3.5).
         if self.last_hb_check.elapsed() >= Duration::from_secs(1) {
             self.last_hb_check = Instant::now();
@@ -1345,6 +1420,16 @@ impl Supervisor {
     /// An instance's `exited` event: the machine's exit rows, then the body's pipes.
     fn on_exited(&mut self, x: ExitedData, now: Now) {
         let tail = self.bodies.get(&x.instance).map(|b| b.io.stderr_tail()).unwrap_or_default();
+        // Providers v2 §3.7: a body that exits 78 before it is ready on a newly selected model goes back to the
+        // previous model (the machine restarts it after its back-off); the same `model.json` is not tried again.
+        if x.code == Some(init_proto::root_link::kernel_exit::CONFIG)
+            && self.bodies.get(&x.instance).is_some_and(|b| b.ready_at.is_none())
+            && let Some(prev) = self.model_trial.take()
+        {
+            let bad = std::mem::replace(&mut self.cfg.model, prev);
+            let msg = format!("the body could not boot {}/{} (exit 78); the default stays {}/{}", bad.provider, bad.id, self.cfg.model.provider, self.cfg.model.id);
+            self.alert("model_rejected", &msg);
+        }
         let disk_low = x.code != Some(0) && self.free_bytes() < self.cfg.supervise.min_free_run_bytes;
         let acts = self.m.on(Ev::Exited { inst: x.instance.clone(), code: x.code, signal: x.signal, disk_low, stderr_tail: tail.clone() }, now);
         if let Some(b) = self.bodies.remove(&x.instance) {
@@ -1638,8 +1723,10 @@ impl Supervisor {
                 // The live scope follows the relay target: a handoff's B takes it at commit.
                 if self.m.handoff.as_ref().is_none_or(|h| h.new_tag != Some(tag)) {
                     let label = crate::proxyctl::ProxyLabel { sha: boot.sha.clone(), boot_reason: boot.reason.clone(), model: self.cfg.model.id.clone(), level: self.level };
+                    self.proxy.set_default_model(&self.cfg.model.provider, &self.cfg.model.id);
                     self.proxy.set_label("live", &label);
                     self.proxy.set_body("live", &id);
+                    self.proxy.set_body_pid("live", Some(sp.pid));
                 }
                 self.bodies.insert(
                     id.clone(),
@@ -1975,10 +2062,37 @@ impl Supervisor {
         }
     }
 
+    /// Providers v2 §3.7: a changed `INIT_HOME/root/model.json` restarts the live body at its next idle point on the
+    /// selected model (`boot.json.cause.kind = "model_change"`, the ADR-009 restart); a removed file goes back to
+    /// `[model]`. A file that does not parse is ignored.
+    fn model_check(&mut self, now: Now) {
+        let bytes = config::read_model_json(&self.home);
+        if bytes == self.model_seen {
+            return;
+        }
+        self.model_seen = bytes.clone();
+        let want = match bytes.as_deref().map(config::Selected::parse) {
+            Some(Some(sel)) => sel.apply(&self.model_configured),
+            Some(None) => return,
+            None => self.model_configured.clone(),
+        };
+        if want == *self.model_next.as_ref().unwrap_or(&self.cfg.model) {
+            return;
+        }
+        crate::klog::log("supervise", &format!("model.json: {}/{} from the next boot", want.provider, want.id));
+        self.model_next = Some(want);
+        if self.m.primary.is_some() {
+            let acts = self.m.on(Ev::Restart { cause: "model_change".into() }, now);
+            self.exec(acts);
+        }
+    }
+
     fn relabel_live(&self, sha: &str, boot_reason: &str) {
         if let Some(p) = &self.m.primary {
+            self.proxy.set_default_model(&self.cfg.model.provider, &self.cfg.model.id);
             self.proxy.set_label("live", &crate::proxyctl::ProxyLabel { sha: sha.into(), boot_reason: boot_reason.into(), model: self.cfg.model.id.clone(), level: self.level });
             self.proxy.set_body("live", &p.id);
+            self.proxy.set_body_pid("live", self.bodies.get(&p.id).map(|b| b.pid));
         }
     }
 
@@ -2176,6 +2290,9 @@ impl Supervisor {
     }
 
     fn spawn(&mut self, plan: SpawnPlan) {
+        if let Some(m) = self.model_next.take() {
+            self.model_trial = Some(std::mem::replace(&mut self.cfg.model, m));
+        }
         self.boot_seq += 1;
         let boot_id = crate::sys::random_hex(8);
         let session = crate::layout::read_session(&self.home).unwrap_or_else(crate::layout::new_session_id);
@@ -2189,7 +2306,7 @@ impl Supervisor {
             InitMode::Safe => "safe",
         };
         let reason = serde_json::to_value(plan.reason).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-        let test_vars = spawnspec::own_test_vars();
+        let test_vars = spawnspec::test_vars(&self.cfg);
         let run_dir = self.home.join("run");
         let env = spawnspec::body_env(&spawnspec::BodyEnv {
             root: &self.home,

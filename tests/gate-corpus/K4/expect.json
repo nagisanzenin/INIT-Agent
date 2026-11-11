@@ -1,0 +1,7 @@
+{
+ "code": "gate.build.failed",
+ "kind": "patch",
+ "refresh_self_json": false,
+ "stage": "build",
+ "verdict": "reject"
+}

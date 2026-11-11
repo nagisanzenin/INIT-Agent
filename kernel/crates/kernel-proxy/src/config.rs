@@ -6,6 +6,7 @@
 
 use crate::money::{parse_decimal_e6, price_pusd_per_token, ratio_to_permille, usd_to_musd};
 use crate::routes::{Preset, Route};
+use crate::view::View;
 use crate::tap::Family;
 use crate::time::parse_offset;
 pub use crate::trace::TracesCfg;
@@ -266,6 +267,29 @@ pub struct Prices {
     pub output: u64,
 }
 
+impl Prices {
+    /// The dearer of two blocks, class by class.
+    pub fn max_each(&self, o: &Prices) -> Prices {
+        Prices {
+            input: self.input.max(o.input),
+            cache_read: self.cache_read.max(o.cache_read),
+            cache_write: self.cache_write.max(o.cache_write),
+            cache_write_1h: self.cache_write_1h.max(o.cache_write_1h),
+            output: self.output.max(o.output),
+        }
+    }
+}
+
+/// A dated price change from the Root's view: in force from `until_ms`; between `from_ms` and `until_ms` (the
+/// change's date from its first instant on Earth to its last) the dearer of both is measured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriceChange {
+    pub from_ms: u64,
+    pub until_ms: u64,
+    pub prices: BTreeMap<String, Prices>,
+    pub tiers: Vec<(u64, BTreeMap<String, Prices>)>,
+}
+
 /// One priced model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelTable {
@@ -274,6 +298,96 @@ pub struct ModelTable {
     pub tiers: Vec<(u64, BTreeMap<String, Prices>)>,
     pub reserve_output_tokens: u64,
     pub reference_window: String,
+    /// Providers v2 (rows from the Root's view): tiers measure uncached prompt tokens only.
+    pub tier_uncached: bool,
+    /// The row's own multipliers (`None`: the provider's `multipliers`); a value the Root refuses is absent.
+    pub multipliers: Option<BTreeMap<String, u64>>,
+    /// The provider's account fee as a factor in ppm (1_000_000 = none).
+    pub fee_ppm: u64,
+    /// The row's own schedule (`Some(None)`: one window, `standard`); `None`: the provider's.
+    pub schedule: Option<Option<Schedule>>,
+    /// Dated changes, by date.
+    pub changes: Vec<PriceChange>,
+    /// `billing = "plan"`: only the body process itself may use it (lane AUTH §5.3).
+    pub plan: bool,
+    /// For a plan or local row, the row its `shadow_price` names: it measures `cost_ref`.
+    pub shadow: Option<Box<ModelTable>>,
+    /// The row comes from the Root's view (not from `config.toml`); `catalog_priced`: the catalog prices it (not the
+    /// charter's owner prices).
+    pub from_view: bool,
+    pub catalog_priced: bool,
+}
+
+impl Default for ModelTable {
+    fn default() -> Self {
+        ModelTable {
+            prices: BTreeMap::new(),
+            tiers: Vec::new(),
+            reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
+            reference_window: "standard".into(),
+            tier_uncached: false,
+            multipliers: None,
+            fee_ppm: 1_000_000,
+            schedule: None,
+            changes: Vec::new(),
+            plan: false,
+            shadow: None,
+            from_view: false,
+            catalog_priced: false,
+        }
+    }
+}
+
+impl ModelTable {
+    /// The table in force at `ms`: the dated changes applied (a request keeps the table it was admitted with).
+    pub fn at(&self, ms: u64) -> ModelTable {
+        let mut t = self.clone();
+        t.changes = Vec::new();
+        for c in &self.changes {
+            if ms >= c.until_ms {
+                t.prices = c.prices.clone();
+                if !c.tiers.is_empty() {
+                    t.tiers = c.tiers.clone();
+                }
+            } else if ms >= c.from_ms {
+                for (w, p) in &c.prices {
+                    let e = t.prices.entry(w.clone()).or_insert(*p);
+                    *e = e.max_each(p);
+                }
+                let same = t.tiers.len() == c.tiers.len() && t.tiers.iter().zip(&c.tiers).all(|(a, b)| a.0 == b.0);
+                if same {
+                    for ((_, a), (_, b)) in t.tiers.iter_mut().zip(&c.tiers) {
+                        for (w, p) in b {
+                            let e = a.entry(w.clone()).or_insert(*p);
+                            *e = e.max_each(p);
+                        }
+                    }
+                } else if !c.tiers.is_empty() {
+                    t.tiers = c.tiers.clone();
+                }
+            }
+        }
+        t
+    }
+
+    /// Whether a `config.toml` table measures like a catalog row (the config-differs warning): every window and
+    /// tier the same, in the classes the config prices (a write class it leaves at 0 is one the catalog carries at
+    /// the input price, for a provider without separate writes).
+    pub fn measures_like(&self, catalog: &ModelTable) -> bool {
+        let block = |c: &Prices, v: &Prices| {
+            c.input == v.input
+                && c.cache_read == v.cache_read
+                && c.output == v.output
+                && (c.cache_write == 0 || c.cache_write == v.cache_write)
+                && (c.cache_write_1h == 0 || c.cache_write_1h == v.cache_write_1h)
+        };
+        let windows = |c: &BTreeMap<String, Prices>, v: &BTreeMap<String, Prices>| {
+            c.len() == v.len() && c.iter().all(|(w, p)| v.get(w).is_some_and(|q| block(p, q)))
+        };
+        windows(&self.prices, &catalog.prices)
+            && self.tiers.len() == catalog.tiers.len()
+            && self.tiers.iter().zip(&catalog.tiers).all(|(a, b)| a.0 == b.0 && windows(&a.1, &b.1))
+    }
 }
 
 /// A parsed time-of-day window.
@@ -294,13 +408,20 @@ pub struct Schedule {
     pub windows: Vec<Window>,
     pub dates_offset_min: i64,
     pub default_dates: BTreeSet<String>,
+    /// The window on `default_dates` (the schedule's default for `config.toml`; the view's `holiday_window`).
+    pub holiday_window: String,
 }
 
 /// A configured provider, compiled.
 #[derive(Clone, Debug)]
 pub struct Provider {
     pub id: String,
-    pub preset: Preset,
+    /// The built-in table this provider is named after (`None`: a provider only the Root's view describes).
+    pub preset: Option<Preset>,
+    /// `none`-family routes answer errors in Anthropic's shape (§4.2).
+    pub anthropic_shaped: bool,
+    /// The view's provider `kind = "plan"`: every route is the plan's (lane AUTH §5.3).
+    pub plan: bool,
     pub enabled: bool,
     pub routes: Vec<Route>,
     /// `"service_tier:flex"` → multiplier × 10⁶.
@@ -331,6 +452,10 @@ pub struct Compiled {
     pub budgets: SoftBudgets,
     pub soft_day_fraction_permille: u32,
     pub providers: BTreeMap<String, Provider>,
+    /// The Root's view this table was compiled with (`catalog_version`), if any.
+    pub catalog_version: Option<String>,
+    /// What compiling against the view dropped or found different, for one alert (not errors).
+    pub notes: Vec<String>,
 }
 
 /// Fallback output reservation when a model gives neither `reserve_output_tokens` nor `max_output`
@@ -347,7 +472,7 @@ fn valid_provider_id(id: &str) -> bool {
         && id != "_init"
 }
 
-fn parse_days(s: &str) -> Option<u8> {
+pub(crate) fn parse_days(s: &str) -> Option<u8> {
     const NAMES: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
     let idx = |n: &str| NAMES.iter().position(|x| *x == n);
     let mut mask = 0u8;
@@ -368,7 +493,7 @@ fn parse_days(s: &str) -> Option<u8> {
     (mask != 0).then_some(mask)
 }
 
-fn parse_hhmm(s: &str) -> Option<u32> {
+pub(crate) fn parse_hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.split_once(':')?;
     if h.len() != 2 || m.len() != 2 {
         return None;
@@ -409,7 +534,16 @@ impl ProxyConfig {
     /// Validate and compile (config.md §3.2 rules 2–5, 9, 11 and the `[budget]` warnings of rule 6,
     /// which are returned as errors only when they make the proxy unusable). All errors at once.
     pub fn compile(&self) -> Result<Compiled, Vec<String>> {
+        self.compile_with(None, None)
+    }
+
+    /// [`ProxyConfig::compile`] against the Root's published view (providers v2 §3.6, §4.8): a provider the view
+    /// lists, and that `config.toml` does not tie to a preset, takes the view's routes (`routes` here may only
+    /// narrow them); a model without a `config.toml` row is measured with the view's prices. `default` is the
+    /// running body's model (`model.json` over `[model]`), used when it is priced.
+    pub fn compile_with(&self, view: Option<&View>, default: Option<(&str, &str)>) -> Result<Compiled, Vec<String>> {
         let mut errs = Vec::new();
+        let mut notes = Vec::new();
         if let Some(d) = &self.model.descriptor
             && let Err(message) = d.validate()
         {
@@ -430,29 +564,38 @@ impl ProxyConfig {
                 ));
             }
             let selected_api = (id == &self.model.provider).then_some(self.model.descriptor.as_ref()).flatten().map(|d| d.api.as_str());
+            // A provider the view lists takes its routes, unless `preset` names a table (a custom or legacy entry).
+            let vp = view.filter(|_| p.preset.is_none() && selected_api.is_none()).and_then(|v| v.provider(id));
             let preset_name = p.preset.clone().unwrap_or_else(|| match selected_api {
                 Some("chat_completions") => "deepseek".into(),
                 Some("messages") => "anthropic".into(),
                 Some("responses") => "openai".into(),
                 _ => id.clone(),
             });
-            let Some(preset) = Preset::parse(&preset_name) else {
+            let preset = Preset::parse(&preset_name);
+            if preset.is_none() && vp.is_none() {
                 errs.push(format!(
                     "{key}.preset: unknown preset {preset_name:?} (deepseek, anthropic, openai)"
                 ));
                 continue;
-            };
+            }
             if p.websocket {
                 errs.push(format!(
                     "{key}.websocket: true is not allowed until root/egress.md forwards WebSocket upgrades (kernel/proxy.md §3.15)"
                 ));
             }
-            let mut routes = preset.routes();
+            let mut routes = match (vp, preset) {
+                (Some(vp), _) => view.map(|v| v.routes(vp, &mut notes)).unwrap_or_default(),
+                (None, Some(preset)) => preset.routes(),
+                (None, None) => Vec::new(),
+            };
             // The body emits the canonical Chat path, even when the owner chooses an
             // OpenAI preset. Root must independently authorize this exact route.
             if selected_api == Some("chat_completions") && !routes.iter().any(|r| r.method == "POST" && r.path == "chat/completions") {
-                routes.push(Route { method: "POST".into(), path: "chat/completions".into(), family: Family::OpenAiChat, metered: true });
+                routes.push(Route { method: "POST".into(), path: "chat/completions".into(), family: Family::OpenAiChat, metered: true, query: None });
             }
+            // With the view, `routes` narrows its table: only the listed view routes stay (§4.8).
+            let mut keep: Option<BTreeSet<(String, String)>> = (vp.is_some() && !p.routes.is_empty()).then(BTreeSet::new);
             for (i, r) in p.routes.iter().enumerate() {
                 let rk = format!("{key}.routes[{i}]");
                 let Some(family) = Family::parse(&r.family) else {
@@ -469,13 +612,24 @@ impl ProxyConfig {
                     errs.push(format!("{rk}.path: invalid path {:?}", r.path));
                     continue;
                 }
+                if let Some(k) = keep.as_mut() {
+                    if !routes.iter().any(|x| x.method == method && x.path == path) {
+                        notes.push(format!("{rk}: {method} {path} is not a route of {id} in the Root's catalog view; dropped"));
+                    }
+                    k.insert((method, path));
+                    continue;
+                }
                 routes.retain(|x| !(x.method == method && x.path == path));
                 routes.push(Route {
                     method,
                     path,
                     family,
                     metered: r.metered,
+                    query: None,
                 });
+            }
+            if let Some(k) = keep {
+                routes.retain(|x| k.contains(&(x.method.clone(), x.path.clone())));
             }
             let mut multipliers = BTreeMap::new();
             for (k, v) in &p.multipliers {
@@ -530,6 +684,7 @@ impl ProxyConfig {
                     windows,
                     dates_offset_min,
                     default_dates: s.default_dates.iter().cloned().collect(),
+                    holiday_window: s.default.clone(),
                 })
             });
             let selectable: BTreeSet<String> = match &schedule {
@@ -579,18 +734,33 @@ impl ProxyConfig {
                     tiers.push((t.above_input_tokens, tp));
                 }
                 tiers.sort_by_key(|t| t.0);
-                models.insert(
-                    mid.clone(),
-                    ModelTable {
-                        prices,
-                        tiers,
-                        reserve_output_tokens: m
-                            .reserve_output_tokens
-                            .or(m.max_output)
-                            .unwrap_or(DEFAULT_RESERVE_OUTPUT_TOKENS),
-                        reference_window,
-                    },
-                );
+                let table = ModelTable {
+                    prices,
+                    tiers,
+                    reserve_output_tokens: m
+                        .reserve_output_tokens
+                        .or(m.max_output)
+                        .unwrap_or(DEFAULT_RESERVE_OUTPUT_TOKENS),
+                    reference_window,
+                    ..ModelTable::default()
+                };
+                // Q-EG5 (kernel/proxy.md §9): a measurement price that differs from the catalog's is said once.
+                if let Some(vt) = view.and_then(|v| v.model(&format!("{id}/{mid}")).and_then(|m| v.table(m))).filter(|t| t.catalog_priced)
+                    && !table.measures_like(&vt)
+                {
+                    notes.push(format!("{mk}: measured with config.toml's prices, which differ from the catalog's (the Root bills the catalog's)"));
+                }
+                models.insert(mid.clone(), table);
+            }
+            // The view's rows of this provider that config.toml does not price.
+            if let (Some(v), Some(vp)) = (view, vp) {
+                for m in v.models.iter().filter(|m| m.provider == vp.id) {
+                    if !models.contains_key(&m.model)
+                        && let Some(t) = v.table(m)
+                    {
+                        models.insert(m.model.clone(), t);
+                    }
+                }
             }
             if models.is_empty() && routes.iter().any(|r| r.metered) && p.enabled {
                 errs.push(format!(
@@ -601,6 +771,8 @@ impl ProxyConfig {
                 id.clone(),
                 Provider {
                     id: id.clone(),
+                    anthropic_shaped: anthropic_shaped(preset, &routes),
+                    plan: vp.is_some_and(|vp| vp.kind == "plan"),
                     preset,
                     enabled: p.enabled,
                     routes,
@@ -610,15 +782,55 @@ impl ProxyConfig {
                 },
             );
         }
+        // Providers only the view describes (charter schema 2: `config.toml` needs no block for them).
+        if let Some(v) = view {
+            for vp in &v.providers {
+                if self.providers.contains_key(&vp.id) || !valid_provider_id(&vp.id) || vp.id == "mock" {
+                    continue;
+                }
+                let routes = v.routes(vp, &mut notes);
+                let models: BTreeMap<String, ModelTable> = v
+                    .models
+                    .iter()
+                    .filter(|m| m.provider == vp.id)
+                    .filter_map(|m| Some((m.model.clone(), v.table(m)?)))
+                    .collect();
+                let preset = Preset::parse(&vp.id);
+                providers.insert(
+                    vp.id.clone(),
+                    Provider {
+                        id: vp.id.clone(),
+                        anthropic_shaped: anthropic_shaped(preset, &routes),
+                        plan: vp.kind == "plan",
+                        preset,
+                        enabled: true,
+                        routes,
+                        multipliers: BTreeMap::new(),
+                        schedule: None,
+                        models,
+                    },
+                );
+            }
+        }
+        // The running body's model, when it is priced; else `[model]`.
+        let priced = |p: &str, m: &str| providers.get(p).is_some_and(|x: &Provider| x.models.contains_key(m));
+        let (default_provider, default_model) = match default {
+            Some((p, m)) if priced(p, m) => (p.to_string(), m.to_string()),
+            Some((p, m)) if (p, m) != (self.model.provider.as_str(), self.model.id.as_str()) => {
+                notes.push(format!("the running model {p}/{m} is not priced in the kernel; its default stays {}/{}", self.model.provider, self.model.id));
+                (self.model.provider.clone(), self.model.id.clone())
+            }
+            _ => (self.model.provider.clone(), self.model.id.clone()),
+        };
         // Rule 2.
-        match providers.get(&self.model.provider) {
+        match providers.get(&default_provider) {
             None => errs.push(format!(
                 "model.provider: {:?} is not a configured provider",
-                self.model.provider
+                default_provider
             )),
-            Some(p) if !p.models.contains_key(&self.model.id) => errs.push(format!(
+            Some(p) if !p.models.contains_key(&default_model) => errs.push(format!(
                 "model.id: {:?} has no prices under providers.{}.models",
-                self.model.id, p.id
+                default_model, p.id
             )),
             _ => {}
         }
@@ -672,8 +884,8 @@ impl ProxyConfig {
         }
         Ok(Compiled {
             raw: self.clone(),
-            default_provider: self.model.provider.clone(),
-            default_model: self.model.id.clone(),
+            default_provider,
+            default_model,
             routable,
             budgets: SoftBudgets {
                 day_musd,
@@ -686,8 +898,17 @@ impl ProxyConfig {
             },
             soft_day_fraction_permille,
             providers,
+            catalog_version: view.map(|v| v.catalog_version.clone()),
+            notes,
         })
     }
+}
+
+/// Errors on a `none`-family route take Anthropic's shape for an Anthropic provider (§4.2): the preset, or a
+/// provider whose metered routes are all Messages.
+fn anthropic_shaped(preset: Option<Preset>, routes: &[Route]) -> bool {
+    preset.is_some_and(Preset::anthropic_shaped)
+        || (routes.iter().any(|r| r.metered) && routes.iter().filter(|r| r.metered).all(|r| r.family == Family::Anthropic))
 }
 
 impl Compiled {

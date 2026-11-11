@@ -77,9 +77,12 @@ def http(sock, method, path, body=None, headers=None, timeout=300.0, host="proxy
 
 
 def ceilings(rh):
+    """The Root's money block, `init-root egress stats` over its owner socket (the egress socket serves only the
+    kernel the Root started), or None."""
     try:
-        st, _, b = http(os.path.join(rh, "run/egress.sock"), "GET", "/_root/ceilings", timeout=5, host="root")
-        return json.loads(b) if st == 200 else None
+        o = subprocess.run([os.path.join(rh, "bin/init-root"), "egress", "stats"], capture_output=True, timeout=5,
+                           env={"HOME": "/nonexistent", "INIT_ROOT_HOME": rh, "PATH": "/usr/bin:/bin"})
+        return json.loads(o.stdout) if o.returncode == 0 else None
     except Exception:
         return None
 

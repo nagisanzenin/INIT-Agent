@@ -3,22 +3,38 @@
 //! and token calibration (§3.14).
 
 use crate::log::{K0_PPM, tokens_for_bytes};
+use crate::model::EditRule;
+use crate::provider::dialect::{self, Dialect};
 
-/// Wire format of a request (body/provider.md `Api`; kernel/proxy.md route family).
+/// Wire format of a request (body/provider.md `Api`; kernel/proxy.md route family). A variant comes
+/// with its codec (providers-v2 §3.3.1: Gemini generateContent with PV-13; Interactions and Converse
+/// are not built). An api string this body does not know is
+/// "another api" everywhere: its log blocks are dropped on replay, never a parse error, and a catalog
+/// model that offers only such apis is refused at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Api {
     ChatCompletions,
     Messages,
     Responses,
+    GeminiGenerate,
 }
 
 impl Api {
+    pub const ALL: [Api; 4] = [Api::ChatCompletions, Api::Messages, Api::Responses, Api::GeminiGenerate];
+
+    /// The log and catalog string.
     pub fn as_str(self) -> &'static str {
         match self {
             Api::ChatCompletions => "chat_completions",
             Api::Messages => "messages",
             Api::Responses => "responses",
+            Api::GeminiGenerate => "gemini_generate",
         }
+    }
+
+    /// None for an api this body does not implement.
+    pub fn parse(s: &str) -> Option<Api> {
+        Api::ALL.into_iter().find(|a| a.as_str() == s)
     }
 }
 
@@ -73,15 +89,23 @@ pub struct Target {
     /// Proxy provider id: `deepseek` | `anthropic` | `openai` | `mock`.
     pub provider: String,
     pub api: Api,
+    /// The model's dialect of `api` (providers-v2 §3.3.1): what the renderer sends to this server.
+    pub dialect: Dialect,
+    /// How history may be edited at an epoch (providers-v2 §3.3.12).
+    pub edit_rule: EditRule,
     /// Model id as sent.
     pub model: String,
-    /// The wire effort value (DeepSeek `reasoning_effort`: `low` | `high` | `max`).
-    pub effort: String,
+    /// The wire effort value (DeepSeek `reasoning_effort`: `low` | `high` | `max`); None: not sent.
+    pub effort: Option<String>,
     pub context_window: u64,
     /// Default `max_tokens` per request.
     pub max_tokens: u32,
     pub images: bool,
     pub profile: CacheProfile,
+    /// The model's replay rule (providers-v2 §3.3.8): `DropAfterFinal` changes what the renderer sends.
+    pub replay: crate::model::Replay,
+    /// The model's fixed Chat request object (`ModelInfo::extra`), "" for none.
+    pub extra: String,
 }
 
 impl Target {
@@ -90,12 +114,16 @@ impl Target {
         Target {
             provider: "deepseek".into(),
             api: Api::ChatCompletions,
+            dialect: Dialect::Chat(&dialect::DEEPSEEK),
+            edit_rule: EditRule::Free,
             model: "deepseek-flash".into(),
-            effort: "high".into(),
+            effort: Some("high".into()),
             context_window: 1_000_000,
             max_tokens: 65_536,
             images: true,
             profile: CacheProfile::deepseek("deepseek", 1_000_000, 65_536),
+            replay: crate::model::Replay::MandatoryWithTools,
+            extra: String::new(),
         }
     }
 
@@ -104,12 +132,16 @@ impl Target {
         Target {
             provider: "mock".into(),
             api: Api::ChatCompletions,
+            dialect: Dialect::Chat(&dialect::DEEPSEEK),
+            edit_rule: EditRule::Free,
             model: "mock-frontier-1".into(),
-            effort: "high".into(),
+            effort: Some("high".into()),
             context_window: 131_072,
             max_tokens: 8_192,
             images: false,
             profile: CacheProfile::deepseek("mock", 131_072, 8_192),
+            replay: crate::model::Replay::MandatoryWithTools,
+            extra: String::new(),
         }
     }
 }

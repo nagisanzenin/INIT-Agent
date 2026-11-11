@@ -6,7 +6,7 @@
 //! Behaviour comes from `$INIT_HOME/work/testbody-plan.json`: `{"<sha prefix>"|"*": {…}}`, keyed
 //! by `INIT_SHA` (the longest matching prefix wins). Fields: `crash_before_ready`,
 //! `exit_before_ready` (code), `hang_before_ready`, `hang_after_ready` (no more heartbeats),
-//! `ready_delay_ms`, `crash_after_ready_ms`, `crash_on_input`, `ignore_pause`,
+//! `ready_delay_ms`, `crash_after_ready_ms`, `crash_on_input`, `ignore_pause`, `exit_on_model` (`{model: code}`),
 //! `keep_lock_on_pause`, `crash_first` (crash before ready on the first N boots of this sha), `crash_on_input_boots`
 //! (crash on any input during the first N boots),
 //! `hb_ms` (default 1000), `ignore_stop`. Input texts `!crash` and `!exit0` act at once.
@@ -188,6 +188,12 @@ fn main() {
 
     if let Some(c) = num(&p, "exit_before_ready") {
         eprintln!("testbody: exit_before_ready {c}");
+        std::process::exit(c as i32);
+    }
+    // `exit_on_model`: `{"<model>": code}`, keyed by boot.json's `model.model` (providers v2 §3.7's revert).
+    let booted: Value = fs::read(home.join("state/kernel/boot.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
+    if let Some(c) = booted["model"]["model"].as_str().and_then(|m| p.get("exit_on_model")?.get(m)?.as_u64()) {
+        eprintln!("testbody: exit_on_model {c}");
         std::process::exit(c as i32);
     }
     if flag(&p, "crash_before_ready") || num(&p, "crash_first").is_some_and(|n| boots <= n) {

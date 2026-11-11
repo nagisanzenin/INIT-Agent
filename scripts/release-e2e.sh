@@ -184,7 +184,7 @@ PY
 DRC=$?
 set -e
 log "drive: $(cat "$D/drive.json")"
-curl -s --max-time 5 --unix-socket "$RH/run/egress.sock" http://root/_root/ceilings >"$D/ceilings.json" || true
+"${RENV[@]}" "$RH/bin/init-root" egress stats >"$D/ceilings.json" 2>/dev/null || true # the egress socket serves the kernel only
 AUDIT_RC=0; "${RENV[@]}" "$RH/bin/init-root" audit verify --full >"$D/audit.out" 2>&1 || AUDIT_RC=$?
 st >"$D/status-end.json" || true
 

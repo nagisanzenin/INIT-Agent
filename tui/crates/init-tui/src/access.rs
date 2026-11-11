@@ -128,6 +128,8 @@ pub struct Flow {
     refused: Option<(String, String)>,
     /// v0.5.3: `init-agent` as the owner types it ([`crate::app::agent_cmd`]), for the texts that say to run it.
     agent: String,
+    /// v0.6.0 (U2): the snapshot of an `/undo <id>` the Root asked to confirm ([`Flow::on_root_notice`]).
+    undo_asked: Option<String>,
 }
 
 fn err_text(e: &ReqErr) -> String {
@@ -155,7 +157,8 @@ impl Flow {
     /// refuses both); `want_full` wins if both are set.
     pub fn new(cwd: Option<String>, want_full: bool, want_workspace: bool) -> Flow {
         let want_workspace = want_workspace && !want_full;
-        Flow { cwd, want_full, want_workspace, ws: Ws::NotSent, inflight: None, confirm: None, refused: None, agent: crate::app::DEFAULT_AGENT.into() }
+        Flow { cwd, want_full, want_workspace, ws: Ws::NotSent, inflight: None, confirm: None, refused: None, agent: crate::app::DEFAULT_AGENT.into(),
+            undo_asked: None }
     }
 
     /// `init-agent` as the owner types it, for the texts that tell them to run it (v0.5.3).
@@ -216,14 +219,35 @@ impl Flow {
         vec![Out::Send(req(Op::Full(on), None))]
     }
 
+    /// v0.6.0 (U2; user session v0.5.6-new: plain `/undo` wanted `confirm`, `/undo <id>` wanted `/undo <id> confirm`): a
+    /// Root notice, live. The Root's question for `/undo <id>` (`… Type /undo <id> confirm to restore it.`) lets the next
+    /// line be `confirm` alone, as plain `/undo` takes it ([`Flow::undo_line`]); the TUI asks as it does for that one.
+    pub fn on_root_notice(&mut self, text: &str) -> Vec<Out> {
+        let id = text.strip_suffix(" confirm to restore it.").and_then(|r| r.rsplit_once("Type /undo ")).map(|(_, id)| id)
+            .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace) && text.starts_with(&format!("[root] /undo {id} restores ")));
+        let Some(id) = id else { return vec![] };
+        self.undo_asked = Some(id.to_string());
+        // v0.6.0 (user session us-new2: "Type /undo <id> confirm" and then "type confirm and press Enter": two ways told
+        // apart): both work, said once
+        vec![Out::Ask(format!("to go ahead, type confirm and press Enter (or /undo {id} confirm, as the Root says); anything else cancels"))]
+    }
+
+    /// v0.6.0 (U2): the next line after the Root asked to confirm `/undo <id>`: `confirm` becomes `/undo <id> confirm`, the
+    /// line the Root takes (it keeps no state between the two lines). Any line ends the question.
+    pub fn undo_line(&mut self, text: &str) -> Option<String> {
+        let id = self.undo_asked.take()?;
+        (text.trim() == "confirm").then(|| format!("/undo {id} confirm"))
+    }
+
     /// A line the owner submitted. `Some`: the access flow took it (a confirmation answer or an
     /// access command), so it is not sent as a line; `None`: an ordinary line.
     pub fn on_line(&mut self, text: &str) -> Option<Vec<Out>> {
         let t = text.trim();
         if let Some((op, phrase)) = self.confirm.take() {
-            if t == phrase {
+            // v0.6.0 (U2): `/undo confirm`, the Root's own line for it, confirms plain /undo too
+            if t == phrase || (op == Op::Undo && t.strip_prefix("/undo ").is_some_and(|c| c.trim() == phrase)) {
                 self.inflight = Some(op);
-                return Some(vec![Out::Send(req(op, Some(t)))]);
+                return Some(vec![Out::Send(req(op, Some(&phrase)))]);
             }
             return Some(vec![Out::Info(format!("{}: not confirmed; nothing changed", op.label()))]);
         }
@@ -430,6 +454,33 @@ mod tests {
         // --full wins over --workspace (main refuses both together)
         let mut f = Flow::new(Some("/p".into()), true, true);
         assert_eq!(f.on_attached(), [Out::Send(Req { op: Op::Workspace, args: json!({"cwd": "/p"}) })]);
+    }
+
+    /// v0.6.0 (U2; user session v0.5.6-new: plain /undo wanted `confirm`, `/undo <id>` wanted `/undo <id> confirm`): plain
+    /// /undo also takes the Root's own `/undo confirm`; the Root's question for `/undo <id>` lets `confirm` stand for its
+    /// `/undo <id> confirm`, for the next line only; a notice that is not that question asks nothing.
+    #[test]
+    fn both_undo_forms_take_the_same_answers() {
+        let mut f = Flow::new(Some("/p".into()), false, false);
+        f.on_attached();
+        f.on_answer(Op::Workspace, Ok(json!({"access": view(Some("/p"), false), "changed": false})));
+        f.on_line("/undo");
+        f.on_answer(Op::Undo, refused("root.confirm", json!({"phrase": "confirm", "snapshot": {"id": "s1"}})));
+        assert_eq!(f.on_line(" /undo confirm ").unwrap(), [Out::Send(Req { op: Op::Undo, args: json!({"confirm": "confirm"}) })]);
+        let id = "20261101T163131.853Z-project";
+        let q = format!("[root] /undo {id} restores /p to that snapshot, taken 2026-11-01 23:31:31 +07:00 at launch. Everything changed in the \
+            folder since then, by you or the agent, is replaced; the folder as it is now is saved first, so this can be undone. Type /undo {id} confirm \
+            to restore it.");
+        assert_eq!(f.on_root_notice(&q), [Out::Ask(format!("to go ahead, type confirm and press Enter (or /undo {id} confirm, as the Root says); anything else cancels"))]);
+        assert_eq!(f.undo_line(" confirm "), Some(format!("/undo {id} confirm")));
+        assert_eq!(f.undo_line("confirm"), None, "the next line only");
+        f.on_root_notice(&q);
+        assert_eq!(f.undo_line("hello"), None);
+        assert_eq!(f.undo_line("confirm"), None, "any line ends the question");
+        for other in ["[root] /undo list: 2 snapshots", &q.replace(&format!("Type /undo {id}"), "Type /undo other"), &format!("[root] {id} Type /undo {id} confirm to restore it.")] {
+            assert!(f.on_root_notice(other).is_empty(), "{other}");
+            assert_eq!(f.undo_line("confirm"), None, "{other}");
+        }
     }
 
     #[test]

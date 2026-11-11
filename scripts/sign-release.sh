@@ -7,10 +7,19 @@
 #   scripts/sign-release.sh sums --version V [--valid-days N] DIR   SHA256SUMS over every other file in DIR (no key)
 #   scripts/sign-release.sh sign --key KEY [--key KEY2] [--yes] DIR  SHA256SUMS.sig: the offline step
 #   scripts/sign-release.sh check DIR                               verify it, as a user's get.sh and Root will
+#   scripts/sign-release.sh catalog --key KEY [--key KEY2] [--yes] [--catalog FILE] DIR   (v0.6.0) the model catalog:
+#          before sums, copies the release tag's root/catalog/models.toml (the tag get.sh's UNINSTALL_TAG names; the copy
+#          the release's Root embeds, never the working tree's), or FILE when that tag is not here or FILE is that same
+#          file, into DIR as
+#          catalog-<version>.toml and signs it with the release key under its own namespace, `ssh-keygen -Y sign -n
+#          init-catalog` (docs/root/catalog.md §4: `init-root catalog update --from` checks it with the same keys);
+#          sums then lists both files, and check verifies the catalog's signature too.
 #
-# DIR holds the release's assets exactly as they are uploaded: get.sh, every bundle with its .sha256, latest.json.
-#   sums   checks that latest.json and every bundle name carry V, that each .sha256 matches its bundle, and that DIR's
-#          get.sh pins a release key; then writes DIR/SHA256SUMS, valid for N days from today, UTC (default 180,
+# DIR holds the release's assets exactly as they are uploaded: get.sh, uninstall.sh (v0.6.0), every bundle with its
+# .sha256, latest.json.
+#   sums   checks that latest.json and every bundle name carry V, that each .sha256 matches its bundle, that DIR's
+#          get.sh pins a release key, and that uninstall.sh is the uninstaller get.sh pins (UNINSTALL_TAG v<V>, its
+#          sha256) and every bundle ships; then writes DIR/SHA256SUMS, valid for N days from today, UTC (default 180,
 #          30 to 366). Run it where the assets are; it needs no key.
 #   sign   shows what it signs and the key's fingerprint, asks (unless --yes), and writes DIR/SHA256SUMS.sig with
 #          ssh-keygen (it asks for the key's passphrase itself). Several --key: one signature each, in that order, the
@@ -19,8 +28,9 @@
 #          inside a git work tree, and warns about a cloud-synced folder. It never prints or copies key material: the
 #          key file is read by ssh-keygen only. Then it runs `check`.
 #   check  verifies SHA256SUMS.sig under the keys DIR's get.sh pins (ssh-keygen), every listed file's sha256, that
-#          every file in DIR is listed, the version against latest.json, and the days left; and, where this machine
-#          can run it, with the init-root inside this machine's bundle (its compiled-in key; a scratch ROOT_HOME).
+#          every file in DIR is listed, the version against latest.json, the uninstaller as sums does, and the days
+#          left; and, where this machine can run it, with the init-root inside this machine's bundle (its compiled-in
+#          key; a scratch ROOT_HOME).
 #
 # Nothing here touches the network, an INIT install or a GitHub setting.
 set -euo pipefail
@@ -30,18 +40,19 @@ die() { printf 'sign-release.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 shq() { case "$1" in ''|*[!A-Za-z0-9/._+,:@%=-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;; *) printf '%s' "$1" ;; esac; } # install.sh's
 case "${1:-}" in
-  "") sed -n '2,25p' "$0"; exit 64 ;;
-  -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+  "") sed -n '2,33p' "$0"; exit 64 ;;
+  -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
 esac
 CMD="$1"; shift
-VERSION=""; DAYS=180; KEYS=(); YES=0; DIR=""
+VERSION=""; DAYS=180; KEYS=(); YES=0; DIR=""; CATALOG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
     --valid-days) DAYS="$2"; shift 2 ;;
     --key) KEYS+=("$2"); shift 2 ;;
     --yes) YES=1; shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    --catalog) CATALOG="$2"; shift 2 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     -*) die "unknown argument $1 (see --help)" ;;
     *) [ -z "$DIR" ] || die "one DIR only"; DIR="$1"; shift ;;
   esac
@@ -53,7 +64,7 @@ PY=/usr/bin/python3
 [ -x "$PY" ] || die "/usr/bin/python3 is needed"
 KEYGEN="$(command -v ssh-keygen || true)"
 [ -n "$KEYGEN" ] || die "ssh-keygen is needed (OpenSSH 8.1 or newer)"
-if command -v shasum >/dev/null; then sha() { shasum -a 256 "$1" | cut -d' ' -f1; }; else sha() { sha256sum "$1" | cut -d' ' -f1; }; fi
+if command -v shasum >/dev/null; then sha() { shasum -a 256 "$@" | cut -d' ' -f1; }; else sha() { sha256sum "$@" | cut -d' ' -f1; }; fi
 T="$(mktemp -d "${TMPDIR:-/tmp}/sign-release.XXXXXX")"
 trap 'rm -rf -- "$T"' EXIT
 
@@ -78,9 +89,79 @@ assets() { # every file in DIR but SHA256SUMS and its signature, sorted (C local
   done | LC_ALL=C sort
 }
 
+uninstaller() { # <version>: DIR/uninstall.sh is the release's uninstaller (v0.6.0; docs/release-signing.md A13). The line
+  # every install prints downloads it from release v<version> and runs it only when it has the sha256 get.sh pins (a fresh
+  # install's get.sh) or that of the bundle's own scripts/uninstall.sh (install.sh): all three must be this file
+  local v="$1" want tag pin f got
+  [ -f "$DIR/uninstall.sh" ] || die "$DIR/uninstall.sh is missing: from v0.6.0 the release's uninstaller is one of its assets (copy the tagged commit's scripts/uninstall.sh)"
+  want="$(sha "$DIR/uninstall.sh")"
+  tag="$(sed -n 's/^UNINSTALL_TAG=\([0-9A-Za-z.-]*\)$/\1/p' "$DIR/get.sh")"
+  pin="$(sed -n 's/^UNINSTALL_SHA256=\([0-9a-f]*\)$/\1/p' "$DIR/get.sh")"
+  [ "$tag" = "v$v" ] || die "get.sh's UNINSTALL_TAG is ${tag:-missing}, not v$v: the uninstall line it prints would download another release's uninstaller"
+  [ "$pin" = "$want" ] || die "get.sh's UNINSTALL_SHA256 is ${pin:-missing}, and uninstall.sh's sha256 is $want: the uninstall line it prints would refuse this uninstall.sh"
+  for f in "$DIR"/init-v"$v"-*.tar.gz; do
+    [ -f "$f" ] || continue
+    # the §4.3 review (N5): a bundle without the file exits here with its reason, not silently under pipefail
+    tar -xzOf "$f" "$(basename "$f" .tar.gz)/scripts/uninstall.sh" >"$T/bundle-uninstall.sh" 2>/dev/null \
+      || die "$(basename "$f") holds no $(basename "$f" .tar.gz)/scripts/uninstall.sh: the uninstall line its install prints would refuse the asset"
+    got="$(sha "$T/bundle-uninstall.sh")"
+    [ "$got" = "$want" ] || die "$(basename "$f") ships another scripts/uninstall.sh (sha256 $got) than uninstall.sh ($want): the uninstall line its install prints would refuse the asset"
+  done
+}
+
+keyok() { # <key file>: yours, regular, readable by you alone, ed25519, outside any git work tree; prints its fingerprint
+  local k="$1" st kind mode mine d fp
+  st="$("$PY" -I -c 'import os,stat,sys
+s = os.lstat(sys.argv[1])
+print("link" if stat.S_ISLNK(s.st_mode) else "file" if stat.S_ISREG(s.st_mode) else "other", "0%o" % (s.st_mode & 0o777), int(s.st_uid == os.getuid()))' "$k" 2>/dev/null)" \
+    || die "$k: no such file"
+  read -r kind mode mine <<<"$st"
+  [ "$kind" = file ] || die "$k is a $kind, not a regular file: give the key file itself"
+  [ "$mine" = 1 ] || die "$k is not owned by you"
+  [ $((mode & 077)) = 0 ] || die "$k is readable or writable by others (mode ${mode#0}): run chmod 600 on it first. A release key that others can read is a release key others can use"
+  d="$(cd "$(dirname "$k")" && pwd -P)"
+  while :; do
+    [ ! -e "$d/.git" ] || die "$k lies inside the git work tree $d: a key there can be committed by accident. Keep it on its offline volume (docs/release-signing.md §8)"
+    [ "$d" != / ] || break
+    d="$(dirname "$d")"
+  done
+  case "$(cd "$(dirname "$k")" && pwd -P)/" in
+    "$HOME"/Documents/*|"$HOME"/Desktop/*|"$HOME"/Library/Mobile\ Documents/*|"$HOME"/Library/CloudStorage/*|"$HOME"/Dropbox/*)
+      printf 'sign-release.sh: warning: %s is in a folder that is often synced to a cloud (iCloud Desktop & Documents, Dropbox)\n' "$k" >&2 ;;
+  esac
+  fp="$("$KEYGEN" -l -f "$k" 2>/dev/null)" || die "$k is not an OpenSSH key file ssh-keygen can read"
+  case "$fp" in *"(ED25519)") ;; *) die "$k is not an ed25519 key: $fp" ;; esac
+  say "key: $fp"
+}
+
+tagged_catalog() { # the tagged commit's root/catalog/models.toml into $T/tagged.toml and prints the tag; 1: no such tag
+  # The §4.3 review (S9): the release's Root embeds the tagged commit's catalog (root/crates/init-root/src/catalog/mod.rs,
+  # include_str!), so that is the one to sign, never the working tree's, which a later commit or an edit may have changed.
+  # The tag is the one get.sh's uninstall line names (UNINSTALL_TAG, v<version>: sums and check require it).
+  local repo tag
+  repo="$(cd "$(dirname "$0")/.." && pwd -P)"
+  tag="$(sed -n 's/^UNINSTALL_TAG=\([0-9A-Za-z.-]*\)$/\1/p' "$DIR/get.sh")"
+  [ -n "$tag" ] && git -C "$repo" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$tag"
+  git -C "$repo" show "refs/tags/$tag:root/catalog/models.toml" >"$T/tagged.toml" 2>/dev/null || return 2 # 2: it has no catalog
+}
+
+catalogs() { # every catalog-<version>.toml in DIR
+  local f
+  for f in "$DIR"/catalog-*.toml; do [ -f "$f" ] && printf '%s\n' "$f"; done
+}
+
+catalog_ok() { # <catalog-V.toml>: its .sig verifies under the keys DIR's get.sh pins, in the namespace init-catalog
+  local f="$1"
+  [ -f "$f.sig" ] || die "$(basename "$f").sig is missing: sign the catalog first (sign-release.sh catalog)"
+  pinned | sed -n 's|^\(ssh-ed25519 [A-Za-z0-9+/=]*\).*|init-catalog namespaces="init-catalog" \1|p' >"$T/allowed-catalog"
+  "$KEYGEN" -Y verify -f "$T/allowed-catalog" -I init-catalog -n init-catalog -s "$f.sig" <"$f" >"$T/c.out" 2>&1 \
+    || die "$(basename "$f").sig does not verify under the key(s) get.sh pins in the init-catalog namespace: $(tr '\n' ' ' <"$T/c.out")"
+}
+
 check() {
   [ -f "$SUMS" ] && [ -f "$SUMS.sig" ] || die "$SUMS or $SUMS.sig is missing"
-  local keys n want got v exp left fail=0
+  local keys n want got v exp left fail=0 rc tag
   keys="$(pinned)"
   [ -n "$keys" ] || die "$DIR/get.sh pins no release key (RELEASE_KEYS is empty): pin it first (docs/release-signing.md §8)"
   printf '%s\n' "$keys" | sed -n 's|^\(ssh-ed25519 [A-Za-z0-9+/=]*\).*|init-release namespaces="init-release" \1|p' >"$T/allowed"
@@ -99,6 +180,19 @@ check() {
   say "  ok  every asset matches SHA256SUMS (INIT $v)"
   [ "$("$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DIR/latest.json")" = "$v" ] \
     || die "latest.json names another release than SHA256SUMS ($v)"
+  uninstaller "$v"
+  say "  ok  uninstall.sh is the uninstaller get.sh pins (v$v, $(sha "$DIR/uninstall.sh" | cut -c1-16)…) and every bundle ships"
+  while IFS= read -r n; do
+    catalog_ok "$n"; say "  ok  $(basename "$n") is signed in the init-catalog namespace: $(head -n 1 "$T/c.out")"
+    rc=0; tag="$(tagged_catalog)" || rc=$?
+    [ $rc != 2 ] || die "the tag $tag has no root/catalog/models.toml"
+    if [ $rc = 0 ]; then
+      cmp -s "$n" "$T/tagged.toml" || die "$(basename "$n") is not $tag's root/catalog/models.toml, the catalog the release's Root embeds"
+      say "  ok  $(basename "$n") is $tag's root/catalog/models.toml"
+    else
+      say "  --  $(basename "$n") not compared with the tagged commit's root/catalog/models.toml: this repository has no such tag"
+    fi
+  done < <(catalogs)
   left="$("$PY" -I -c 'import datetime,sys; print((datetime.date.fromisoformat(sys.argv[1]) - datetime.datetime.now(datetime.timezone.utc).date()).days)' "$exp")"
   [ "$left" -ge 0 ] || die "SHA256SUMS expired on $exp"
   [ "$left" -ge 30 ] || say "  WARN SHA256SUMS expires in $left days ($exp): get.sh refuses it from the day after"
@@ -142,6 +236,8 @@ case "$CMD" in
       esac
     done < <(assets)
     [ $n -ge 1 ] || die "$DIR holds no bundle init-v$VERSION-<target>.tar.gz"
+    uninstaller "$VERSION"
+    while IFS= read -r f; do catalog_ok "$f"; done < <(catalogs)
     exp="$("$PY" -I -c 'import datetime,sys; print((datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=int(sys.argv[1]))).isoformat())' "$DAYS")"
     { printf '# INIT release SHA256SUMS v1\n# version: %s\n# expires: %s\n' "$VERSION" "$exp"
       while IFS= read -r f; do printf '%s  %s\n' "$(sha "$DIR/$f")" "$f"; done < <(assets); } >"$T/SHA256SUMS"
@@ -153,30 +249,7 @@ case "$CMD" in
     [ ${#KEYS[@]} -ge 1 ] || die "sign needs --key KEY (the offline release key; docs/release-signing.md §8)"
     [ -f "$SUMS" ] || die "$SUMS is missing: run sums first"
     [ ! -e "$SUMS.sig" ] || die "$SUMS.sig exists already; move it away to sign again"
-    for k in "${KEYS[@]}"; do
-      # the key file: yours, regular, readable by you alone, ed25519, outside any git work tree
-      st="$("$PY" -I -c 'import os,stat,sys
-s = os.lstat(sys.argv[1])
-print("link" if stat.S_ISLNK(s.st_mode) else "file" if stat.S_ISREG(s.st_mode) else "other", "0%o" % (s.st_mode & 0o777), int(s.st_uid == os.getuid()))' "$k" 2>/dev/null)" \
-        || die "$k: no such file"
-      read -r kind mode mine <<<"$st"
-      [ "$kind" = file ] || die "$k is a $kind, not a regular file: give the key file itself"
-      [ "$mine" = 1 ] || die "$k is not owned by you"
-      [ $((mode & 077)) = 0 ] || die "$k is readable or writable by others (mode ${mode#0}): run chmod 600 on it first. A release key that others can read is a release key others can use"
-      d="$(cd "$(dirname "$k")" && pwd -P)"
-      while :; do
-        [ ! -e "$d/.git" ] || die "$k lies inside the git work tree $d: a key there can be committed by accident. Keep it on its offline volume (docs/release-signing.md §8)"
-        [ "$d" != / ] || break
-        d="$(dirname "$d")"
-      done
-      case "$(cd "$(dirname "$k")" && pwd -P)/" in
-        "$HOME"/Documents/*|"$HOME"/Desktop/*|"$HOME"/Library/Mobile\ Documents/*|"$HOME"/Library/CloudStorage/*|"$HOME"/Dropbox/*)
-          printf 'sign-release.sh: warning: %s is in a folder that is often synced to a cloud (iCloud Desktop & Documents, Dropbox)\n' "$k" >&2 ;;
-      esac
-      fp="$("$KEYGEN" -l -f "$k" 2>/dev/null)" || die "$k is not an OpenSSH key file ssh-keygen can read"
-      case "$fp" in *"(ED25519)") ;; *) die "$k is not an ed25519 key: $fp" ;; esac
-      say "key: $fp"
-    done
+    for k in "${KEYS[@]}"; do keyok "$k"; done
     say "signing $SUMS:"
     sed 's/^/  | /' "$SUMS"
     if [ $YES = 0 ]; then
@@ -194,6 +267,47 @@ print("link" if stat.S_ISLNK(s.st_mode) else "file" if stat.S_ISREG(s.st_mode) e
     mv "$T/all.sig" "$SUMS.sig" && chmod 644 "$SUMS.sig"
     say "wrote $SUMS.sig"
     check ;;
+  catalog)
+    [ ${#KEYS[@]} -ge 1 ] || die "catalog needs --key KEY (the release key; docs/root/catalog.md §4)"
+    rc=0; tag="$(tagged_catalog)" || rc=$?
+    [ $rc != 2 ] || die "the tag $tag has no root/catalog/models.toml"
+    if [ $rc = 0 ]; then
+      if [ -z "$CATALOG" ]; then
+        src="$T/tagged.toml"; from="$tag's root/catalog/models.toml"
+      else
+        src="$CATALOG"; from="$src"
+        [ -f "$src" ] || die "$src is missing"
+        cmp -s "$src" "$T/tagged.toml" || die "$src is not $tag's root/catalog/models.toml, which the release's Root embeds: a signed catalog of the same version would disagree with it"
+      fi
+    else
+      [ -n "$CATALOG" ] || die "no tag $(sed -n 's/^UNINSTALL_TAG=//p' "$DIR/get.sh") in this repository: the catalog is the tagged commit's root/catalog/models.toml, so tag the release commit first (release-protocol.md §6), or name a file with --catalog"
+      src="$CATALOG"; from="$src"
+      [ -f "$src" ] || die "$src is missing"
+    fi
+    cv="$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' "$src" | head -n 1)"
+    [[ "$cv" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{1,3}$ ]] || die "$src has no catalog version line (version = \"YYYY.MM.DD.n\")"
+    cf="$DIR/catalog-$cv.toml"
+    [ ! -e "$SUMS" ] || die "$SUMS exists: sign the catalog before sums, which lists it"
+    [ ! -e "$cf.sig" ] || die "$cf.sig exists already; move it away to sign again"
+    [ -n "$(pinned)" ] || die "$DIR/get.sh pins no release key (RELEASE_KEYS is empty)"
+    for k in "${KEYS[@]}"; do keyok "$k"; done
+    cp "$src" "$cf" && chmod 644 "$cf"
+    say "signing $cf: the model catalog $cv from $from, sha256 $(sha "$cf")"
+    if [ $YES = 0 ]; then
+      printf 'Sign this catalog with the key(s) above? [y/N] '
+      read -r a </dev/tty || a=""
+      case "$a" in y|Y|yes) ;; *) rm -f -- "$cf"; die "not signed" ;; esac
+    fi
+    : >"$T/all.sig"
+    i=0
+    for k in "${KEYS[@]}"; do
+      i=$((i + 1)); mkdir -p "$T/c$i"; cp "$cf" "$T/c$i/catalog.toml"
+      "$KEYGEN" -q -Y sign -f "$k" -n init-catalog "$T/c$i/catalog.toml" || die "ssh-keygen could not sign with $k"
+      cat "$T/c$i/catalog.toml.sig" >>"$T/all.sig"
+    done
+    mv "$T/all.sig" "$cf.sig" && chmod 644 "$cf.sig"
+    catalog_ok "$cf"
+    say "wrote $cf.sig; it verifies: $(head -n 1 "$T/c.out"). Next: sums" ;;
   check) check ;;
-  *) die "unknown command $CMD (sums, sign or check; see --help)" ;;
+  *) die "unknown command $CMD (sums, sign, check or catalog; see --help)" ;;
 esac

@@ -8,7 +8,7 @@
 #[cfg(feature = "fault-injection")]
 mod fault;
 pub mod kgit;
-mod kinds;
+pub(crate) mod kinds;
 pub mod mirror;
 pub mod owner_view; // TUI-OBSERVE: `lineage.tail` on owner.sock (read-only, bounded)
 #[cfg(test)]
@@ -139,13 +139,22 @@ impl Lineage {
         let mut bytes = fs::read(&file).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(Vec::new()) } else { Err(e) })?;
         let keep = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         if keep < bytes.len() {
-            let torn = dir.join(format!("torn-{}.bin", util::now_ms()));
+            // ROOTFIX2: a name no earlier set-aside file has (a clock set back, or a test clock, repeats the time)
+            let (ms, mut n) = (util::now_ms(), 0);
+            let torn = loop {
+                let t = dir.join(if n == 0 { format!("torn-{ms}.bin") } else { format!("torn-{ms}-{n}.bin") });
+                if fs::symlink_metadata(&t).is_err() {
+                    break t;
+                }
+                n += 1;
+            };
             util::write_atomic(&torn, &bytes[keep..], 0o600)?;
             let f = OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(&file)?;
             f.set_len(keep as u64)?;
             f.sync_all()?;
+            util::log(root_home, "warn", &format!("lineage: torn tail ({} bytes, an append not finished) copied to {} and truncated; the {keep} \
+                bytes of complete records before it are kept", bytes.len() - keep, torn.display()));
             bytes.truncate(keep);
-            util::log(root_home, "warn", &format!("lineage: torn tail ({} bytes) copied to {} and truncated", keep, torn.display()));
         }
         let text = String::from_utf8(bytes).map_err(|_| bad("lineage: not UTF-8"))?;
         let idem_text = fs::read_to_string(dir.join("idem.jsonl")).unwrap_or_default();
@@ -241,7 +250,7 @@ impl Lineage {
     }
 
     /// §3.10.1: the record with its `hash` and `sig`, its line, and the head it makes.
-    fn seal(&self, now: i64, by: &str, kind: &str, data: Value) -> io::Result<(Value, String, Head)> {
+    pub(crate) fn seal(&self, now: i64, by: &str, kind: &str, data: Value) -> io::Result<(Value, String, Head)> {
         if !data.is_object() || icj(&data)?.len() > DATA_MAX {
             return Err(bad("lineage data must be an ICJ object of at most 16 KiB"));
         }
@@ -345,12 +354,16 @@ pub(crate) fn env_fault(point: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Every record of a chain file (the caller has verified it).
+/// Every record of a chain file (the caller has verified it). ROOTFIX2: complete lines only: bytes after the last
+/// newline are an append not finished (a Root that stopped hard mid-write, not yet repaired by a start; or one being written
+/// now), never acknowledged, so a reader with the Root down (`status`, `ledger --verify`, `upgrade`) sees every record.
 pub fn records(root_home: &Path) -> io::Result<Vec<Value>> {
-    let text = fs::read_to_string(root_home.join("lineage/lineage.jsonl")).or_else(|e| match e.kind() {
-        io::ErrorKind::NotFound => Ok(String::new()),
+    let mut b = fs::read(root_home.join("lineage/lineage.jsonl")).or_else(|e| match e.kind() {
+        io::ErrorKind::NotFound => Ok(Vec::new()),
         _ => Err(e),
     })?;
+    b.truncate(b.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1));
+    let text = String::from_utf8(b).map_err(|_| bad("lineage: not UTF-8"))?;
     text.lines().map(|l| serde_json::from_str(l).map_err(|e| bad(e.to_string()))).collect()
 }
 

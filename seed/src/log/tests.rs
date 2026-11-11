@@ -174,6 +174,7 @@ fn random_event(rng: &mut Rng, ix: &Index) -> (EventBody, Option<u64>) {
             head_hash_after: format!("sha256:{}", "a".repeat(64)),
             error: None,
             text: format!("[init:reload] {t}"),
+            round_closed: None,
         }),
         12 => EventBody::Mask(MaskEv {
             masked: vec![MaskEntry {
@@ -187,6 +188,8 @@ fn random_event(rng: &mut Rng, ix: &Index) -> (EventBody, Option<u64>) {
             tokens_before: 10,
             tokens_after_est: 5,
             n: 1,
+            round_closed: Some(id_hex(any_id(rng))),
+            cause: Some("forced".into()),
         }),
         13 => EventBody::Label(LabelEv {
             target_id: id_hex(any_id(rng)),
@@ -236,6 +239,7 @@ fn random_event(rng: &mut Rng, ix: &Index) -> (EventBody, Option<u64>) {
             summarizer: Some(json!({"model": "m"})),
             retries: 0,
             repaired_ids: vec![],
+            round_closed: Some(id_hex(any_id(rng))),
         })),
     };
     (b, None)
@@ -468,32 +472,75 @@ fn child(test: &str, home: &Path) -> std::process::Child {
 }
 
 /// T-LOG-3: SIGKILL a child appender at random times (500 rounds; `INIT_WP12_LOG3_ITERS` overrides).
-/// Every reopen succeeds, and every event whose `write_all` returned is still valid.
+/// Every reopen succeeds, and every event whose `write_all` returned is still valid. v0.6.0 (gate L5-7):
+/// the rounds run on [`LOG3_LANES`] threads, each with its own home and session file, so the 500 kills
+/// take a quarter of the wall time (this one test was 39 s of the unit tests' 50 s in every G0 run).
 #[test]
 fn t_log_3_sigkill_appender() {
     let iters: u64 = std::env::var("INIT_WP12_LOG3_ITERS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
-    let home = TempHome::new("tlog3");
+    let lanes = LOG3_LANES.min(iters.max(1));
+    let confirmed: u64 = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..lanes)
+            .map(|lane| {
+                let rounds = iters / lanes + u64::from(lane < iters % lanes);
+                s.spawn(move || log3_lane(lane, rounds))
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).sum()
+    });
+    // Every round's kill timer starts at the child's first confirmed append, so each round confirms at least one.
+    assert!(confirmed >= iters, "children appended too little: {confirmed}");
+    eprintln!("T-LOG-3: {iters} kills on {lanes} lanes, {confirmed} confirmed events");
+}
+
+/// T-LOG-3's parallel lanes.
+const LOG3_LANES: u64 = 4;
+
+/// One lane of T-LOG-3: `rounds` kills of a child appending to this lane's own session file. Returns
+/// how many events the children confirmed.
+fn log3_lane(lane: u64, rounds: u64) -> u64 {
+    let home = TempHome::new(&format!("tlog3-{lane}"));
     let path = home.session_file(SID);
-    let mut rng = Rng(0xdead_beef);
+    let mut rng = Rng(0xdead_beef + lane);
     let mut confirmed: Vec<u64> = Vec::new();
-    for round in 0..iters {
+    for round in 0..rounds {
         let mut c = child("log::tests::child_appender", &home.path);
         let stdout = c.stdout.take().unwrap();
+        // The reader reports the child's first confirmed append on `first`: the random kill delay starts there, not
+        // at the spawn, so a slow start-up (the whole test binary re-executed, on a loaded machine) cannot eat the
+        // window (REV-D S-6). The kill still lands at a random point of the append loop.
+        let (first_tx, first) = std::sync::mpsc::channel::<()>();
         let reader = std::thread::spawn(move || {
             let mut ids = Vec::new();
+            let mut first_tx = Some(first_tx);
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 // The first line starts with libtest's "test … ... " prefix.
                 if let Some(id) = line.rsplit_once("ok ").and_then(|(_, h)| parse_id(h)) {
                     ids.push(id);
+                    if let Some(tx) = first_tx.take() {
+                        let _ = tx.send(());
+                    }
                 }
             }
             ids
         });
-        std::thread::sleep(Duration::from_millis(5 + rng.below(40)));
+        if first.recv_timeout(Duration::from_secs(30)).is_err() {
+            let _ = c.kill();
+            let _ = c.wait();
+            let _ = reader.join();
+            panic!(
+                "lane {lane} round {round}: the child confirmed no append within 30 s of its spawn (or ended)"
+            );
+        }
+        // 0–1 ms after the first append (plus the wake-up's own jitter): the child is inside its append loop, so the
+        // kill lands at a random point of it. Not the old 5–45 ms from spawn: counted from the first append, that lets
+        // each child append hundreds of events, and every later open (the child's and the reopen below) scans the
+        // whole growing log: 297 s for this test alone at 5–45 ms, 50 s at 0–5 ms.
+        std::thread::sleep(Duration::from_micros(rng.below(1_000)));
         c.kill().unwrap(); // SIGKILL to the PID we spawned
         c.wait().unwrap();
         let ids = reader.join().unwrap();
@@ -502,7 +549,7 @@ fn t_log_3_sigkill_appender() {
         for id in &ids {
             assert!(
                 opened.index.contains(*id),
-                "round {round}: confirmed event {} lost",
+                "lane {lane} round {round}: confirmed event {} lost",
                 id_hex(*id)
             );
         }
@@ -511,16 +558,7 @@ fn t_log_3_sigkill_appender() {
     let all = read_all(&path).unwrap();
     let set: std::collections::HashSet<u64> = all.iter().map(|e| e.id).collect();
     assert!(confirmed.iter().all(|id| set.contains(id)));
-    assert!(
-        confirmed.len() as u64 > iters,
-        "children appended too little: {}",
-        confirmed.len()
-    );
-    eprintln!(
-        "T-LOG-3: {iters} kills, {} confirmed events, {} valid events",
-        confirmed.len(),
-        all.len()
-    );
+    confirmed.len() as u64
 }
 
 /// Child for T-LOG-4: takes the lock and waits to be killed.

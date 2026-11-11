@@ -101,6 +101,12 @@ pub struct EgressState {
     /// Requests the fake itself had to refuse on a ceiling (should never happen behind a correct guard).
     pub ceiling_refusals: AtomicU64,
     pub ceilings_calls: AtomicU64,
+    /// While `true`, `/_root/ceilings` is not answered: each call waits until the test sends `false` (a Root that
+    /// keeps the accounting task waiting; L53, REV-D K-6: released by the test, not after a time). The proxy gives up
+    /// on its own after its 5 s ceilings timeout (`kernel-proxy` egress.rs).
+    pub ceilings_held: tokio::sync::watch::Sender<bool>,
+    /// `/_root/ceilings` calls waiting on [`EgressState::ceilings_held`] now.
+    pub ceilings_waiting: AtomicU64,
     pub mock_addr: String,
     pub publish_models: AtomicBool,
 }
@@ -257,6 +263,10 @@ async fn egress_handle(
         .unwrap_or_default();
     if path == "/_root/ceilings" {
         st.ceilings_calls.fetch_add(1, Ordering::SeqCst);
+        let mut held = st.ceilings_held.subscribe();
+        st.ceilings_waiting.fetch_add(1, Ordering::SeqCst);
+        let _ = held.wait_for(|h| !*h).await;
+        st.ceilings_waiting.fetch_sub(1, Ordering::SeqCst);
         let mut r = Response::new(full(serde_json::to_vec(&st.ceilings()).unwrap()));
         r.headers_mut()
             .insert("content-type", "application/json".parse().unwrap());
@@ -403,6 +413,8 @@ impl FakeEgress {
             refusals: Mutex::new(VecDeque::new()),
             ceiling_refusals: AtomicU64::new(0),
             ceilings_calls: AtomicU64::new(0),
+            ceilings_held: tokio::sync::watch::Sender::new(false),
+            ceilings_waiting: AtomicU64::new(0),
             mock_addr,
             publish_models: AtomicBool::new(true),
         });
@@ -520,6 +532,12 @@ pub struct RigOpts<'a> {
     pub strict: bool,
     pub judge: bool,
     pub models: Vec<RootModelRow>,
+    /// The live scope's label model (the proxy's default for the scope).
+    pub label_model: &'a str,
+    /// init-mockllm `--omit-call-ids`: Chat Completions dialects and Gemini stream calls without ids (REV-D K-4).
+    pub omit_call_ids: bool,
+    /// init-mockllm `--dialect`: the Chat Completions dialect of the mock's replies (`None`: the original renderer).
+    pub dialect: Option<&'a str>,
 }
 
 impl Default for RigOpts<'_> {
@@ -532,16 +550,30 @@ impl Default for RigOpts<'_> {
             strict: false,
             judge: false,
             models: default_root_models(),
+            label_model: "mock-frontier-1",
+            omit_call_ids: false,
+            dialect: None,
         }
     }
 }
 
 impl Rig {
     pub fn new(name: &str, o: RigOpts) -> Rig {
+        Rig::with_view(name, o, None)
+    }
+
+    /// A rig whose home holds `view` as the Root's published catalog view (`root/catalog.json`) before the proxy starts.
+    pub fn with_view(name: &str, o: RigOpts, view: Option<&Path>) -> Rig {
         let home = home(name);
+        if let Some(v) = view {
+            std::fs::create_dir_all(home.join("root")).unwrap();
+            std::fs::copy(v, home.join("root/catalog.json")).unwrap();
+        }
         let script = Script::parse(o.script, Path::new(".")).unwrap();
         let mut mc = MockConfig::new(Mode::Upstream, script);
         mc.strict_deepseek = o.strict;
+        mc.omit_call_ids = o.omit_call_ids;
+        mc.dialect = o.dialect.map(str::to_string);
         let mock =
             MockServer::start(Mock::new(mc).unwrap(), Listen::Tcp("127.0.0.1:0".into())).unwrap();
         let egress_path = home.join("root/run/egress.sock");
@@ -563,7 +595,7 @@ impl Rig {
                 label: Label {
                     sha: "0e786c7".into(),
                     boot_reason: "test".into(),
-                    model: "mock-frontier-1".into(),
+                    model: o.label_model.into(),
                     level: Level::L0,
                 },
                 judge: o.judge,

@@ -13,38 +13,18 @@ import os
 import queue
 import re
 import signal
-import socket
 import subprocess
 import sys
 import threading
 import time
 
 
-def day_spent(sock_path: str):
-    """GET /_root/ceilings over the Root's egress socket; `money.day_spent_musd`, or None."""
+def day_spent(bin_path: str, env: dict):
+    """`init-root egress stats` (the Root's money block, over its owner socket; the egress socket serves only the
+    kernel the Root started); `money.day_spent_musd`, or None."""
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(3)
-        s.connect(sock_path)
-        s.sendall(b"GET /_root/ceilings HTTP/1.1\r\nhost: root\r\nconnection: close\r\n\r\n")
-        buf = b""
-        while True:
-            b = s.recv(65536)
-            if not b:
-                break
-            buf += b
-        s.close()
-        body = buf.split(b"\r\n\r\n", 1)[1]
-        if b"transfer-encoding: chunked" in buf.split(b"\r\n\r\n", 1)[0].lower():
-            out, rest = b"", body
-            while rest:
-                n, _, rest = rest.partition(b"\r\n")
-                k = int(n.split(b";")[0], 16)
-                if k == 0:
-                    break
-                out, rest = out + rest[:k], rest[k + 2:]
-            body = out
-        return int(json.loads(body)["money"]["day_spent_musd"])
+        o = subprocess.run([bin_path, "egress", "stats"], env=env, capture_output=True, timeout=5)
+        return int(json.loads(o.stdout)["money"]["day_spent_musd"]) if o.returncode == 0 else None
     except Exception:
         return None
 
@@ -59,7 +39,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--out", required=True)
     ap.add_argument("--until-text", action="store_true", help="stop at the first matching text frame")
-    ap.add_argument("--spend-sock", help="ROOT_HOME/run/egress.sock: poll /_root/ceilings while waiting")
+    ap.add_argument("--spend-poll", action="store_true", help="poll the Root's day spend (`egress stats`) while waiting")
     ap.add_argument("--spend-max-musd", type=int, default=0, help="interrupt and /stop above this day spend")
     a = ap.parse_args()
 
@@ -83,9 +63,9 @@ def main() -> int:
     pat = re.compile(a.expect)
     with open(a.out, "a") as out:
         while time.monotonic() - t0 < a.timeout:
-            if a.spend_sock and a.spend_max_musd and time.monotonic() - last_poll >= 0.5:
+            if a.spend_poll and a.spend_max_musd and time.monotonic() - last_poll >= 0.5:
                 last_poll = time.monotonic()
-                got = day_spent(a.spend_sock)
+                got = day_spent(a.bin, env)
                 poll_fail += got is None
                 spent = got if got is not None else spent
                 if spent is not None and spent > a.spend_max_musd:

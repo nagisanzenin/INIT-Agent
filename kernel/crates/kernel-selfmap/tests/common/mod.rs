@@ -76,11 +76,26 @@ fn cargo_build_wasm(dir: &Path, target: &Path) {
     );
 }
 
+/// The bound of each shared wasm build below: a cold build under a loaded full CI run, with margin. The builds run once
+/// per test binary under this watchdog of their own, never inside a test's (KSFIX2: a cold `selfmap-ext` cache made the
+/// tests that happened to start or wait on the build fail their 30 s bounds).
+pub const BUILD_BOUND: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Both shared wasm builds ([`fixture_components`], [`count_lines_wasm`]), done (or waited on) now. Every test that
+/// uses a component calls this before it arms its own watchdog, so the build is outside the test's bound and its
+/// timing.
+pub fn ext_builds() {
+    fixture_components();
+    count_lines_wasm();
+}
+
 /// The test fixtures' components (`echo`, `uses-process`, `describe-loop`, `describe-reads-file`,
-/// `describe-nondet`), built once per test binary into `CARGO_TARGET_TMPDIR`. Returns the output dir.
+/// `describe-nondet`), built once per test binary into `CARGO_TARGET_TMPDIR`, under [`BUILD_BOUND`]. Returns the
+/// output dir.
 pub fn fixture_components() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
+        let _wd = init_testkit::watchdog::arm("setup: the fixture components' wasm build", BUILD_BOUND);
         let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("selfmap-ext");
         cargo_build_wasm(&fixtures().join("ext"), &target);
         target.join("wasm32-wasip2/debug")
@@ -88,10 +103,12 @@ pub fn fixture_components() -> &'static Path {
 }
 
 /// The seed's `count-lines` template (WP0), built as the brief says:
-/// `CARGO_TARGET_DIR=seed/target cargo build --offline --target wasm32-wasip2` inside `seed/ext`.
+/// `CARGO_TARGET_DIR=seed/target cargo build --offline --target wasm32-wasip2` inside `seed/ext`, under
+/// [`BUILD_BOUND`].
 pub fn count_lines_wasm() -> &'static Path {
     static P: OnceLock<PathBuf> = OnceLock::new();
     P.get_or_init(|| {
+        let _wd = init_testkit::watchdog::arm("setup: the count-lines wasm build", BUILD_BOUND);
         let target = repo().join("seed/target");
         cargo_build_wasm(&repo().join("seed/ext"), &target);
         target.join("wasm32-wasip2/debug/count_lines.wasm")

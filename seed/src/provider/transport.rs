@@ -148,10 +148,12 @@ pub struct EventStream<'a> {
 pub fn stream<'a>(
     p: &'a dyn Provider,
     t: &'a Transport,
-    req: HttpRequest,
+    mut req: HttpRequest,
     cx: Cx,
     abort: &'a Abort,
 ) -> EventStream<'a> {
+    // PV-19 L6 (`INIT_TEST_BAD_REQUEST`, test mode only): armed at boot, never in a normal body.
+    super::badreq::apply(p.info().api, &mut req);
     EventStream {
         p,
         t,

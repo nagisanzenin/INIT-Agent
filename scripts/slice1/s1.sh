@@ -356,7 +356,7 @@ fi
 set +e
 /usr/bin/python3 -I "$REPO/scripts/slice1/drive.py" --bin "$RH/bin/init-root" --rh "$RH" --home "$REAL_HOME" \
   --line "$LINE" --expect "$EXPECT" --timeout "$TMO" --out "$D/attach.jsonl" $UNTIL \
-  --spend-sock "$RH/run/egress.sock" --spend-max-musd "$SPEND_MAX_MUSD" >"$D/drive.json"
+  --spend-poll --spend-max-musd "$SPEND_MAX_MUSD" >"$D/drive.json"
 DRC=$?
 set -e
 log "drive: $(cat "$D/drive.json")"
@@ -374,7 +374,7 @@ fi
 [ $PROD = 1 ] && sleep 5 && balance after
 
 # ---------------------------------------------------------------- evidence
-curl -s --max-time 5 --unix-socket "$RH/run/egress.sock" http://root/_root/ceilings >"$D/ceilings.json" || true
+"${RENV[@]}" "$RH/bin/init-root" egress stats >"$D/ceilings.json" 2>/dev/null || true # the egress socket serves the kernel only
 curl -s --max-time 5 --unix-socket "$IH/run/proxy.sock" http://proxy/_init/stats >"$D/proxy-stats.json" || true
 "${RENV[@]}" "$RH/bin/init-root" egress stats >"$D/egress-stats.json" 2>&1 || true
 "${RENV[@]}" "$RH/bin/init-root" ledger >"$D/ledger.json" 2>&1 || true

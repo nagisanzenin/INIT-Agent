@@ -133,6 +133,25 @@ pub struct App {
     /// v0.5.3: the line whose `/word` the TUI did not know, held once ([`Slash::Ask`]); Enter on the
     /// same line again sends it.
     slash_asked: Option<String>,
+    /// The §4.3 review (S1): the box was empty at some point after the Root's background-consent question showed, so
+    /// a line in it now was typed after the question, not before (a `yes` meant for the agent).
+    consent_fresh: bool,
+}
+
+/// One row that goes up into the scrollback. The §4.3 review (S3): a row wider than the terminal (a `Kind::Copy`: an
+/// address or command to copy) is written whole, for the terminal to wrap, so a copy is one piece. What it covers below
+/// is cleared first (the live region, redrawn in full after a commit), and nothing is cleared after it: at a width's
+/// multiple the cursor waits on the last column, where an erase would take the last character.
+fn write_up<W: Write>(out: &mut W, l: &Line, w: usize, no_color: bool) -> io::Result<()> {
+    let whole = l.width() > w;
+    if whole {
+        out.queue(Clear(ClearType::FromCursorDown))?;
+    }
+    term::write_line(out, l, no_color)?;
+    if !whole {
+        out.queue(Clear(ClearType::UntilNewLine))?;
+    }
+    out.write_all(b"\r\n")
 }
 
 /// v0.5.1: `init-root <args>` as the owner types it in a terminal, the same form the Root prints
@@ -236,15 +255,96 @@ pub(crate) fn start_hint_on(root_home: &std::path::Path, home: Option<&str>, os:
 
 /// TUI-FIX (v0.5.1 user session): `/panic` asks first, in TTY mode. What it does, how to confirm,
 /// how to cancel; the Root's own semantics are unchanged (root/root.md §3.9).
-/// v0.5.4 (round 8): what the Root's PANIC line means, in plain words.
-pub const PANIC_PLAIN: &str = "in plain words: INIT killed every process it holds (the agent, its tools and its builds) and \
-    closed its network; a process that left its group is not killed, and an \"escapee\" line names it if there is one";
+/// v0.5.4 (round 8): what the Root's PANIC line means, in plain words. v0.6.0 (PANICHOLD): true in every state. On macOS
+/// the Root stops what it holds, and a program the agent started outside those process groups can outlive the panic (a
+/// body built before v0.6.0 runs each tool call so; any body's `setsid` or background job): the Root reports it, with the
+/// command to stop it, and never kills it. "its tools and its builds, closed its network" was more than that. On Linux
+/// each instance's pid namespace ends with it, and every program the agent started with it.
+/// REV-J J2-S3: both are scoped to the sandbox: under full access a program the agent handed to a service outside it
+/// (a tmux server, Docker, sshd) is neither stopped nor reported.
+#[cfg(target_os = "macos")]
+pub const PANIC_PLAIN: &str = "in plain words: INIT stopped the agent and cut its connection to the model. A program that runs \
+    outside the process groups INIT holds can keep running: if INIT still finds one in the agent's sandbox 2 seconds later, it \
+    reports it and does not kill it, and the alert gives the command to stop it";
+#[cfg(not(target_os = "macos"))]
+pub const PANIC_PLAIN: &str = "in plain words: INIT stopped the agent and every program running in its sandbox, and cut its \
+    connection to the model";
 pub const DETAILS_EARLIER: &str = "earlier activities: Ctrl-O, then j/k to move and Enter to open one";
-pub const RESUME_PLAIN: &str = "in plain words: the agent restarts on the last version that passed INIT's audit";
+/// v0.6.0 (U2; user session v0.5.6-new: inside Ctrl-O, the only line under the turn said to press Ctrl-O): the same line as
+/// the transcript view draws it.
+pub const DETAILS_EARLIER_HERE: &str = "earlier activities are above: k moves up to one, Enter opens it";
+/// v0.6.0 (user sessions v0.6.0-new and us-new2: "audited-good", "recorded as good" and "last-known-good" on one screen for
+/// two versions; the kept change silently stopped after /panic and /resume): the plain names the TUI gives the Root's
+/// pointers, one per version: `audited` (the newest tuple that passed a sealed audit; genesis by definition until one
+/// does), `settled` (the free path), `lkg` (the newest kept version), `genesis`.
+fn version_name(pointer: Option<&str>) -> &'static str {
+    match pointer {
+        Some("audited") => "the last version INIT checked in full",
+        Some("settled") => "the last settled version",
+        Some("lkg") => "your last kept change",
+        Some("genesis") => "the version INIT was installed with",
+        _ => "the version /resume picks",
+    }
+}
 
-pub const PANIC_ASK: &str = "[tui] /panic is the emergency stop: it kills every agent process and all model spend now, \
-    lowers the agent's autonomy level one step (when it is above L0), and /resume later restarts it on its last \
-    audited-good version (in free mode: the settled one, else the last known-good). \
+/// PAUSEFIX (seed loop `serve`, `has_pending_work`, f1cc8501) and REV-K K-S2: a body the panic stopped in the middle of a
+/// tool call or a model reply carries the task on at boot with no owner line; not a paused or ended task, and a request in
+/// flight may end as a reported failure first (the panic closes the model connection just before it kills the agent), and
+/// then the agent waits. So a possibility the owner must expect, not a rule.
+pub const RESUME_CARRIES_ON: &str = "the agent may carry on the task the panic interrupted, without waiting for you (Esc pauses it)";
+
+/// `/resume`'s plain line: what runs after it (the Root's own pick, `status.resume`, else `audited`), whether the newest
+/// kept version stops running and the one command that brings it back (only when it is not what runs), and the carried-on
+/// task. Without a Root status, what is true in every state.
+pub fn resume_plain(text: &str, status: Option<&serde_json::Value>) -> String {
+    // REV-L L-S3: the ids come from the Root's own resume line (the one these words follow), not from a cached status that
+    // a poll may not have refreshed; a cached status that names another resume target makes the line give no id at all
+    let word = |s: &str| s.split(|c: char| c.is_whitespace() || c == '.' || c == ';').next().filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric())).map(str::to_string);
+    let target = text.split_once("restarts on the ").and_then(|(_, r)| r.split_once(" tuple ")).and_then(|(p, r)| Some((p.to_string(), word(r)?)));
+    let lkg = text.split_once("The last-known-good tuple ").and_then(|(_, r)| word(r));
+    let cached = status.map(|s| &s["resume"]).filter(|r| r.is_object()).and_then(|r| r["tuple"].as_str())
+        .or_else(|| status.and_then(|s| s["tuples"]["audited"].as_str()));
+    let agrees = |to: &str| cached.is_none_or(|c| c == to);
+    match target {
+        Some((p, to)) if agrees(&to) => {
+            let name = version_name(Some(match p.as_str() {
+                "audited-good" => "audited",
+                "settled" => "settled",
+                "last-known-good" => "lkg",
+                "genesis" | "first" => "genesis",
+                _ => "",
+            }));
+            match lkg.filter(|l| *l != to) {
+                Some(l) => format!("in plain words: the agent restarts on {name} {to}; your last kept change {l} stops running until you type \
+                    /rollback lkg (your files are not touched); {RESUME_CARRIES_ON}"),
+                None => format!("in plain words: the agent restarts on {name} {to}, and nothing you kept stops running; {RESUME_CARRIES_ON}"),
+            }
+        }
+        _ => format!("in plain words: the agent restarts on the last version INIT checked in full (on a fresh install, the one it was \
+            installed with; in free mode, the last settled one, else the newest kept version); {RESUME_CARRIES_ON}"),
+    }
+}
+
+/// us-new2 (`/rollback lkg` "showed no result"): under the Root's `rolling the whole system back to the <name> tuple <id>`,
+/// what now runs, in plain words (an owner's rollback is its choice, and nothing here calls it anything else).
+pub fn rollback_plain(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("[root] rolling the whole system back to the ")?;
+    let (name, rest) = rest.split_once(" tuple ")?;
+    let id = rest.split_whitespace().next().filter(|i| i.chars().all(|c| c.is_ascii_alphanumeric()))?;
+    let what = match name {
+        "lkg" => "the newest kept version",
+        "settled" => "the last settled version",
+        "twin" => "the twin",
+        _ => return None,
+    };
+    Some(format!("in plain words: the agent restarts now on {what} {id}; /root status shows what runs once it is up"))
+}
+
+pub const PANIC_ASK: &str = "[tui] /panic is the emergency stop: it stops the agent and all model spend now, \
+    lowers the agent's autonomy level one step (when it is above L0), and /resume later restarts it on the last version \
+    INIT checked in full (on a fresh install, the one it was installed with; in free mode, the last settled one, else the \
+    newest kept version); after /resume the agent may carry on the task the panic interrupted, without waiting for you \
+    (Esc pauses it). \
     To stop only the current run use /stop; to stop the agent without a demotion, /root stop. \
     Type panic and press Enter to stop everything now; Esc or any other line cancels.";
 
@@ -257,22 +357,27 @@ pub fn panic_ask_text(status: Option<&serde_json::Value>) -> String {
     let t = status.map(|s| &s["tuples"]);
     let cur = t.and_then(|t| t["current"].as_str());
     let (to, name) = match status.map(|s| &s["resume"]).filter(|r| r.is_object()) {
-        Some(r) => (r["tuple"].as_str(), match r["pointer"].as_str() {
-            Some("audited") => "audited-good",
-            Some("settled") => "settled",
-            Some("lkg") => "last known-good",
-            Some("genesis") => "first",
-            _ => "known-good",
-        }),
-        None => (t.and_then(|t| t["audited"].as_str()), "audited-good"),
+        Some(r) => (r["tuple"].as_str(), version_name(r["pointer"].as_str())),
+        None => (t.and_then(|t| t["audited"].as_str()), version_name(Some("audited"))),
     };
     match (cur, to) {
         (Some(c), Some(a)) if c != a => {
+            // v0.6.0 (user sessions v0.5.6: "four different IDs"; nothing said how to get a dropped change back): each
+            // version with its body, the commit the status bar shows (`body_sha`, from a v0.6.0 Root), and the way back
+            let body = |id: &str| {
+                let b = status.and_then(|s| ["current", "lkg", "audited"].into_iter().find(|k| t.is_some_and(|t| t[*k] == id))
+                    .and_then(|k| s["body_sha"][k].as_str())).filter(|b| !b.is_empty());
+                b.map(|b| format!(" (body {})", crate::render::sanitize::plain(&b.chars().take(12).collect::<String>(), 0))).unwrap_or_default()
+            };
+            let (bc, ba) = (body(c), body(a));
+            let kept = t.is_some_and(|t| t["lkg"] == c);
+            let back = if kept { ", and /rollback lkg after /resume brings your last kept change back" } else { "" };
+            let who = if kept { "your last kept change" } else { "version" };
             let (c, a) = (crate::render::sanitize::plain(c, 0), crate::render::sanitize::plain(a, 0));
             let cut = PANIC_ASK.find(" Type panic").unwrap_or(PANIC_ASK.len());
             format!(
-                "{} What you lose: this agent runs version {c}, newer than the {name} {a}, so after /resume the \
-                 self-changes kept since {a} no longer run (they stay in the lineage; your files are not touched).{}",
+                "{} What you lose: this agent runs {who} {c}{bc}, newer than {name} {a}{ba}, so after /resume the \
+                 self-changes kept since {a} stop running (they stay in the lineage{back}; your files are not touched).{}",
                 &PANIC_ASK[..cut],
                 &PANIC_ASK[cut..]
             )
@@ -345,6 +450,7 @@ impl App {
             panic_ask: false,
             panic_held: Vec::new(),
             slash_asked: None,
+            consent_fresh: false,
         }
     }
 
@@ -364,13 +470,20 @@ impl App {
     /// v0.5.4 (round 8, user session v0.5.4 A): a Root notice relayed word for word, then, where its wording is the
     /// Root's own jargon, one plain line.
     fn root_notice_plain(&mut self, text: &str) {
-        if text.starts_with("PANIC") && text.contains("held-only build") {
+        if text.starts_with("PANIC at") {
             // root panic.rs: the Root signals only the pids and process groups it holds; zone.rs reports any
-            // process outside them that still matches the sweep rule as an `escapee` alert, and never kills it
+            // process outside them that still matches the sweep rule as an `escapee` alert, and never kills it.
+            // v0.6.0 (PANICHOLD): every Root PANIC line: a v0.6.0 Root's note ("… is reported, not killed") is macOS-only.
+            // REV-J J2-N3: not after "PANIC (latched at …) found at Root start", where this run stopped nothing
             self.info_block(PANIC_PLAIN);
         }
-        if text.starts_with("[root] resumed after panic") && text.contains("audited-good") {
-            self.info_block(RESUME_PLAIN);
+        // REV-L: only when the Root says the zone restarts (a halted resume starts nothing)
+        if text.starts_with("[root] resumed after panic") && (text.contains("the zone restarts on the ") || text.contains("starts as a first start does")) {
+            let line = resume_plain(text, self.info.status.as_ref());
+            self.info_block(line);
+        }
+        if let Some(line) = rollback_plain(text) {
+            self.info_block(line);
         }
     }
 
@@ -475,6 +588,7 @@ impl App {
                 // only the first attach's replay is from before this launch; a reconnect's ran during it
                 self.info.replaying = self.feed.replaying();
                 self.t.replaying = self.info.replaying;
+                self.t.gates.replaying = self.info.replaying;
                 self.info.replay_reconnect = !was_first;
                 self.t.replay_reconnect = !was_first;
                 for out in self.feed.on_frame(&raw, v) {
@@ -482,6 +596,7 @@ impl App {
                 }
                 self.info.replaying = false;
                 self.t.replaying = false;
+                self.t.gates.replaying = false;
                 if was_first && self.feed.attaches == 1 && self.lat.first_paint_ms.is_none() {
                     self.need_first_paint = true;
                 }
@@ -499,6 +614,7 @@ impl App {
                 };
                 let was = self.info.status.as_ref().and_then(|s| s["slot"].as_str().map(str::to_string));
                 let by = down(v["slot"].as_str()).filter(|_| down(was.as_deref()).is_none());
+                time::set_utc_offset(v["root"]["utc_offset_s"].as_i64()); // v0.6.0 (U2): the owner's clock
                 self.info.on_status(v, now);
                 if let Some(by) = by {
                     let now_ms = Self::now_ms();
@@ -515,6 +631,7 @@ impl App {
             }
             Ev::Egress(v) => {
                 self.info.on_egress(v);
+                self.t.gates.on_ledger(self.info.gate_day_musd().map(|m| (m, self.info.day_starts_at()))); // v0.6.0 (U2): a kept change's spend
                 for s in self.info.ceiling_notices(Self::now_ms()) {
                     self.t.push(Kind::Notice { class: Class::Ceiling, level: "alert".into(), text: s, src: Some("tui".into()) }, Self::now_ms());
                 }
@@ -530,7 +647,16 @@ impl App {
             // hidden key field would take its keys): the answer runs when the confirmation is over
             Ev::Setup { op, result } if self.panic_ask => self.panic_held.push((op, result)),
             Ev::Setup { op, result } => {
-                let outs = self.setup.on_answer(op, result);
+                let asked = self.setup.awaiting().is_some();
+                let mut outs = self.setup.on_answer(op, result);
+                if !asked && self.setup.awaiting().is_some() {
+                    // the §4.3 review (S1): the Root's background-consent question, asked only with no other question
+                    // waiting for the owner, and answered only by a line typed after it showed
+                    if self.prompt_pending() {
+                        outs = self.setup.consent_not_now();
+                    }
+                    self.consent_fresh = self.ed.is_empty();
+                }
                 self.setup_outs(outs);
                 let _ = self.poll.send(PollCmd::Status);
             }
@@ -636,13 +762,35 @@ impl App {
                 }
                 Frame::Notice { level, text, code, ts, data } => {
                     let src = proto::src(&v);
+                    // Lane AUTH §5.2: the Root's sign-in result; a sign-in without background consent asks for it once
+                    if src == Some("root")
+                        && code.as_deref() == Some("login")
+                        && !self.info.replaying
+                        && let Some(d) = &data
+                    {
+                        let outs = self.setup.on_login_notice(d);
+                        self.setup_outs(outs);
+                    }
                     // TUI-OBSERVE: a kernel notice with data about a self-change goes to the gate track
                     // (§3.10a); a change that ended becomes one line. Never data the Root stamped.
                     if src != Some("root")
                         && let Some(d) = &data
                     {
+                        // v0.6.0: a hand-off, a kept change or a rollback moved the body that runs: the status bar's
+                        // body follows, and the Root's tuples (its `lkg` tag) are asked for now, not at the next poll
+                        if self.info.on_body_notice(d) {
+                            let _ = self.poll.send(PollCmd::Status);
+                        }
                         let at = ts.as_deref().and_then(time::parse_rfc3339).unwrap_or(now_ms);
                         if let Some(done) = self.t.gates.on_notice(d, at) {
+                            // v0.6.0 (U2): before the first step runs, how long the checks take and what they spend.
+                            // Never for a replayed start (the §4.3 review, S2): that change ran before, it is not "now"
+                            if d["kind"] == "gate_start"
+                                && !self.info.replaying
+                                && let Some(text) = d["sha"].as_str().and_then(|s| self.t.gates.announcement(s))
+                            {
+                                self.t.notice("info", &text, Some("tui"), None, now_ms);
+                            }
                             for r in done {
                                 self.t.push(Kind::Gate(Box::new(r)), now_ms);
                             }
@@ -674,8 +822,9 @@ impl App {
                     }
                     // v0.5.2: the status bar's body follows a panic, a resume or a restart, and the
                     // kernel's own `/status` line
+                    let mut status_line = false;
                     if src == Some("kernel") {
-                        self.info.on_kernel_status_line(&text);
+                        status_line = self.info.on_kernel_status_line(&text);
                     } else if crate::notice::restarts_agent(&text, src, code.as_deref()) {
                         self.info.on_root_restart_notice();
                         // v0.5.4 (user session v0.5.4 A): a panic or a halt killed the kernel that ran the checks, and a
@@ -700,6 +849,18 @@ impl App {
                     self.t.notice(&level, &text, src, code.as_deref(), now_ms);
                     if src == Some("root") {
                         self.root_notice_plain(&text);
+                        if !self.info.replaying {
+                            let outs = self.acc.on_root_notice(&text); // v0.6.0 (U2): `/undo <id>` takes `confirm` too
+                            self.access_outs(outs);
+                        }
+                    }
+                    // v0.6.0 (user session v0.5.6-new, finding 2): under the kernel's `/status` line, the Root's view in
+                    // plain words: the version that runs, its body, why, and the way back to a kept change it left
+                    if status_line
+                        && !self.info.replaying
+                        && let Some(l) = crate::render::status::version_line(self.info.status.as_ref())
+                    {
+                        self.info_block(l);
                     }
                     if src != Some("kernel") && (text.starts_with("[root]") || text.starts_with("PANIC")) {
                         let _ = self.poll.send(PollCmd::Status);
@@ -906,6 +1067,16 @@ impl App {
             Action::Help => self.overlay = true,
             Action::None => {}
         }
+        if self.ed.is_empty() {
+            self.consent_fresh = true; // S1: what the box holds from here on was typed after any question shown
+        }
+    }
+
+    /// A question waits for the owner's answer: the agent's (open, held back, or answered in their own words), `/panic`'s
+    /// word, the Root's `/undo` or access confirmation, or the hidden key field.
+    fn prompt_pending(&self) -> bool {
+        self.ed.picker.is_some() || self.ed.picker_next.is_some() || self.ed.waiting.is_some() || self.secret.is_some()
+            || self.panic_ask || self.acc.holds_lines() || self.acc.awaiting().is_some()
     }
 
     /// The hidden key field (UX-KEYMODEL): typed and pasted bytes go to `secret`; the box shows only a mask.
@@ -971,6 +1142,9 @@ impl App {
                 setup::Out::Send(req) => conn::spawn_setup(conn::sock(&self.o.root_home), req, self.tx.clone()),
                 setup::Out::SendKey { provider, secret } => conn::spawn_key(conn::sock(&self.o.root_home), provider, secret, self.tx.clone()),
                 setup::Out::Info(t) => self.info_block(format!("[setup] {t}")),
+                setup::Out::Copy(t) => {
+                    self.t.push(Kind::Copy(t), now_ms);
+                }
                 setup::Out::Warn(t) => self.t.notice("warn", &format!("[setup] {t}"), Some("tui"), None, now_ms),
                 setup::Out::Error(t) => {
                     self.t.push(Kind::Error(format!("[setup] {t}")), now_ms);
@@ -1030,6 +1204,11 @@ impl App {
             self.details();
             return;
         }
+        if matches!(text.trim(), "/quit" | "/exit") {
+            // v0.6.0 (U2; user session v0.5.6-new): Ctrl-D's quit, as a command
+            self.ed.clear();
+            return self.quit();
+        }
         if text.trim() == "/help" {
             // v0.5.2: the commands, locally (the unknown-command answer points here)
             self.ed.push_history(&text);
@@ -1038,6 +1217,8 @@ impl App {
             self.t.push(Kind::Table { title, rows }, Self::now_ms());
             return;
         }
+        // v0.6.0 (U2): `confirm` after the Root asked to confirm `/undo <id>` is that line's confirm form
+        let text = self.acc.undo_line(&text).unwrap_or(text);
         let kind = proto::line_kind(&text, self.info.rootish());
         let now = Instant::now();
         if kind != LineKind::Panic && self.acc.holds_lines() {
@@ -1057,6 +1238,21 @@ impl App {
         }
         if kind != LineKind::Panic && self.setup.busy() {
             self.set_hint("waiting for the Root (setup request); your text is kept", 3);
+            return;
+        }
+        // the §4.3 review (S1): the Root's background-consent question takes only its phrase, typed after the question
+        // showed, with no other question waiting. Any other line ends it (background use stays off) and is back in the
+        // box, unsent: the owner may have meant it for the agent.
+        if kind != LineKind::Panic
+            && let Some((p, phrase)) = self.setup.awaiting()
+            && !matches!(text.trim(), "/cancel" | "/skip")
+            && !(self.consent_fresh && !self.prompt_pending() && text.trim() == phrase)
+        {
+            let p = p.to_string();
+            let outs = self.setup.cancel();
+            self.ed.set(&text);
+            self.setup_outs(outs);
+            self.info_block(format!("[setup] your line was not sent and is back in the box (Enter sends it); /login {p} background on asks again"));
             return;
         }
         if kind != LineKind::Panic
@@ -1330,6 +1526,7 @@ impl App {
             Some(PANIC_HINT.to_string())
         } else {
             self.hint.as_ref().map(|(s, _)| s.clone()).or_else(|| self.acc.awaiting().map(|p| format!("type {p} and press Enter to confirm; anything else cancels")))
+                .or_else(|| self.setup.awaiting().map(|(_, p)| format!("the Root asks (above): type `{p}` and press Enter to allow background use of the plan; anything else keeps it off")))
         };
         let ui = Ui { t: &self.t, tray: &self.tray, ed: &self.ed, info: &self.info, verbose: self.verbose, overlay: self.overlay, hint: hint.as_deref(), now, now_ms, no_color: self.o.no_color, spin };
         let region = live::region(&ui, w, h);
@@ -1342,9 +1539,7 @@ impl App {
         }
         let full = self.need_full || !commits.is_empty();
         for l in &commits {
-            term::write_line(out, l, self.o.no_color)?;
-            out.queue(Clear(ClearType::UntilNewLine))?;
-            out.write_all(b"\r\n")?;
+            write_up(out, l, w, self.o.no_color)?;
         }
         let n = region.rows.len();
         for (i, l) in region.rows.iter().enumerate() {
@@ -1397,9 +1592,7 @@ impl App {
         rows.extend(live::live_rows(&self.t, w, self.verbose, now, spin));
         rows.extend(live::goodbye(&self.info, w, self.ever_attached && self.exit != Some(76)));
         for l in &rows {
-            term::write_line(out, l, self.o.no_color)?;
-            out.queue(Clear(ClearType::UntilNewLine))?;
-            out.write_all(b"\r\n")?;
+            write_up(out, l, w, self.o.no_color)?;
         }
         out.queue(Show)?;
         out.queue(EndSynchronizedUpdate)?;
@@ -1477,6 +1670,7 @@ impl App {
                 Err(RecvTimeoutError::Disconnected) => return 1,
             }
             if let Some(code) = self.exit {
+                term::exit_within(term::QUIT_GRACE, code); // v0.6.0 (U1): `leave` cannot hold the exit up
                 let _ = self.leave(out);
                 return code;
             }
@@ -1490,25 +1684,42 @@ impl App {
     }
 }
 
+/// The terminal went away: the main loop detaches and exits 0 (§5), and if it is stuck, `exit_now`
+/// ends the process after `GONE_GRACE`.
+fn hang_up(tx: &Sender<Ev>) {
+    let _ = tx.send(Ev::Signal(signal_hook::consts::SIGHUP));
+    term::exit_within(term::GONE_GRACE, 0);
+}
+
 /// The input thread: crossterm events, polled so that a cursor-position query can take the reader
-/// in between (the resize path).
+/// in between (the resize path). v0.6.0 (U1): it waits on the terminal itself (`term::wait_tty`) and
+/// asks crossterm only for what it holds or can read at once, so a terminal that hangs up is seen
+/// here and does not reach crossterm's read loop, which would spin on it for ever.
 fn spawn_input(tx: Sender<Ev>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
+        // up to 20 ms for the reader after the terminal said input is waiting (a cursor-position query
+        // may hold it); no wait otherwise, which also picks up a resize within 20 ms
+        let mut reader_wait = Duration::ZERO;
         while !stop.load(Ordering::SeqCst) {
-            match event::poll(Duration::from_millis(20)) {
+            match event::poll(reader_wait) {
                 Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => {
-                    let _ = tx.send(Ev::Signal(signal_hook::consts::SIGHUP)); // the terminal went away
-                    return;
+                Ok(false) => {
+                    reader_wait = match term::wait_tty(Duration::from_millis(20)) {
+                        term::Tty::Gone => return hang_up(&tx),
+                        term::Tty::Input => Duration::from_millis(20),
+                        term::Tty::Quiet => Duration::ZERO,
+                    };
+                    continue;
                 }
+                Err(_) => return hang_up(&tx),
             }
+            reader_wait = Duration::ZERO;
             let ev = match event::read() {
                 Ok(Event::Key(k)) => Ev::Key(k, Instant::now()),
                 Ok(Event::Paste(s)) => Ev::Paste(s, Instant::now()),
                 Ok(Event::Resize(w, h)) => Ev::Resize(w, h),
                 Ok(_) => continue,
-                Err(_) => Ev::Signal(signal_hook::consts::SIGHUP),
+                Err(_) => return hang_up(&tx),
             };
             if tx.send(ev).is_err() {
                 return;
@@ -1517,12 +1728,33 @@ fn spawn_input(tx: Sender<Ev>, stop: Arc<AtomicBool>) {
     });
 }
 
+/// v0.6.0 (U1): the backstop for a thread stuck in crossterm's reader (the input thread, or the main
+/// loop in `resize`'s cursor-position query when the terminal hangs up during it): every 100 ms it
+/// asks whether the terminal is gone, without crossterm, and if so hangs up.
+fn spawn_watch(tx: Sender<Ev>, stop: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            if term::wait_tty(Duration::ZERO) == term::Tty::Gone {
+                return hang_up(&tx);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+/// SIGINT goes to the main loop (Ctrl-C's rules); SIGTERM and SIGHUP too, and from v0.6.0 (U1) they
+/// also bound the exit (`term::exit_within`): before, only the main loop acted on them, and a main
+/// loop stuck in crossterm's reader ignored them until SIGKILL (the v0.5.6 user session).
 pub fn spawn_signals(tx: Sender<Ev>) {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let Ok(mut sigs) = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP]) else { return };
     std::thread::spawn(move || {
         for s in sigs.forever() {
-            if tx.send(Ev::Signal(s)).is_err() {
+            let sent = tx.send(Ev::Signal(s)).is_ok();
+            if s != SIGINT {
+                term::exit_within(term::QUIT_GRACE, 0);
+            }
+            if !sent {
                 return;
             }
         }
@@ -1545,15 +1777,17 @@ pub fn run(o: Opts) -> i32 {
     conn::spawn_poller(conn::sock(&app.o.root_home), prx, tx.clone());
     let stop = Arc::new(AtomicBool::new(false));
     spawn_input(tx.clone(), stop.clone());
+    spawn_watch(tx.clone(), stop.clone());
     spawn_signals(tx);
     let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout());
     let code = app.run_loop(&rx, &mut out);
+    term::exit_within(term::QUIT_GRACE, code); // v0.6.0 (U1): also after a failed render
     let _ = out.flush();
     stop.store(true, Ordering::SeqCst);
     let _ = ptx.send(PollCmd::Stop);
     term::restore(); // the cursor is already below the goodbye line (`App::leave`)
     if latency {
-        eprint!("{}", app.lat.report());
+        let _ = io::stderr().write_all(app.lat.report().as_bytes()); // `eprint!` panics on a terminal that is gone
     }
     code
 }

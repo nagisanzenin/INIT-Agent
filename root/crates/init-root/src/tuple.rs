@@ -25,18 +25,29 @@ pub struct Ptrs {
     pub settled: Option<String>,
     /// ADR-011 Evaluation plan: the frozen twin, moved only by a `twin` record (X9: freeze, owner re-freeze).
     pub twin: Option<String>,
+    /// v0.6.0 (user session v0.5.6-new, finding 2): the newest `rollback` (`at`, `from`, `to`, `target`, `reason`) while
+    /// `current` is the tuple it moved to, so the owner's status says why the system runs it; a formed `tuple` clears it.
+    pub rollback: Option<Value>,
 }
 
 impl Ptrs {
-    /// Folds one lineage record: `tuple` (formed, now current), `rollback.to`, `lkg`, `audited`.
+    /// Folds one lineage record: `tuple` (formed, now current), `rollback.to`, `lkg`, `audited`. Root records only
+    /// (INV-7; v0.6.0: a record another signer made never moves a pointer). The Root's own state is ptr.rs `Core`.
     pub fn apply(&mut self, r: &Value) {
+        if r["by"] != "root" {
+            return;
+        }
         let (d, s) = (&r["data"], |v: &Value| v.as_str().map(String::from));
         match r["kind"].as_str() {
             Some("tuple") => {
                 self.current = s(&d["id"]);
                 self.genesis = self.genesis.take().or_else(|| self.current.clone());
+                self.rollback = None;
             }
-            Some("rollback") => self.current = s(&d["to"]),
+            Some("rollback") => {
+                self.current = s(&d["to"]);
+                self.rollback = Some(json!({"at": r["at"], "from": d["from"], "reason": d["reason"], "target": d["target"], "to": d["to"]}));
+            }
             Some("lkg") => self.lkg = s(&d["tuple"]),
             Some("audited") => self.audited = s(&d["tuple"]),
             Some("settled") => self.settled = s(&d["tuple"]),
@@ -225,9 +236,15 @@ pub fn store_max(root: &Root) -> u64 {
     (lock(&root.st).charter.as_ref().map_or(8, |l| l.ch.quotas.store_max_gib).max(0) as u64) << 30
 }
 
+/// The start of a [`rollback`] refusal that halts as `Halted{panic_hold}` (sup.rs) rather than `no_tuple`.
+pub const PANIC_HOLD: &str = "panic_hold: ";
+
 /// §3.7.3 steps 2–3: the first of `want`, LKG, settled (ADR-011 §4.1), audited-good, genesis whose blobs verify, with its kernel
 /// installed. Returns the id and the `rollback` record data; the caller appends it (and so moves `current`).
 /// L2b (D9, INV-10): after an owner upgrade, genesis is taken with the newest upgrade's kernel ([`genesis_on`]).
+/// v0.6.0 (the coordinator's decision, 2026-11-03): when the target this order reaches is a tuple the owner panicked from
+/// (ptr.rs `panic_from`, every panic's), an automatic rollback (a crash loop, a demotion) halts instead of rolling forward
+/// to it; the panic's resume and the owner's own resume (`owner_resume`) are the owner's choice and go there.
 pub fn rollback(root: &Root, want: &'static str, reason: &str) -> Result<(String, Value), String> {
     let p = lock(&root.sup.ptrs).clone();
     for target in order(want) {
@@ -237,6 +254,14 @@ pub fn rollback(root: &Root, want: &'static str, reason: &str) -> Result<(String
             _ => (id, Value::Null),
         };
         let Some(t) = load(&root.p.rh, &id).filter(|t| verify(&root.p.rh, t)) else { continue };
+        if let Some(u) = lock(&root.sup.ptrs).retired_by(&t["kernel"]) { // INV-10 (v0.6.0): never a kernel an upgrade replaced
+            util::log(&root.p.rh, "warn", &format!("rollback: {target} {id} runs a kernel the owner upgrade {u} replaced; passed over"));
+            continue;
+        }
+        if !matches!(reason, "panic" | "panic_resume" | "owner_resume") && lock(&root.sup.ptrs).panic_held(&id) {
+            return Err(format!("{PANIC_HOLD}the {} tuple {id} is the one the owner panicked from: the Root halts rather than roll forward \
+                to it; /resume runs it, as the owner's choice", pointer_name(target)));
+        }
         install_kernel(&root.p, &t).map_err(|e| format!("install {id}: {e}"))?;
         let mut d = json!({"from": p.current, "reason": reason, "target": target, "to": id});
         if !upgrade.is_null() {
@@ -382,6 +407,8 @@ pub fn undo_kept(root: &Root) -> Result<(String, String), String> {
     }
     let rec = root.append_locked(&mut lg, "root", "lkg", json!({"reason": "owner_rollback", "tuple": to, "undo": undone})).map_err(lin)?;
     drop(lg);
+    // test builds (`INIT_FAULT`): the Root ends after the owner's durable record, before the restart it queues
+    crate::lineage::env_fault("root.undo_kept.after_lkg").map_err(lin)?;
     root.after(&rec);
     Ok((to, undone))
 }
@@ -460,16 +487,26 @@ pub fn promoted(root: &Root, d: &Value) -> Option<(Value, bool)> {
 
 /// V10 (v0.5.3): an owner `/rollback` of a kept change ([`undo_kept`]) moved `lkg` back, and the zone has not restarted
 /// on it yet: the newest Root `lkg` record is `owner_rollback` and no `rollback` record has moved `current` to its
-/// tuple since, nor a `root_start` (the restart is queued in the Root that took the line, and ends with it). A promotion
-/// finishing then was built on the change being undone, so it must not form a tuple or move `lkg` (sup.rs
-/// `kernel_append` refuses it; [`on_promotion`] re-checks under the lineage lock).
+/// tuple since, nor (v0.6.0: the target failed to verify and the restart fell back) from the undone tuple to another. A
+/// promotion finishing then was built on the change being undone, so it must not form a tuple or move `lkg` (sup.rs
+/// `kernel_append` refuses it; [`on_promotion`] re-checks under the lineage lock). v0.6.0 (lane E2): the owner's intent
+/// is the `lkg{owner_rollback}` record itself, so a Root that ends before the restart leaves it pending, and the next
+/// Root's start on current is that restart (sup.rs `replayed`); before v0.6.0 a `root_start` ended it and the next start
+/// ran the undone change. An owner upgrade's replace step (`tuple{upgrade}`) ends it too (ptr.rs).
 pub fn owner_rollback_pending(recs: &[Value]) -> bool {
-    let mut pending: Option<&Value> = None;
+    let (mut pending, mut cur): (Option<(&Value, &Value)>, &Value) = (None, &Value::Null); // (the target, the undone tuple); current
     for r in recs.iter().filter(|r| r["by"] == "root") {
+        let d = &r["data"];
         match r["kind"].as_str() {
-            Some("lkg") => pending = (r["data"]["reason"] == "owner_rollback").then_some(&r["data"]["tuple"]),
-            Some("rollback") if pending.is_some_and(|t| *t == r["data"]["to"]) => pending = None,
-            Some("root_start") => pending = None,
+            Some("lkg") => pending = (d["reason"] == "owner_rollback").then_some((&d["tuple"], &d["undo"])),
+            // the restart landed on the target, or (its target failed to verify) took the zone off the undone change
+            Some("rollback") if pending.is_some_and(|(t, u)| *t == d["to"] || (u.is_string() && u == cur && *u != d["to"])) => pending = None,
+            Some("tuple") if d["upgrade"]["id"].is_string() => pending = None,
+            _ => {}
+        }
+        match r["kind"].as_str() {
+            Some("tuple") => cur = &d["id"],
+            Some("rollback") => cur = &d["to"],
             _ => {}
         }
     }
@@ -548,6 +585,12 @@ fn admitted_bodies(tuples: &[Option<Value>]) -> Result<Vec<&str>, String> {
     Ok(bodies.into_iter().filter(|b| !b.is_empty()).collect())
 }
 
+/// The first 12 hex of a tuple's body source sha (`body.sha`, the commit the TUI shows as `body …`); None for a
+/// seedless body or a tuple not in the store.
+pub fn body12(rh: &Path, id: &str) -> Option<String> {
+    load(rh, id)?["body"]["sha"].as_str().filter(|s| !s.is_empty()).map(|s| s.chars().take(12).collect())
+}
+
 /// `tuple.get` (§4.1.3): ids and objects.
 pub fn get(root: &Root) -> Value {
     let p = lock(&root.sup.ptrs).clone();
@@ -559,8 +602,27 @@ pub fn get(root: &Root) -> Value {
 mod tests {
     use super::*;
 
+    /// v0.6.0 (user session v0.5.6-new, finding 2): the pointers keep the rollback that put `current` where it is (a panic
+    /// resume's, with its time), and forget it once a tuple forms; LKG stays where the records put it.
+    #[test]
+    fn the_pointers_keep_the_rollback_that_moved_current() {
+        let r = |kind: &str, data: Value| json!({"at": "2026-11-01T16:32:29.519Z", "by": "root", "data": data, "kind": kind});
+        let mut p = Ptrs::default();
+        for rec in [r("tuple", json!({"id": "t0"})), r("lkg", json!({"tuple": "t0"})), r("audited", json!({"tuple": "t0"})),
+            r("tuple", json!({"id": "t1"})), r("lkg", json!({"tuple": "t1"}))] {
+            p.apply(&rec);
+        }
+        assert_eq!(p.rollback, None);
+        p.apply(&r("rollback", json!({"from": "t1", "reason": "panic", "target": "audited", "to": "t0"})));
+        assert_eq!((p.current.as_deref(), p.lkg.as_deref()), (Some("t0"), Some("t1")), "a panic resume does not move LKG");
+        assert_eq!(p.rollback, Some(json!({"at": "2026-11-01T16:32:29.519Z", "from": "t1", "reason": "panic", "target": "audited", "to": "t0"})));
+        p.apply(&r("tuple", json!({"id": "t2"})));
+        assert_eq!(p.rollback, None, "a new tuple runs: no rollback put it there");
+    }
+
     /// V10 (fails on c4797cc, which had no such state): from the owner's `lkg{owner_rollback}` until the zone restarts
-    /// on its tuple (`rollback{to}`), or the Root that queued that restart exits (`root_start`), a promotion is refused.
+    /// on its tuple (`rollback{to}`) a promotion is refused. v0.6.0: a Root restart (`root_start`) no longer ends it (the
+    /// next Root replays the restart, sup.rs `replayed`); an owner upgrade's replace step does.
     #[test]
     fn an_owner_rollback_is_pending_until_the_zone_restarts_on_it() {
         let r = |kind: &str, data: Value| json!({"by": "root", "data": data, "kind": kind});
@@ -572,14 +634,26 @@ mod tests {
         kernel.push(json!({"by": "kernel:000000000000", "data": {"to": "t0"}, "kind": "rollback"}));
         assert!(owner_rollback_pending(&kernel), "only the Root's records count");
         let mut other = recs.clone();
-        other.push(r("rollback", json!({"to": "t9"})));
-        assert!(owner_rollback_pending(&other), "a rollback elsewhere is not the restart on t0");
+        other.push(r("kernel_upgrade", json!({"to": "t9"})));
+        assert!(owner_rollback_pending(&other), "no rollback yet");
         let mut done = recs.clone();
         done.push(r("rollback", json!({"from": "t1", "target": "parent", "to": "t0"})));
         assert!(!owner_rollback_pending(&done), "the zone restarted on t0");
+        let mut fell_back = recs.clone();
+        fell_back.push(r("rollback", json!({"target": "settled", "to": "t9"})));
+        assert!(!owner_rollback_pending(&fell_back), "v0.6.0: t0 failed to verify and the restart took the zone off t1, to t9");
+        let mut same = recs.clone();
+        same.push(r("rollback", json!({"from": "t1", "target": "lkg", "to": "t1"})));
+        assert!(owner_rollback_pending(&same), "a restart on the undone change is not the owner's");
         let mut restarted = recs.clone();
         restarted.push(r("root_start", json!({})));
-        assert!(!owner_rollback_pending(&restarted), "the Root that queued the restart is gone");
+        assert!(owner_rollback_pending(&restarted), "v0.6.0: the next Root replays the restart; until then it waits");
+        let mut v056 = restarted.clone();
+        v056.push(r("rollback", json!({"from": "t1", "reason": "rollback_system", "target": "parent", "to": "t0"})));
+        assert!(!owner_rollback_pending(&v056), "review §4.3 N2: a v0.5.6 Root's /rollback lkg (LKG is t0) ends it, as the upgrade's refusal says");
+        let mut upgraded = recs.clone();
+        upgraded.push(r("tuple", json!({"id": "tU", "tuple": {}, "upgrade": {"id": "u-1"}})));
+        assert!(!owner_rollback_pending(&upgraded), "the owner upgraded from the tuple that runs");
         let mut moved = recs;
         moved.push(r("lkg", json!({"tuple": "t2"})));
         assert!(!owner_rollback_pending(&moved));
@@ -657,7 +731,7 @@ mod tests {
     #[test]
     fn the_rollback_target_follows_the_rollback_order() {
         let p = |lkg: Option<&str>, settled: Option<&str>, audited: Option<&str>| Ptrs { current: Some("tC".into()), lkg: lkg.map(Into::into),
-            audited: audited.map(Into::into), genesis: Some("tG".into()), settled: settled.map(Into::into), twin: None };
+            audited: audited.map(Into::into), genesis: Some("tG".into()), settled: settled.map(Into::into), twin: None, rollback: None };
         let t = |p: &Ptrs, want| rollback_target(p, want);
         assert_eq!(t(&p(Some("tL"), None, Some("tA")), "settled"), Some(("lkg", "tL".into())), "free path, nothing settled yet");
         assert_eq!(t(&p(Some("tL"), Some("tS"), Some("tA")), "settled"), Some(("settled", "tS".into())));
@@ -685,13 +759,15 @@ mod tests {
 
     #[test]
     fn pointers_fold_and_ids_are_stable() {
-        let r = |kind: &str, data: Value| json!({"kind": kind, "data": data});
+        let r = |kind: &str, data: Value| json!({"by": "root", "kind": kind, "data": data});
         let mut p = Ptrs::default();
         for rec in [r("tuple", json!({"id": "tA"})), r("lkg", json!({"tuple": "tA"})), r("audited", json!({"tuple": "tA"})),
             r("tuple", json!({"id": "tB"})), r("lkg", json!({"tuple": "tB"})), r("rollback", json!({"to": "tA"}))] {
             p.apply(&rec);
         }
-        assert_eq!(p, Ptrs { current: Some("tA".into()), lkg: Some("tB".into()), audited: Some("tA".into()), genesis: Some("tA".into()), settled: None, twin: None });
+        let rollback = Some(json!({"at": null, "from": null, "reason": null, "target": null, "to": "tA"}));
+        assert_eq!(p, Ptrs { current: Some("tA".into()), lkg: Some("tB".into()), audited: Some("tA".into()), genesis: Some("tA".into()), settled: None, twin: None,
+            rollback });
         p.apply(&r("settled", json!({"tuple": "tA"})));
         assert_eq!(p.settled.as_deref(), Some("tA"));
         let t = json!({"b": 1, "a": [2]});
@@ -723,7 +799,7 @@ mod tests {
         let (sa, sb) = (sha_of(&a).unwrap(), sha_of(&b).unwrap());
         let point = |kind: &str, t: &Value| {
             let id = save(&root.p.rh, t).unwrap();
-            let rec = if kind == "tuple" { json!({"kind": kind, "data": {"id": id}}) } else { json!({"kind": kind, "data": {"tuple": id}}) };
+            let rec = if kind == "tuple" { json!({"by": "root", "kind": kind, "data": {"id": id}}) } else { json!({"by": "root", "kind": kind, "data": {"tuple": id}}) };
             lock(&root.sup.ptrs).apply(&rec);
             id
         };
@@ -737,7 +813,7 @@ mod tests {
         // An old body-less genesis must not bypass the seeded current tuple.
         point("lkg", &json!({"body": {"binary": "", "sha": ""}, "ext": {"components": [], "set": null}, "v": 1}));
         assert!(unwatched_body(&root, &b).is_err());
-        lock(&root.sup.ptrs).lkg = Some("t000000000000".into());
+        lock(&root.sup.ptrs).apply(&json!({"by": "root", "kind": "lkg", "data": {"tuple": "t000000000000"}}));
         assert!(unwatched_body(&root, &b).is_err(), "a tuple that does not load");
         drop(root);
         let _ = fs::remove_dir_all(&dir); // exact path, created by test_home

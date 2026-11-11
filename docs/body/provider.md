@@ -35,14 +35,18 @@ The first real provider is DeepSeek (CONVENTIONS §5). This doc specifies its ad
 | File | Contents | Pure? |
 |---|---|---|
 | `mod.rs` | the `Provider` and `Decoder` traits, `Prompt`, the adapter lookup | yes |
-| `models.rs` | the `ModelInfo` table with `CacheProfile` values (§3.3). It is not a per-model *profile*: grown model-specific behavior goes in `src/profiles/<family>.rs`, the location kernel/selfmap.md inventories as `profile/<family>` (selfmap Q-P1, R1). The seed ships no profiles | yes |
+| `models.rs` | the fallback `ModelInfo` table with `CacheProfile` values (§3.3), the model descriptor (docs/provider-configuration.md), and the one-model-per-process selection. It is not a per-model *profile*: grown model-specific behavior goes in `src/profiles/<family>.rs`, the location kernel/selfmap.md inventories as `profile/<family>` (selfmap Q-P1, R1). The seed ships no profiles | yes |
+| `catalog.rs` (v0.6) | reads the Root's published catalog view, `INIT_HOME/root/catalog.json` (format: docs/root/catalog.md §5), into a `ModelInfo` (providers-v2 §3.3.1). The only module that knows the view's format. A disabled row (`enabled: false`) is refused with its `why_not` | yes (one file read) |
+| `dialect.rs` (v0.6) | the `Dialect` of each api and the table of every dialect this build implements (providers-v2 §3.3.1, §3.3.3–3.3.6): the Chat Completions rows (`chat/dialects.rs`); `anthropic`, `bedrock-mantle`, `vertex`, `foundry` and `anthropic-compat` for Messages; `openai`, `azure`, `bedrock-openai`, `xai`, `siwc` and `responses-compat` for Responses; `ai-studio` and `vertex` for Gemini generateContent. One field per request difference (below) | yes |
 | `handoff.rs` | the §3.10 filter, and the conversion from log blocks to normalized messages | yes |
 | `http.rs` | `send()`, response head parser, `ChunkedReader`, `Body` | I/O |
 | `sse.rs` | `SseReader` (WHATWG event-stream parser) | over `BufRead` |
 | `transport.rs` | `EventStream` iterator: connect, retry, backoff, timeouts, abort | I/O |
-| `deepseek.rs` | Chat Completions `build()` + `Decoder` | yes |
+| `chat/mod.rs` (v0.6; was `deepseek.rs`) | Chat Completions `build()` + `Decoder`, for every Chat dialect (§3.8.4) | yes |
+| `chat/dialects.rs` (v0.6) | the 21 Chat Completions dialect rows (§3.8.4) and the call-id rules | yes |
 | `anthropic.rs` | Messages `build()` + `Decoder` | yes |
 | `openai.rs` | Responses `build()` + `Decoder` | yes |
+| `gemini/mod.rs`, `gemini/parts.rs` (v0.6, PV-13) | Gemini generateContent `build()` + `Decoder` (`?alt=sse`), and the message ↔ `Content` mapping | yes |
 | `client.rs` | `Client`: one adapter plus the transport; it implements the loop's `ModelClient` seam (§3.4) | I/O |
 
 The normalized types (§3.2), `StreamEvent`, `ModelInfo`, `Effort`, `Purpose`, the byte-based `Request` (§3.3), the `ModelClient` trait and `Abort` (§3.11) live in `seed/src/model.rs`, shared with the loop, tools and context. `Api` is re-exported from `context::model`.
@@ -200,7 +204,7 @@ Notes are always appended and never rewritten. All three APIs accept them in the
 
 | Field | deepseek (and mock) | anthropic | openai |
 |---|---|---|---|
-| `strip_thinking_before_epoch` | false: DeepSeek returns 400 without `reasoning_content` in tool mode | true: stripping every thinking block before an epoch is valid under preserved thinking | true (conservative; UNVERIFIED whether older encrypted items stay valid) |
+| `strip_thinking_before_epoch` | false: DeepSeek's guide says it returns 400 without `reasoning_content` in tool mode (the 2026-11-10 UTC live runs saw DeepSeek accept a Chat Completions request whose reasoning was stripped, both for earlier turns and inside the open tool round); never stripping is the conservative choice | true: stripping every thinking block before an epoch is valid under preserved thinking | true (conservative; UNVERIFIED whether older encrypted items stay valid) |
 | `note_placement` | `UserMessage` | `MidSystemMessage` (both seed models support it) | `DeveloperMessage` |
 | `breakpoints` | `None` (automatic disk cache) | `Anthropic { max: 4 }` | `OpenAiExplicit { max: 4 }` (GPT-5.6 and later, which covers both seed models) |
 | `replay_raw_arguments` | true | false (input is an object) | true |
@@ -251,37 +255,86 @@ pub struct Request<'a> {
 #[derive(Clone, Copy)] pub enum Effort { Low, Medium, High, XHigh, Max }
 #[derive(Clone, Copy)] pub enum Purpose { Turn, Probe, Compaction }   // header x-init-purpose: turn | probe | compaction
 
-#[derive(Clone, Debug)]
+/// One model per body process (v0.6, providers-v2 §3.3.1): a row of the Root's catalog view, else of
+/// the fallback table below, else a model descriptor.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModelInfo {
-    pub provider: &'static str, pub api: Api, pub id: &'static str,
+    pub provider: &'static str, pub api: Api,
+    pub dialect: Dialect,            // always a dialect of `api` (providers-v2 §3.3.1)
+    pub id: &'static str,
+    pub route: &'static str,         // the proxy path, "/<provider>/<route>" ("/deepseek/chat/completions")
     pub context_window: u64, pub max_output: u32, pub default_max_tokens: u32,
-    pub default_effort: Effort, pub images: bool,
-    pub reasoning: ReasoningRule,
-    pub cache: CacheProfile,          // log-context §3.10.0; values in §3.2
+    pub default_effort: Effort,
+    pub effort: EffortMap,           // the wire value per level; None = not sent
+    pub images: bool,
+    pub replay: Replay,              // providers-v2 §3.3.8
+    pub edit_rule: EditRule,         // providers-v2 §3.3.12
+    pub cache: CacheProfile,         // log-context §3.10.0; values in §3.2
 }
-pub enum ReasoningRule {
-    PassBackPlain,     // DeepSeek: reasoning_content must be replayed whenever `tools` is present
-    SignedModelBound,  // Anthropic: replay thinking blocks unchanged, same model + unedited prefix only
-    EncryptedItems,    // OpenAI: replay reasoning items (encrypted_content) to the same model
-}
+pub enum Replay { Mandatory, MandatoryWithTools, Recommended, DropAfterFinal, None }
+pub enum Carrier { PlainField(&'static str), SignedBlock, EncryptedItem, ThoughtSignature, ReasoningDetails, InlineTags }
+pub enum EditRule { Free, ClosedRound }
 ```
 
-**Seed model table** (the boot check accepts exactly these; anything else exits 78, boot.md §3.4):
+v0.6 replaced `ReasoningRule {PassBackPlain, SignedModelBound, EncryptedItems}`, which nothing read, with `Replay` on
+the model (the catalog's `replay`) and `Carrier`, a property of the dialect (`Dialect::carrier`): `PassBackPlain` is
+`MandatoryWithTools` in `PlainField("reasoning_content")`, `SignedModelBound` is `Mandatory` in `SignedBlock`,
+`EncryptedItems` is `Recommended` in `EncryptedItem`. The renderers ask the dialect, never the provider's name: before
+v0.6 "DeepSeek's thinking fields" meant `provider` ∈ {`deepseek`, `mock`}.
 
-| provider | api | model id | context_window | max_output | default_max_tokens | default_effort | images | reasoning | source |
+**Fallback model table** (the boot check uses it when the Root publishes no catalog view, and always for `mock`;
+boot.md §3.4). A view's rows for these models must give exactly these values (test CDX-01), so a body sends the same
+bytes with or without the view:
+
+| provider | api · dialect | model id | context_window | max_output | default_max_tokens | default_effort | images | replay · edit rule | source |
 |---|---|---|---|---|---|---|---|---|---|
-| deepseek | chat_completions | `deepseek-flash` | 1,000,000 | 393,216 | 65,536 | High | yes | PassBackPlain | DeepSeek docs (served by DeepSeek-V4.1-Flash-1017) |
-| deepseek | chat_completions | `deepseek-v4-pro` | 1,000,000 | 393,216 | 65,536 | High | no | PassBackPlain | DeepSeek docs (DeepSeek-V4-Pro-0813) |
-| anthropic | messages | `claude-opus-5-5` | 1,000,000 | 128,000 | 64,000 | High | yes | SignedModelBound | claude-api skill model table, cached 2026-10-06 |
-| anthropic | messages | `claude-sonnet-5-5` | 1,000,000 | 128,000 | 64,000 | High | yes | SignedModelBound | same |
-| openai | responses | `gpt-6-astra` | 922,000 (max input) | 128,000 | 64,000 | Medium | yes | EncryptedItems | OpenAI model page |
-| openai | responses | `gpt-6.1-sol` | 922,000 (max input) | 128,000 | 64,000 | Medium | yes | EncryptedItems | OpenAI model page |
-| mock | chat_completions | `mock-frontier-1` | 131,072 | 32,768 | 8,192 | High | no | PassBackPlain | testing.md scenarios (DeepSeek wire format). The proxy routes it only when `proxy.test_mode = true`, which also refuses every key file (kernel/proxy.md §4.1), so accepting it in production costs nothing |
+| deepseek | chat_completions · deepseek | `deepseek-flash` | 1,000,000 | 393,216 | 65,536 | High | yes | MandatoryWithTools · Free | DeepSeek docs (served by DeepSeek-V4.1-Flash-1017) |
+| deepseek | chat_completions · deepseek | `deepseek-v4-pro` | 1,000,000 | 393,216 | 65,536 | High | no | MandatoryWithTools · Free | DeepSeek docs (DeepSeek-V4-Pro-0813) |
+| anthropic | messages · anthropic | `claude-opus-5-5` | 1,000,000 | 128,000 | 64,000 | High | yes | Mandatory · ClosedRound | claude-api skill model table, cached 2026-10-06 |
+| anthropic | messages · anthropic | `claude-sonnet-5-5` | 1,000,000 | 128,000 | 64,000 | High | yes | Mandatory · ClosedRound | same |
+| openai | responses · openai | `gpt-6-astra` | 922,000 (max input) | 128,000 | 64,000 | Medium | yes | Recommended · ClosedRound | OpenAI model page |
+| openai | responses · openai | `gpt-6.1-sol` | 922,000 (max input) | 128,000 | 64,000 | Medium | yes | Recommended · ClosedRound | OpenAI model page |
+| mock | chat_completions · deepseek | `mock-frontier-1` | 131,072 | 32,768 | 8,192 | High | no | MandatoryWithTools · Free | testing.md scenarios (DeepSeek wire format). The proxy routes it only when `proxy.test_mode = true`, which also refuses every key file (kernel/proxy.md §4.1), so accepting it in production costs nothing |
 
 - DeepSeek lists the context as "1M". This doc uses 1,000,000, the lower reading; whether it means 1,048,576 is UNVERIFIED and does not matter for a compaction threshold of window − 16k.
 - For OpenAI, `context_window` is the documented *maximum input* (922,000), because that is the number compaction must respect. The documented total window is 1,050,000.
 - `default_max_tokens` is 64k for every real model: DeepSeek's own thinking-mode default (65,536), and the claude-api skill's streaming default (~64,000). It is sent explicitly, never left to the server default, so that bytes and behavior do not move when a provider changes its default.
 - Effort, model and provider come from `state/kernel/boot.json` field `model: {provider, model, effort}` (kernel/supervise.md §4.3; `model` holds config `model.id`). The table gives only defaults: `effort: null` means `default_effort`.
+- The wire effort is the model's `effort` map (v0.6; the catalog's `effort` row, providers-v2 §3.2.2): the fallback rows send DeepSeek's mapping of §3.8.1 and the level's own name for Anthropic and OpenAI. A level the map leaves out (or sets `false`) sends no effort field.
+- **Host dialects (v0.6, PV-12; lane D's verified facts, D-facts.md W-A-17…38, where they differ from the design).**
+  Messages: `anthropic` sends adaptive thinking with `output_config.effort`, the binding-controls beta with
+  `block_binding`, the `cache_control` markers, and notes as mid-conversation `system` messages, with header
+  `anthropic-version: 2023-06-01`. `bedrock-mantle` is the same without the binding beta (Bedrock does not list it).
+  `vertex` puts the model in the URL (`…/models/{model}:streamRawPredict`) and `"anthropic_version":
+  "vertex-2023-10-16"` in the body instead of the header, and keeps the binding beta. `foundry` is `anthropic`'s
+  body (its `model` is the deployment name). `anthropic-compat` (another host speaking Messages) sends none of
+  Anthropic's extensions and puts notes as user text after what precedes them. Responses: `openai` sends `include`,
+  `reasoning.effort` (with `reasoning.context` where the model's catalog row sets `reasoning_context`: `all_turns` on
+  GPT-5.6 and 6.1 Sol, D-facts W-A-18), `prompt_cache_key`, the explicit breakpoint and `max_output_tokens`. `azure` is the same.
+  `bedrock-openai` drops `prompt_cache_key`, which Bedrock does not document. (PV-15a: the Root's catalog names these two
+  for its providers `bedrock-mantle`, route `/bedrock-mantle/anthropic/v1/messages` with ids like
+  `anthropic.claude-opus-5-5`, and `bedrock`, route `/bedrock/openai/v1/responses` with system inference profiles like
+  `global.openai.gpt-6.1-sol`; the Root signs both with SigV4. The body's goldens use a fixture view with one `bedrock`
+  provider holding both routes: the dialect, not the provider id, decides the bytes.) `xai` drops `include` and both cache
+  fields. `siwc` (the ChatGPT plan) drops `max_output_tokens` and both cache fields. `responses-compat` keeps only
+  `max_output_tokens`.
+- **Gemini generateContent (v0.6, PV-13; providers-v2 §3.3.5 with lane D's W-A-01…10).** Dialects `ai-studio` and
+  `vertex` send the same body; their routes (catalog) and auth (Root: `x-goog-api-key` or an OAuth bearer, never
+  `?key=`) differ. Request: `contents`, `generationConfig {maxOutputTokens, thinkingConfig {includeThoughts: false,
+  thinkingLevel}}` (the level from the model's effort map), `systemInstruction {parts: [core, self]}`, `toolConfig
+  {functionCallingConfig {mode: AUTO}}`, `tools [{functionDeclarations: [{name, description,
+  parametersJsonSchema}]}]`; never `parameters` beside it, never `temperature`/`topP`/`topK`/`candidateCount`, never a
+  final model turn. Replay: the decoder keeps a model turn's parts as `Thinking.native` (adjacent unsigned text of one
+  kind merged, a signed part never merged, an empty text part that carries only a signature kept), and that turn goes
+  back verbatim to the same model; after an epoch strips it, the turn is rebuilt from its text and calls without
+  signatures, which Gemini accepts outside the current turn, and round-close starts a new turn with user text. Call
+  ids: `functionCall.id` when sent, else `gc_<response id>_<i>`, and a response to such a call names it without an
+  id. Usage: input = `promptTokenCount + toolUsePromptTokenCount`, cache read = `cachedContentTokenCount`, output =
+  `candidatesTokenCount + thoughtsTokenCount`, the last value of each field. Finish reasons per W-A-08 (`CONTINUATION`
+  is `MaxTokens`; `MISSING_THOUGHT_SIGNATURE` and the malformed-call reasons end the turn as an invalid request).
+  Recovery: a 400 naming `thought_signature`, or that finish reason, is retried once with the documented
+  `skip_thought_signature_validator` on each model step's first call that lacks a signature (W-A-03).
+- Each request goes to the model's `route`: `/<provider>/chat/completions`, `/<provider>/v1/messages` or `/<provider>/v1/responses` for these rows and for descriptors, the provider's catalog route otherwise (DeepSeek's Responses surface is `/deepseek/responses`).
 
 ### 3.4 The `Provider` trait
 
@@ -553,7 +606,7 @@ Field rules:
   - `response_format`, `stop`, `logprobs`.
   - `strict` on tools: beta, needs the `/beta` base URL, and requires every property to be required. The seed schemas have optional fields.
 
-**The reasoning pass-back rule (verified).** DeepSeek's thinking-mode guide says that when a request carries `tools`, "the `reasoning_content` must be fully passed back to the API in all subsequent requests — even for turns where the model did not perform a tool call. If your code does not correctly pass back `reasoning_content`, the API will return a 400 error." INIT always sends tools, so:
+**The reasoning pass-back rule (documented; contradicted live for Chat Completions).** DeepSeek's thinking-mode guide says that when a request carries `tools`, "the `reasoning_content` must be fully passed back to the API in all subsequent requests — even for turns where the model did not perform a tool call. If your code does not correctly pass back `reasoning_content`, the API will return a 400 error." The v0.6.0 live runs on 2026-11-10 (UTC) showed otherwise: DeepSeek accepted (HTTP 200) a Chat Completions request whose `reasoning_content` had been stripped, both for earlier turns and inside the open tool round, so the fallback re-send is never needed against DeepSeek and could not be exercised live (it is proven on the mock only). INIT always sends tools, and the body still always passes reasoning back and never strips it itself, the conservative choice, so:
 - every DeepSeek-origin assistant message keeps its `reasoning_content` in the log and in every later request, until compaction removes the message itself;
 - neither the handoff filter (§3.10) nor log-context's epoch stripping (`strip_thinking_before_epoch = false`) ever drops DeepSeek thinking replayed to the same DeepSeek model;
 - this is the opposite of the no-tools case, where DeepSeek ignores reasoning from earlier turns.
@@ -590,13 +643,15 @@ For each chunk:
 
 | finish_reason | Result |
 |---|---|
-| `tool_calls` | `ToolUse`; there must be ≥1 call, else `Protocol` |
+| `tool_calls`, `function_call` (OpenAI's deprecated name) | `ToolUse`; there must be ≥1 call, else `Protocol` |
 | `stop` | `ToolUse` if any calls were assembled, else `EndTurn` |
 | `length` | `MaxTokens`; calls are kept in the message but not run |
 | `content_filter` | `Refusal { category: Some("content_filter") }` |
 | `insufficient_system_resource` | `Stream { kind: Overloaded }`: retryable; the attempt's output is void |
 | `aborted` (server-side) | `Stream { kind: Server }`: retryable |
-| anything else | `Protocol` |
+| `""` or `"null"` | not an end (skipped, as Gemini's `FINISH_REASON_UNSPECIFIED`); a stream with no real reason before `[DONE]` is `Protocol` |
+| a value of the dialect row's own list (`ChatDialect::finish_reasons`): Mistral `model_length` → `ContextWindow`, `error` → `Stream{Server}`; Together `eos` → as `stop`; GLM `sensitive` → `Refusal{"sensitive"}`, `model_context_window_exceeded` → `ContextWindow`, `network_error` → `Stream{Server}`; OpenRouter `error` → `Stream{Server}`; the local rows and `generic`: `abort`, `error` → `Stream{Server}` | as listed |
+| anything else (REV-F F-S1, read by its name, case-insensitive, with a `Warning{code:"unknown_finish_reason"}` logged as `error{where:"provider"}`) | contains `error`, `abort`, `fail`, `cancel`, `timeout`, `network` or `overload` → `Stream{Server}` (retried; the attempt's output is void); else contains `filter`, `sensitive`, `safety` or `block` → `Refusal{category: the value}` (no call runs); else as `stop`. A row's own value on another row falls under this rule. The kernel's tap reads every such value as `Finish::Other` |
 
 **Usage mapping:**
 
@@ -792,6 +847,59 @@ Output order is ascending `output_index`. Within a message item, content parts c
 - 429: retryable only for the "rate limit reached" and `slow_down` cases. The codes `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded` and `organization_usage_limit_exceeded` are `Billing`, not retried (OpenAI error-codes guide: "Retrying billing, spend, or quota errors won't restore API access").
 - 500: Server. 503 `server_is_overloaded`: Overloaded. Honor `Retry-After`.
 
+#### 3.8.4 Chat Completions dialects (v0.6, PV-11)
+
+One codec serves every Chat Completions server; a **dialect** row (`chat/dialects.rs`, providers-v2 §3.3.6) adjusts
+it. The catalog names the dialect per provider, route or model, a model descriptor gets `generic`, and a model whose
+dialect this build lacks exits 78 at boot. Both Chat renderers, the adapter's `build` and log-context's
+`context::render`, read only the row, through the same functions (`chat::params`, `chat::assistant_message`,
+`chat::tool_call`, `chat::tool_message`), so they cannot drift: a test renders a conversation both ways for every row
+and compares the bytes.
+
+| Dialect | Providers | Reasoning (stream → replay) | Request fields beyond OpenAI's | Notes |
+|---|---|---|---|---|
+| `deepseek` | DeepSeek, `mock` | `reasoning_content` → `reasoning_content`, `""` when none | `thinking: {type: enabled}`, `reasoning_effort` | §3.8.1; the original bytes, pinned by the session goldens |
+| `generic` | gateways, custom endpoints | `reasoning_content` or `reasoning` → never | `stream_options.include_usage` | no effort, no `tool_choice`, ids synthesized when absent |
+| `openai` | OpenAI, Azure, Bedrock Chat | none | `max_completion_tokens`, `reasoning_effort`, `include_usage` | |
+| `deepseek-host` | DeepSeek on Fireworks, DeepInfra | `reasoning_content` both ways, `""` when none | `reasoning_effort` (no `thinking`: Fireworks refuses both) | DeepInfra's field UNVERIFIED |
+| `deepseek-together` | DeepSeek on Together | `reasoning` both ways, `""` when none | `reasoning: {enabled: true}`, `reasoning_effort` | the catalog's Together provider names it (`[providers.together] dialect`, catalog 2026.11.10.1) |
+| `kimi` | Moonshot | `reasoning_content` both ways, every turn | `prompt_cache_options.ttl: "5m"` (a known write class) | usage reports `cache_write_tokens` |
+| `qwen` | Alibaba | `reasoning_content` both ways (3.8 preserves thinking) | `include_usage` (usage only with it) | |
+| `glm` | Z.ai | `reasoning_content` both ways | `thinking: {type: enabled, clear_thinking: false}` (replay is a no-op without it) | usage on the last chunk; no `stream_options` |
+| `minimax` | MiniMax | `reasoning_content` both ways | `reasoning_split: true`, `thinking: {type: adaptive}` | |
+| `xai` | xAI (Chat fallback) | `reasoning_content` shown, never replayed | `max_completion_tokens` | the catalog prefers Responses |
+| `mistral` | Mistral | thinking chunks in `content` both ways | `reasoning_effort` | call ids are 9 alphanumerics: a foreign id is mapped to nine base62 digits of its SHA-256, the same in the call and its result; usage on the last chunk, no `stream_options` (UNVERIFIED) |
+| `gpt-oss` | Groq, Cerebras, SambaNova, local | `reasoning` both ways, dropped up to the last final answer | `parallel_tool_calls: true` | the model's `drop_after_final` replay, below |
+| `openrouter` | OpenRouter | `reasoning_details[]` kept whole and replayed in order | `reasoning: {effort}`, `plugins: [{id: "context-compression", enabled: false}]`, the row's routing object | usage always included; no usage flags |
+| `ollama`, `llama-server`, `vllm`, `sglang`, `lmstudio` | local servers | the server's field (`reasoning` or `reasoning_content`; vLLM either) → never | `include_usage`; `parallel_tool_calls: true` on llama-server | ids synthesized when absent |
+| `jan`, `localai`, `mlx-lm` | local servers | an inline `<think>…</think>` at the start of `content`, split out → never | `include_usage` | |
+
+Rules every row follows:
+- A row may only remove fields or add constant ones (`extra`); `never_send` lists the fields its server refuses, and a
+  test checks no rendered request carries one. Requests stay ICJ (sorted keys), so the same history gives the same bytes.
+- **Replay field.** A plain field carries this model's own reasoning; a row whose server requires the field on every
+  assistant message (DeepSeek's rule, live V-DS-3) sends `""` on a message without it, the others leave it out.
+  OpenRouter's `reasoning_details` are stored as the thinking block's `native` value and replayed unchanged.
+- **`drop_after_final` (gpt-oss)** on the running path: this model's reasoning is sent only on the turns after its last
+  final answer (an assistant message without tool calls). When a newer final answer arrives, the earlier turns'
+  bytes change, so the per-message byte cache is cut from the previous final answer: one cache miss per final answer,
+  inherent to Harmony. A test checks the cached request against a full render.
+- **The OpenRouter routing object** comes from the catalog row (`gateway.only` and the row's prices): `provider:
+  {allow_fallbacks: false, data_collection: "deny", max_price: {prompt, completion}, only, require_parameters: true}`,
+  `max_price` at the row's dearest window and tier, in USD per MTok. It is `ModelInfo.extra`; the Root checks it.
+- **Decoding.** The reasoning arrives in the row's field (or chunks, or tags); OpenRouter's details are accumulated in
+  order; a call that arrives without an id gets `call_<index>_<12 hex of a digest of the response>` (deterministic)
+  where the row allows it, else the stream is a protocol error as before. Usage: `prompt_tokens` (all prompt tokens),
+  DeepSeek's hit tokens else `prompt_tokens_details.cached_tokens`, and `prompt_tokens_details.cache_write_tokens`
+  (Kimi, OpenRouter) as cache writes.
+- **Errors.** A row may add context-overflow wordings to the shared ones (llama-server's "exceeds the available
+  context size").
+
+Tests: `provider::dialect_tests` (every row through `init-mockllm --strict dialect`: parallel calls, a nested-JSON
+argument, four chained calls with replay, reasoning interleaved with tools, a max-tokens stop; the mock's conformance
+transcripts through this decoder; both renderers; think tags at every split; synthesized ids; usage; overflow), and
+`golden_tests::dialect_session_request_bytes_golden` (`testdata/golden/session-chat-<dialect>.txt`).
+
 ### 3.9 Transport: retries, backoff, timeouts
 
 **Defaults** (constants in `transport.rs`):
@@ -883,6 +991,8 @@ When the owner changes provider or model (`boot.json`, then a `handoff` boot), t
      Each flattened turn carries `"reasoning_content": ""`, and so does any other assistant message that lacks the field. DeepSeek documents the field as required on every assistant message in tool mode, `--strict` enforces that, and a bare flattened turn would get another 400. V-DS-3 checks this live.
   3. Flattening is deterministic, so later requests hit the cache.
 - A provider or model switch is a full cache miss whatever the filter does (caches are per model). That cost is accepted: switches are rare owner actions.
+- **Into an open tool round on a `closed_round` codec (v0.6, providers-v2 §3.3.12).** When the previous model's last step made tool calls and the new model's codec binds reasoning to the prefix (Messages, Responses), that step cannot go back as a tool round: its reasoning is another model's. The boot appends a `mask` epoch with `cause: "handoff"` that closes the round (log-context §3.10.2): the step and its results are sent flattened, as text. For a Chat Completions target with a mandatory plain reasoning field (DeepSeek) the `""` field and the flatten fallback above still apply.
+- **Replay table (v0.6, providers-v2 §3.3.8).** `handoff::replays`: a model gets its own reasoning back unless its `replay` is `None`; `DropAfterFinal` (gpt-oss) also drops it up to and including the last final answer. The foreign-turn recovery above runs for every `MandatoryWithTools` model with a plain field, in its dialect's field.
 
 ### 3.11 Cancellation hooks (`Abort`)
 

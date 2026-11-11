@@ -154,6 +154,21 @@ pub fn recv_fds(sock: BorrowedFd<'_>, timeout: Option<Duration>) -> io::Result<O
 }
 
 /// Free bytes available to an unprivileged user on the filesystem holding `path`.
+/// The 1-minute load average (`getloadavg(3)`), for the gate record and its estimate (v0.6.0).
+pub fn load1() -> Option<f64> {
+    let mut l = [0f64; 3];
+    // SAFETY: a valid pointer to three doubles and their count.
+    let n = unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
+    (n >= 1).then_some((l[0] * 100.0).round() / 100.0)
+}
+
+/// GATEWAIT (REV-I I-S3): the machine's logical cores as the OS grants them to this process (`available_parallelism`,
+/// not capped), the figure the owner's panel compares the load with; None when the OS does not say (REV-I I2-N4: then
+/// nothing is said about cores). The build's job count is [`crate::build::build_jobs`].
+pub fn cpus() -> Option<u32> {
+    std::thread::available_parallelism().ok().map(|n| n.get() as u32)
+}
+
 pub fn free_bytes(path: &Path) -> io::Result<u64> {
     let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
     // SAFETY: zeroed statvfs is a valid out-buffer.

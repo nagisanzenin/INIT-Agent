@@ -1,0 +1,6 @@
+refactor: one more sentence in SELF.md, undeclared (gate corpus K9)
+
+Why: the L5 control corpus needs a candidate that changes the head with Prefix-change: no.
+Predicts: pass_rate >= parent
+Compensates-for: none (gate corpus)
+Prefix-change: no

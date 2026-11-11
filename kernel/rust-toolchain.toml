@@ -1,0 +1,7 @@
+# The product's pinned toolchain, as root/rust-toolchain.toml (docs/release.md §1). The kernel's tests build the seed's
+# extensions (kernel-selfmap, G0, the acceptance tests) with this toolchain's cargo, so it also needs wasm32-wasip2.
+[toolchain]
+channel = "1.97.1"
+components = ["clippy"]
+targets = ["wasm32-wasip2"]
+profile = "minimal"

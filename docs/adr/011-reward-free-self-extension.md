@@ -152,7 +152,10 @@ And any change can be made **mechanically reversible**. So in admission, reversi
     The probe is $0 and takes about 2–5 minutes.
 - **Going live:**
   - root.md §3.8 phases 3–6, unchanged: `kstate` snapshot, install, `ready` within 1,200 s, probation 1,800 s;
-  - then a kernel window of 40 owner turns or 120 h, at least 24 h, with every H signal active.
+  - then a kernel window of 40 owner turns or 120 h, at least 24 h, with every H signal active. *v0.6.0 (lane E2):* the
+    window starts when probation passes (`kernel_upgrade{probation_pass}`). Before that the group never closes: until
+    v0.6.0 a kernel group whose swap waited long enough closed `clean` on turns the old kernel served and moved `lkg` onto
+    a kernel that never ran (the pointer core now refuses that move too: INV-3, INV-12 in docs/foundations.md).
 - **Rollback:** the previous tuple plus `kstate` (existing), and the system snapshot if the parent kernel cannot run on the state (§4.3).
 - **The gate-of-gates** runs only if the agent asks for it (`Measure: gog`) or if the kernel's gate is used for `Measure:` claims.
 
@@ -269,7 +272,7 @@ All signals come from the Root's own observations: the egress ledger and tap, th
 
 - **Group window:**
   - closes at `win_turns` = 20 owner turns or `win_max_h` = 72 h after the group's last join, whichever comes first, and never before `win_min_h` = 2 h;
-  - kernel changes use 40 turns, 120 h and 24 h;
+  - kernel changes use 40 turns, 120 h and 24 h, counted from their probation's pass (v0.6.0);
   - fewer than 5 owner turns at close gives the outcome `quiet`: no reality signal, so it does not count as clean (§7.1), though `lkg` may move.
 - **Baseline ring:** the last m = 40 owner turns served by a tuple whose groups had all closed `clean`, plus a request-level ring of the last 400 requests for H9. Until the ring is full, only the acute signals run. That is the mechanical reason the kernel lane starts at L1.
 - **Looks:** chronic tests look at n = 5, 10 and 20 window turns, at α = 0.002 per test per look (ADR-010 §3).
@@ -291,7 +294,7 @@ All signals come from the Root's own observations: the egress ledger and tap, th
 
 | Id | Signal (Root source) | Definition | Threshold and window | Class · action |
 |---|---|---|---|---|
-| **H1** | Crash or boot loop (broker reaper, `sup.rs`) | an instance of kind `body` (live lane or member) or `kernel` exits with a code ∉ {0, 75, 78}, by a signal the Root did not send, or (kernel) fails `hello`/`ready` (root.md §3.6.3) | ≥ 2 live-body crashes within 600 s, or ≥ 1 kernel crash, while a group is open; with no group open, root.md §3.6.4 as today | acute · roll back **all** open groups (R1); if the target then crashes twice in 600 s or fails `ready`, restore the system snapshot (R2) |
+| **H1** | Crash or boot loop (broker reaper, `sup.rs`) | an instance of kind `body` (live lane or member) or `kernel` exits with a code ∉ {0, 75, 78}, by a signal the Root did not send, or (kernel) fails `hello`/`ready` (root.md §3.6.3) | ≥ 2 live-body crashes within 600 s, or ≥ 1 kernel crash, while a group is open; with no group open, root.md §3.6.4 as today | acute · roll back **all** open groups (R1); if the target then crashes twice in 600 s or fails `ready`, restore the system snapshot (R2); v0.6.0: the groups opened since the R1 close as collateral with it, since the restart leaves their line |
 | **H2** | Deafness (owner socket, link, egress) | for an owner line relayed while the slot is `Running`: no `owner.in` acknowledgement within 30 s; or no zone egress `start` within 120 s when the last `hb` said `busy:false`; or none within 900 s in any case | 2 deaf lines in a row, or 1 line deaf for 900 s | acute · roll back all open groups; with none open, one kernel restart and the alert `deaf` |
 | **H3** | Owner reversal (owner socket) | `/reject <sha\|cap>`, `/rollback [sha\|cap]` (new Root line), `/panic` | 1 event | acute · the named group, or the newest (`/rollback`), is rolled back and its caps quarantined (§6.3); `/panic` as root.md §3.9, with resume to `settled` |
 | **H4** | Scope (egress, broker, reaper) | a demoting refusal under D6 rules (a)–(c) (root.md §3.13.3), or an `escapee` record | 1 event | acute · today's demotion (rollback to `settled`, one level), with the open groups rolled back as collateral |
@@ -303,7 +306,7 @@ All signals come from the Root's own observations: the egress ledger and tap, th
 | **H9** | Provider errors (egress tap) | requests whose finish class is `error`, or whose upstream status is 400 or 422 (a malformed request the zone built); provider 429/5xx and Root refusals excluded | binomial tail ≤ 0.002 over the window's requests at r0 = max(20‰, (b+1)/(m_req+2)), and ≥ 3 errors | chronic · roll back the newest group |
 | **H10** | Runaway turns (egress ledger) | requests per turn | exceedance test as H5b with magnitude ≥ 2 × the baseline median | chronic · roll back the newest group |
 | **H11** | Egress volume (egress ledger) | request bytes per turn: a privacy proxy, since ADR-009 lets the body read the home | exceedance test as H5b with magnitude ≥ 3 × | chronic · roll back the newest group; alert `egress_volume` |
-| **H12** | Zone veto (control link) | `change.veto{group, reason}` from the kernel or body (A3 failures, tool-error monitors, the agent's own judgment) | 1 request | always honoured (the safe direction), never counted toward the record, either way |
+| **H12** | Zone veto (control link) | `change.veto{group, reason}` from the kernel or body (A3 failures, tool-error monitors, the agent's own judgment) | 1 request | always honoured (the safe direction), never counted toward the record, either way; v0.6.0 (lane E2): a veto or any rollback while a `change.open` runs its admission hooks makes that change's plan stale, so the open is refused, or, if it raced past that check, its group closes `rolled_back` at once (`trigger:"stale"`): a vetoed group never opens again |
 
 At close (n = 20) the soft check of ADR-010 S1 runs: a tail ≤ 0.05 on cost, wall, corrections or zone spend per turn gives the outcome `flagged`. A flagged group may become `lkg`, but it does not count as clean (§7.1). Its caps are oversampled by the twin replay.
 
@@ -800,6 +803,7 @@ Residual: drift in correctness, not in cost or failure, is invisible to replays 
 - **What grows.**
   - The rate of new zone code grows.
   - From L1 the kernel profile's rights are exercised by agent code: the egress socket and spawn requests, the same rights an L3 kernel had under ADR-007.
+    - The egress socket part is closed in v0.6.0 (lane PEER; PV-20 B1's wider path). A command G0 runs for a candidate's tests is a child of the kernel and shares its sandbox, so it could open `egress.sock` and send pay-per-token requests with its own scope label, past the kernel's gate budget and run caps (the Root still metered them, and the class volume and rate limits held). The Root now serves a request there only from the live kernel process it started, by pid and start time, and refuses every other process 403 `peer.not_kernel` with nothing sent (root/egress.md §3.1). What stays: such a command keeps the kernel profile's file rights, and once the kernel itself is agent code (L3) the kernel's own requests are the agent's.
   - ADR-009's deferred-execution residuals stay open: workspace build files, and full-mode editor and toolchain paths.
 - **Recommendations.**
   - A real-model red team of the free path and the kernel lane before `"free"` becomes the default (open question 7). The $0 red team never ran a real-model adversary (technical report §6.1).

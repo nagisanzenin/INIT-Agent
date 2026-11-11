@@ -741,27 +741,100 @@ impl Purpose {
     }
 }
 
-/// How a model's reasoning must be replayed (provider.md §3.3).
+/// Whether and when a model's own reasoning is sent back to it (providers-v2 §3.3.8; the catalog's
+/// `replay`). INIT replays whenever the model accepts it; reasoning of another model never is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReasoningRule {
-    PassBackPlain,
-    SignedModelBound,
-    EncryptedItems,
+pub enum Replay {
+    /// Every later request must carry it (Anthropic signed blocks, Gemini thought signatures).
+    Mandatory,
+    /// Required on every later request of a tool loop (DeepSeek `reasoning_content`: 400 otherwise).
+    MandatoryWithTools,
+    /// Accepted and better for quality and the cache (OpenAI encrypted items).
+    Recommended,
+    /// Kept until the model's final answer, dropped from the turns before it (gpt-oss).
+    DropAfterFinal,
+    /// Never sent back.
+    None,
 }
 
-/// One row of the seed model table (provider.md §3.3; the table itself is WP10's).
-#[derive(Clone, Debug)]
+/// Where reasoning travels on the wire (§3.3.8). A property of the dialect (`Dialect::carrier`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carrier {
+    /// A message field (`reasoning_content`, `reasoning`): the text is the replay.
+    PlainField(&'static str),
+    /// Anthropic `thinking` / `redacted_thinking` blocks with a signature.
+    SignedBlock,
+    /// OpenAI reasoning items with `encrypted_content`.
+    EncryptedItem,
+    /// Gemini parts carrying `thoughtSignature`.
+    ThoughtSignature,
+    /// OpenRouter `reasoning_details[]`, kept whole and in order.
+    ReasoningDetails,
+    /// `<think>…</think>` split out of the content: shown and logged, never replayed.
+    InlineTags,
+    /// Mistral's `thinking` content chunks, replayed in the content (PV-11).
+    ThinkChunks,
+}
+
+/// How log-context may edit history at an epoch (§3.3.12; the catalog's `edit_rule`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditRule {
+    /// Edits anywhere at a step boundary; every kept assistant message keeps its reasoning.
+    Free,
+    /// Reasoning before the epoch is stripped and an open tool round is closed first.
+    ClosedRound,
+}
+
+/// The wire value of each effort level (the catalog's `effort` map), indexed `Low..=Max`; None means
+/// the field is not sent at that level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffortMap(pub [Option<&'static str>; 5]);
+
+impl EffortMap {
+    /// low, medium, high, xhigh, max sent as themselves.
+    pub const SAME: EffortMap =
+        EffortMap([Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")]);
+
+    pub fn wire(&self, e: Effort) -> Option<&'static str> {
+        self.0[e as usize]
+    }
+
+    /// The lowest level that sends `wire` (None: one that sends nothing), so that
+    /// `self.wire(self.level_of(w)?) == w`.
+    pub fn level_of(&self, wire: Option<&str>) -> Option<Effort> {
+        [Effort::Low, Effort::Medium, Effort::High, Effort::XHigh, Effort::Max]
+            .into_iter()
+            .find(|e| self.wire(*e) == wire)
+    }
+}
+
+/// One model as the body sees it (providers-v2 §3.3.1): a row of the Root's catalog view
+/// (`provider::catalog`), else of the fallback table (`provider::models::SEED_MODELS`), else a model
+/// descriptor (`provider::models::register`). One per body process.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModelInfo {
     pub provider: &'static str,
     pub api: Api,
+    /// Always a dialect of `api`.
+    pub dialect: crate::provider::dialect::Dialect,
     pub id: &'static str,
+    /// The proxy path of every request: `/<provider>/<route>` (kernel/proxy.md routes).
+    pub route: &'static str,
     pub context_window: u64,
     pub max_output: u32,
     pub default_max_tokens: u32,
     pub default_effort: Effort,
+    pub effort: EffortMap,
+    /// Responses' `reasoning.context` (the catalog's `reasoning_context`, D-facts W-A-18): sent beside
+    /// the effort when set (`all_turns` on GPT-5.6 and 6.1 Sol); None: not sent.
+    pub reasoning_context: Option<&'static str>,
     pub images: bool,
-    pub reasoning: ReasoningRule,
+    pub replay: Replay,
+    pub edit_rule: EditRule,
     pub cache: crate::context::model::CacheProfile,
+    /// A fixed JSON object merged into every Chat Completions request of this model ("" for none): the
+    /// gateway routing object the catalog row implies (OpenRouter, providers-v2 §3.5.4).
+    pub extra: &'static str,
 }
 
 /// One model request as the loop hands it to the model (loop.md §3.2).
